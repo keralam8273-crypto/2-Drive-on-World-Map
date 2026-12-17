@@ -16,15 +16,38 @@ import {
   createGlobeCore,
   createGraticuleGroup,
   createLocationMarker,
+  createOrbitalOceanFleet,
   createStarfield,
 } from '../globe/sceneParts';
 import { OsmTileManager, TileStats } from '../globe/tileManager';
+import { createAiTrafficManager } from '../street/aiTraffic';
+import {
+  buildWorldCollisionIndex,
+  findCameraOcclusionFraction,
+  isVehicleFootprintClear,
+  resolveVehicleCollision,
+  WorldCollisionIndex,
+} from '../street/collision';
 import { ElevationField, latLonToLocalMeters, localMetersToLatLon, sampleLocalElevationGrid } from '../street/elevationProvider';
-import { fetchOsmStreetData, StreetWorldData } from '../street/osmStreetData';
+import { fetchOsmStreetData, precacheOsmRawIfNeeded, StreetWorldData } from '../street/osmStreetData';
 import { classifyRegion, KADAPPURAM_PRESET } from '../street/regionProfile';
-import { buildStreetWorld, createProvisionalGround, StreetBeaconSpec, StreetWorldHandle } from '../street/streetWorldBuilder';
+import {
+  buildStreetWorld,
+  createProvisionalGround,
+  GraphicsQuality,
+  StreetBeaconSpec,
+  StreetWorldHandle,
+} from '../street/streetWorldBuilder';
 import { prefetchStreetTiles } from '../street/streetTileUnderlay';
-import { createTestCar, DriveInputState, findNearestRoadSpawn, isPointInWaterOrOffshore } from '../street/testCar';
+import {
+  createTestCar,
+  DriveInputState,
+  findNearbyClearSpot,
+  findNearestRoadSpawn,
+  isPointInWaterOrOffshore,
+} from '../street/testCar';
+import { createVehicleAudioController } from '../street/vehicleAudio';
+import { VehicleId } from '../street/vehicles/vehicleRegistry';
 
 export interface FlyToTarget {
   lat: number;
@@ -56,6 +79,8 @@ export interface TelemetryState {
   carInWater?: boolean;
 }
 
+export type DriveCameraMode = 'chase' | 'wide' | 'hood';
+
 interface GlobeCanvasProps {
   layer: OsmLayerConfig;
   showGraticule: boolean;
@@ -65,10 +90,16 @@ interface GlobeCanvasProps {
   forceOffline: boolean;
   driveMode: boolean;
   followCar: boolean;
+  driveCameraMode: DriveCameraMode;
+  activeVehicleId: VehicleId;
+  quality: GraphicsQuality;
+  audioMuted: boolean;
+  hornNonce: number;
   driveInputRef: MutableRefObject<DriveInputState>;
   driveWakeNonce: number;
   recenterCarNonce: number;
   recoverCarNonce: number;
+  replaceNearbyNonce: number;
   onExitDriveMode: () => void;
   flyTo: FlyToTarget | null;
   zoomCommand: { delta: number; nonce: number } | null;
@@ -94,6 +125,7 @@ const _currentDir = new THREE.Vector3();
 const _quat = new THREE.Quaternion();
 const _prevCamPos = new THREE.Vector3();
 const _spaceColor = new THREE.Color(0x060913);
+const _orbitalHorizonColor = new THREE.Color(0x0e1a2b);
 const _skyHorizonColor = new THREE.Color(0xcce7fc);
 const _bgColorWork = new THREE.Color();
 
@@ -153,10 +185,16 @@ export default function GlobeCanvas({
   forceOffline,
   driveMode,
   followCar,
+  driveCameraMode,
+  activeVehicleId,
+  quality,
+  audioMuted,
+  hornNonce,
   driveInputRef,
   driveWakeNonce,
   recenterCarNonce,
   recoverCarNonce,
+  replaceNearbyNonce,
   onExitDriveMode,
   flyTo,
   zoomCommand,
@@ -175,6 +213,10 @@ export default function GlobeCanvas({
   const forceOfflineRef = useRef(forceOffline);
   const driveModeRef = useRef(driveMode);
   const followCarRef = useRef(followCar);
+  const driveCameraModeRef = useRef(driveCameraMode);
+  const activeVehicleIdRef = useRef(activeVehicleId);
+  const qualityRef = useRef(quality);
+  const audioMutedRef = useRef(audioMuted);
   const onExitDriveModeRef = useRef(onExitDriveMode);
   const onTelemetryRef = useRef(onTelemetry);
 
@@ -186,6 +228,10 @@ export default function GlobeCanvas({
   forceOfflineRef.current = forceOffline;
   driveModeRef.current = driveMode;
   followCarRef.current = followCar;
+  driveCameraModeRef.current = driveCameraMode;
+  activeVehicleIdRef.current = activeVehicleId;
+  qualityRef.current = quality;
+  audioMutedRef.current = audioMuted;
   onExitDriveModeRef.current = onExitDriveMode;
   onTelemetryRef.current = onTelemetry;
 
@@ -195,9 +241,16 @@ export default function GlobeCanvas({
     setAtmosphere: (v: boolean) => void;
     setSolarLighting: (v: boolean) => void;
     setAutoSpin: (v: boolean) => void;
+    setForceOffline: (v: boolean) => void;
     setDriveMode: (v: boolean) => void;
+    setDriveCameraMode: (mode: DriveCameraMode) => void;
+    setVehicle: (id: VehicleId) => void;
+    setQuality: (q: GraphicsQuality) => void;
+    setAudioMuted: (m: boolean) => void;
+    honkHorn: () => void;
     recenterCar: () => void;
     recoverCar: () => void;
+    replaceNearby: () => void;
     wakeLoop: () => void;
     reloadStreetIfActive: () => void;
     startFlyTo: (target: FlyToTarget) => void;
@@ -238,7 +291,16 @@ export default function GlobeCanvas({
     const scene = new THREE.Scene();
     scene.background = _spaceColor.clone();
 
-    const streetFog = new THREE.FogExp2(0xcce7fc, 0.00265);
+    let baseStreetFogDensity = 0.0024;
+    const streetFog = new THREE.FogExp2(0xcce7fc, baseStreetFogDensity);
+    const updateStreetFogForDist = (distMeters: number) => {
+      const overheadFactor = THREE.MathUtils.clamp((distMeters - 180) / 680, 0, 1);
+      streetFog.density = THREE.MathUtils.lerp(
+        baseStreetFogDensity,
+        0.21 / Math.max(300, distMeters),
+        overheadFactor,
+      );
+    };
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     const envTexture = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -308,6 +370,9 @@ export default function GlobeCanvas({
     marker.setLatLon(KADAPPURAM_PRESET.lat, KADAPPURAM_PRESET.lon);
     globeGroup.add(marker.group);
 
+    const oceanFleet = createOrbitalOceanFleet();
+    globeGroup.add(oceanFleet.group);
+
     // Street-Level World Root
     const streetRoot = new THREE.Group();
     streetRoot.name = 'StreetWorldRoot';
@@ -331,9 +396,32 @@ export default function GlobeCanvas({
     greenApronMesh.receiveShadow = true;
     streetRoot.add(greenApronMesh);
 
-    const testCar = createTestCar();
+    const testCar = createTestCar(activeVehicleIdRef.current);
     testCar.group.visible = false;
     streetRoot.add(testCar.group);
+
+    const aiTraffic = createAiTrafficManager();
+    streetRoot.add(aiTraffic.group);
+
+    const vehicleAudio = createVehicleAudioController();
+    vehicleAudio.setMuted(audioMutedRef.current);
+
+    let activeCollisionIndex: WorldCollisionIndex | null = null;
+    const getTrafficLimitForQuality = (q: GraphicsQuality) => (q === 'low' ? 5 : q === 'high' ? 14 : 9);
+
+    const applyQualityConfig = (q: GraphicsQuality) => {
+      const dpr = window.devicePixelRatio || 1;
+      const maxDpr = isSoftwareGl ? 1 : q === 'low' ? 1 : q === 'high' ? Math.min(dpr, 2) : Math.min(dpr, 1.5);
+      renderer.setPixelRatio(maxDpr);
+      const w = container.clientWidth || window.innerWidth;
+      const h = container.clientHeight || window.innerHeight;
+      renderer.setSize(w, h);
+      renderer.shadowMap.enabled = !isSoftwareGl && q !== 'low';
+      keyLight.castShadow = viewMode === 'street' && !isSoftwareGl && q !== 'low';
+      baseStreetFogDensity = q === 'low' ? 0.0034 : q === 'high' ? 0.0017 : 0.0024;
+      updateStreetFogForDist(camera.position.distanceTo(controls.target));
+      activeStreetWorld?.setQualitySettings?.(q);
+    };
 
     let frameId = 0;
     let renderBusy = false;
@@ -344,6 +432,7 @@ export default function GlobeCanvas({
     const tileManager = new OsmTileManager(layerRef.current, maxAnisotropy, () => {
       requestRender();
     });
+    tileManager.setForceOffline(forceOfflineRef.current);
     globeGroup.add(tileManager.group);
 
     if (!isSoftwareGl) {
@@ -434,7 +523,7 @@ export default function GlobeCanvas({
       starfield.points.visible = altKm > 2.2;
 
       const skyBlend = THREE.MathUtils.clamp((3.4 - altKm) / 1.6, 0, 1);
-      _bgColorWork.copy(_spaceColor).lerp(_skyHorizonColor, skyBlend);
+      _bgColorWork.copy(_spaceColor).lerp(_orbitalHorizonColor, skyBlend);
       scene.background = _bgColorWork;
 
       if (solar) {
@@ -472,21 +561,70 @@ export default function GlobeCanvas({
     let cursorLon: number | null = null;
     let lastTelemetryPush = 0;
 
+    const cleanChaseOffset = new THREE.Vector3(0, 6, 14);
+    let hasCleanChaseOffset = false;
+    let occlusionPullT = 1.0;
+    let occlusionLiftY = 0.0;
+    let occlusionWasApplied = false;
+
     const focusChaseCameraOnCar = (smoothResetDist = true) => {
       const { x, y, z, heading } = testCar.state;
-      controls.target.set(x, y + 1.4, z);
-      if (smoothResetDist) {
-        const rearX = Math.sin(heading);
-        const rearZ = Math.cos(heading);
-        camera.position.set(x + rearX * 22, y + 9.2, z + rearZ * 22);
+      const spec = testCar.getVehicleSpec();
+      const camMode = driveCameraModeRef.current;
+      const fwdX = -Math.sin(heading);
+      const fwdZ = -Math.cos(heading);
+      const rearX = Math.sin(heading);
+      const rearZ = Math.cos(heading);
+
+      if (camMode === 'hood') {
+        const hoodY = y + Math.max(1.5, spec.halfWidth * 1.55);
+        const hoodForward = Math.max(0.4, spec.halfLength * 0.42);
+        camera.position.set(x + fwdX * hoodForward, hoodY, z + fwdZ * hoodForward);
+        controls.target.set(x + fwdX * 24, hoodY - 0.55, z + fwdZ * 24);
+        controls.enableRotate = false;
+        controls.enableZoom = false;
+        controls.minDistance = 4;
+        controls.update();
+        zoomState.active = false;
+        occlusionPullT = 1.0;
+        occlusionLiftY = 0.0;
+        occlusionWasApplied = false;
+        hasCleanChaseOffset = false;
+        return;
       }
+
+      controls.enableRotate = true;
+      controls.enableZoom = true;
+      controls.minDistance = STREET_MIN_DIST;
+
+      const targetY = y + 1.45;
+      const lookAhead = camMode === 'wide' ? 3.2 : 0;
+      controls.target.set(x + fwdX * lookAhead, targetY, z + fwdZ * lookAhead);
+
+      if (smoothResetDist) {
+        const distMult = camMode === 'wide' ? 1.65 : 1.0;
+        const heightVal = camMode === 'wide' ? Math.max(11.5, spec.cameraHeight * 2.05) : spec.cameraHeight;
+        const camDistVal = spec.cameraDist * distMult;
+        camera.position.set(x + rearX * camDistVal, y + heightVal, z + rearZ * camDistVal);
+        cleanChaseOffset.subVectors(camera.position, controls.target);
+        hasCleanChaseOffset = true;
+      } else if (hasCleanChaseOffset) {
+        camera.position.copy(controls.target).add(cleanChaseOffset);
+      }
+
+      occlusionPullT = 1.0;
+      occlusionLiftY = 0.0;
+      occlusionWasApplied = false;
       controls.update();
+      cleanChaseOffset.subVectors(camera.position, controls.target);
+      hasCleanChaseOffset = true;
       zoomState.active = false;
       zoomState.targetDist = camera.position.distanceTo(controls.target);
     };
 
     const snapCarToNearestRoad = (repositionChaseCam: boolean) => {
       const waterPolys = activeStreetData?.polygons.filter((p) => p.kind === 'water').map((p) => p.points) || [];
+      const spec = testCar.getVehicleSpec();
       const spawn = findNearestRoadSpawn(
         controls.target.x,
         controls.target.z,
@@ -495,6 +633,11 @@ export default function GlobeCanvas({
         activeChunkOffsetX,
         activeChunkOffsetZ,
         waterPolys,
+        activeCollisionIndex,
+        spec.halfWidth,
+        spec.halfLength,
+        aiTraffic.getColliders(),
+        testCar.state.heading,
       );
       testCar.placeAt(spawn.x, spawn.z, spawn.heading, spawn.y);
       testCar.group.visible = true;
@@ -572,9 +715,19 @@ export default function GlobeCanvas({
       activeStreetWorld = built;
       activeStreetData = data;
       activeElevation = elevation;
+      activeCollisionIndex = buildWorldCollisionIndex(data);
+      aiTraffic.seedFromStreetWorld(
+        data,
+        elevation,
+        gx,
+        gz,
+        driveModeRef.current ? testCar.state.x : controls.target.x,
+        driveModeRef.current ? testCar.state.z : controls.target.z,
+      );
       chunkRevealProgress = 0;
       chunkRevealIsSwap = isChunkSwap;
       built.setRevealProgress?.(0, isChunkSwap);
+      built.setQualitySettings?.(qualityRef.current);
       streetRoot.add(built.group);
 
       usingCatchupLoad = false;
@@ -590,14 +743,7 @@ export default function GlobeCanvas({
       buildingCount = data.buildings.length;
 
       // Never teleport, re-spawn, or move the car once placed or already driving
-      if (
-        !isChunkSwap &&
-        driveModeRef.current &&
-        pendingCarRoadSnap &&
-        !carPlacedInStreet &&
-        Math.abs(testCar.state.speedMps) < 0.25 &&
-        Math.hypot(testCar.state.x, testCar.state.z) <= 1.0
-      ) {
+      if (!isChunkSwap && driveModeRef.current && pendingCarRoadSnap && !carPlacedInStreet) {
         pendingCarRoadSnap = false;
         snapCarToNearestRoad(true);
       } else if (driveModeRef.current) {
@@ -680,6 +826,7 @@ export default function GlobeCanvas({
         forceOffline: offlineNow,
         onTextureUpdate: requestRender,
         beacons,
+        quality: qualityRef.current,
       });
 
       if (disposed || gen !== preloadGen || viewMode !== 'street') {
@@ -753,6 +900,32 @@ export default function GlobeCanvas({
           pushTelemetry(true);
         },
         driveHint,
+        (freshData) => {
+          if (disposed || reqId !== streetLoadId || viewMode !== 'street') return;
+          const freshBeacons = computeBeaconsForCenter(lat, lon, elevation.halfExtent);
+          const freshBuilt = buildStreetWorld(freshData, elevation, region, {
+            layer: layerRef.current,
+            tileLookup: tileManager,
+            forceOffline: false,
+            onTextureUpdate: requestRender,
+            beacons: freshBeacons,
+            quality: qualityRef.current,
+          });
+          if (disposed || reqId !== streetLoadId || viewMode !== 'street') {
+            freshBuilt.dispose();
+            return;
+          }
+          swapStreetWorldInstance(
+            freshBuilt,
+            freshData,
+            elevation,
+            region.label,
+            region.grassColor,
+            lat,
+            lon,
+            isChunkSwap,
+          );
+        },
       );
       if (disposed || reqId !== streetLoadId) return;
 
@@ -763,6 +936,7 @@ export default function GlobeCanvas({
         forceOffline: offlineNow,
         onTextureUpdate: requestRender,
         beacons,
+        quality: qualityRef.current,
       });
 
       if (disposed || reqId !== streetLoadId) {
@@ -781,7 +955,10 @@ export default function GlobeCanvas({
       activeChunkOffsetX = 0;
       activeChunkOffsetZ = 0;
       carPlacedInStreet = false;
-      pendingCarRoadSnap = false;
+      pendingCarRoadSnap = driveModeRef.current;
+      if (driveModeRef.current) {
+        testCar.placeAt(0, 0, 0, 0.25);
+      }
       globeGroup.visible = false;
       streetRoot.visible = true;
 
@@ -841,6 +1018,7 @@ export default function GlobeCanvas({
       zoomState.active = false;
       zoomState.targetDist = camera.position.distanceTo(controls.target);
 
+      updateStreetFogForDist(dist);
       applyLightingForMode('street', solarLightingRef.current, dist / 1000);
       void loadStreetArea(lat, lon, false);
       requestRender();
@@ -861,6 +1039,9 @@ export default function GlobeCanvas({
       streetRoot.visible = false;
       globeGroup.visible = true;
       testCar.group.visible = false;
+      aiTraffic.clear();
+      activeCollisionIndex = null;
+      vehicleAudio.setDriveActive(false);
       carPlacedInStreet = false;
       pendingCarRoadSnap = false;
       testCar.state.speedMps = 0;
@@ -983,6 +1164,33 @@ export default function GlobeCanvas({
     };
 
     const clock = new THREE.Clock();
+    let lastOrbitalPrefetchMs = 0;
+    let lastPrefetchLat = 999;
+    let lastPrefetchLon = 999;
+    let lastRawOsmPrefetchKey = '';
+
+    const maybeEarlyHighAltPrefetch = (lat: number, lon: number, altKm: number) => {
+      if (forceOfflineRef.current || !navigator.onLine || altKm > 380) return;
+      const now = performance.now();
+      const movedDeg = Math.hypot(lat - lastPrefetchLat, lon - lastPrefetchLon);
+      if (now - lastOrbitalPrefetchMs < 850 && movedDeg < 0.0025) return;
+
+      lastOrbitalPrefetchMs = now;
+      lastPrefetchLat = lat;
+      lastPrefetchLon = lon;
+
+      tileManager.prefetchAreaTiles(lat, lon, [13, 14, 15, 16]);
+      prefetchStreetTiles(lat, lon, 680, layerRef.current, false);
+
+      if (altKm <= 110) {
+        const rawKey = `${Math.round(lat * 360)}:${Math.round(lon * 360)}`;
+        if (rawKey !== lastRawOsmPrefetchKey) {
+          lastRawOsmPrefetchKey = rawKey;
+          void precacheOsmRawIfNeeded(lat, lon, 680);
+          void sampleLocalElevationGrid(lat, lon, 680, 76, false);
+        }
+      }
+    };
 
     function afterDraw(cb: () => void) {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -1020,6 +1228,19 @@ export default function GlobeCanvas({
 
         if (viewMode === 'street') {
           let drivingActive = false;
+          if (activeStreetData && activeElevation) {
+            aiTraffic.step(
+              delta,
+              activeElevation,
+              activeStreetData.roads,
+              activeChunkOffsetX,
+              activeChunkOffsetZ,
+              driveModeRef.current ? testCar.state.x : controls.target.x,
+              driveModeRef.current ? testCar.state.z : controls.target.z,
+              getTrafficLimitForQuality(qualityRef.current),
+            );
+          }
+
           if (driveModeRef.current && testCar.group.visible) {
             const inp = driveInputRef.current;
             const move = testCar.step(
@@ -1029,8 +1250,14 @@ export default function GlobeCanvas({
               activeStreetData?.roads || [],
               activeChunkOffsetX,
               activeChunkOffsetZ,
+              activeCollisionIndex,
+              aiTraffic.getColliders(),
             );
             carSpeedKmh = move.speedKmh;
+            const spec = testCar.getVehicleSpec();
+            const throttling = inp.forward || inp.backward;
+            vehicleAudio.updateEngine(testCar.state.speedMps, spec.maxForwardSpeed, spec.engineBaseHz, throttling);
+
             drivingActive =
               inp.forward ||
               inp.backward ||
@@ -1040,40 +1267,167 @@ export default function GlobeCanvas({
               Math.abs(testCar.state.speedMps) > 0.08;
 
             if (followCarRef.current) {
-              controls.target.x += move.dx;
-              controls.target.y += move.dy;
-              controls.target.z += move.dz;
-              camera.position.x += move.dx;
-              camera.position.y += move.dy;
-              camera.position.z += move.dz;
+              const camMode = driveCameraModeRef.current;
+              const fwdX = -Math.sin(testCar.state.heading);
+              const fwdZ = -Math.cos(testCar.state.heading);
+              const spec = testCar.getVehicleSpec();
 
-              // Gently glide behind the moving car when user isn't manually orbiting
-              if (!userOrbiting && performance.now() - lastOrbitDragMs > 2000 && testCar.state.speedMps > 2.0) {
-                const ox = camera.position.x - controls.target.x;
-                const oz = camera.position.z - controls.target.z;
-                const curYaw = Math.atan2(ox, oz);
-                let diff = ((testCar.state.heading - curYaw + Math.PI) % (Math.PI * 2)) - Math.PI;
-                if (diff < -Math.PI) diff += Math.PI * 2;
-                const rotStep = diff * (1 - Math.exp(-1.55 * delta));
-                const cosR = Math.cos(rotStep);
-                const sinR = Math.sin(rotStep);
-                camera.position.x = controls.target.x + ox * cosR + oz * sinR;
-                camera.position.z = controls.target.z - ox * sinR + oz * cosR;
+              if (camMode === 'hood') {
+                const hoodY = testCar.state.y + Math.max(1.5, spec.halfWidth * 1.55);
+                const hoodForward = Math.max(0.4, spec.halfLength * 0.42);
+                camera.position.set(
+                  testCar.state.x + fwdX * hoodForward,
+                  hoodY,
+                  testCar.state.z + fwdZ * hoodForward,
+                );
+                controls.target.set(testCar.state.x + fwdX * 24, hoodY - 0.55, testCar.state.z + fwdZ * 24);
+                controls.enableRotate = false;
+                controls.enableZoom = false;
+                controls.update();
+                occlusionWasApplied = false;
+              } else {
+                controls.enableRotate = true;
+                controls.enableZoom = true;
+
+                // Restore clean unoccluded offset before OrbitControls reads camera delta
+                const lookAhead = camMode === 'wide' ? 3.2 : 0;
+                const nextTargetX = testCar.state.x + fwdX * lookAhead;
+                const nextTargetY = testCar.state.y + 1.45;
+                const nextTargetZ = testCar.state.z + fwdZ * lookAhead;
+
+                if (occlusionWasApplied && hasCleanChaseOffset) {
+                  camera.position.copy(controls.target).add(cleanChaseOffset);
+                  occlusionWasApplied = false;
+                }
+
+                const tDx = nextTargetX - controls.target.x;
+                const tDy = nextTargetY - controls.target.y;
+                const tDz = nextTargetZ - controls.target.z;
+                controls.target.set(nextTargetX, nextTargetY, nextTargetZ);
+                camera.position.x += tDx;
+                camera.position.y += tDy;
+                camera.position.z += tDz;
+
+                // Gently glide behind the moving vehicle when user isn't manually orbiting
+                if (!userOrbiting && performance.now() - lastOrbitDragMs > 2000 && testCar.state.speedMps > 2.0) {
+                  const ox = camera.position.x - controls.target.x;
+                  const oz = camera.position.z - controls.target.z;
+                  const curYaw = Math.atan2(ox, oz);
+                  let diff = ((testCar.state.heading - curYaw + Math.PI) % (Math.PI * 2)) - Math.PI;
+                  if (diff < -Math.PI) diff += Math.PI * 2;
+                  const rotStep = diff * (1 - Math.exp(-1.55 * delta));
+                  const cosR = Math.cos(rotStep);
+                  const sinR = Math.sin(rotStep);
+                  camera.position.x = controls.target.x + ox * cosR + oz * sinR;
+                  camera.position.z = controls.target.z - ox * sinR + oz * cosR;
+                }
+
+                controls.update();
+
+                if (zoomState.active) {
+                  const curDist = camera.position.distanceTo(controls.target);
+                  const nextDist = THREE.MathUtils.damp(curDist, zoomState.targetDist, 10.0, delta);
+                  _currentDir.subVectors(camera.position, controls.target).normalize();
+                  camera.position.copy(controls.target).addScaledVector(_currentDir, nextDist);
+
+                  if (Math.abs(nextDist - zoomState.targetDist) < Math.max(0.4, zoomState.targetDist * 0.004)) {
+                    camera.position.copy(controls.target).addScaledVector(_currentDir, zoomState.targetDist);
+                    zoomState.active = false;
+                  }
+                }
+
+                // Store clean unoccluded offset so subsequent frames never compound pullback
+                cleanChaseOffset.subVectors(camera.position, controls.target);
+                hasCleanChaseOffset = true;
+
+                // Anti-occlusion: test line-of-sight against buildings and walls
+                const directOcc = findCameraOcclusionFraction(
+                  testCar.state.x,
+                  testCar.state.y + 1.85,
+                  testCar.state.z,
+                  camera.position.x,
+                  camera.position.y,
+                  camera.position.z,
+                  activeCollisionIndex,
+                  activeChunkOffsetX,
+                  activeChunkOffsetZ,
+                  testCar.state.y,
+                );
+
+                let targetOccT = 1.0;
+                let targetLiftY = 0.0;
+
+                if (directOcc.occluded) {
+                  // Try lifting camera cleanly above the roofline first so street visibility stays wide
+                  const clearLift = Math.max(5.5, directOcc.topHeight - camera.position.y + 2.4);
+                  const cappedLift = Math.min(14.5, clearLift);
+                  const elevatedY = camera.position.y + cappedLift;
+                  const elevatedX = controls.target.x + cleanChaseOffset.x * 0.88;
+                  const elevatedZ = controls.target.z + cleanChaseOffset.z * 0.88;
+
+                  const upOcc = findCameraOcclusionFraction(
+                    testCar.state.x,
+                    testCar.state.y + 1.85,
+                    testCar.state.z,
+                    elevatedX,
+                    elevatedY,
+                    elevatedZ,
+                    activeCollisionIndex,
+                    activeChunkOffsetX,
+                    activeChunkOffsetZ,
+                    testCar.state.y,
+                  );
+
+                  if (!upOcc.occluded) {
+                    targetLiftY = cappedLift;
+                    targetOccT = 0.88;
+                  } else {
+                    // Tall building or close compound wall: smoothly pull camera in front of obstruction + lift slightly
+                    const totalDist = Math.max(1, cleanChaseOffset.length());
+                    const minSafeT = Math.min(0.9, Math.max(0.24, 3.8 / totalDist));
+                    targetOccT = Math.max(minSafeT, directOcc.hitT - 0.14);
+                    targetLiftY = Math.min(3.6, cappedLift * 0.28);
+                  }
+                }
+
+                const tSpeed = targetOccT < occlusionPullT ? 14.0 : 4.5;
+                const lSpeed = targetLiftY > occlusionLiftY ? 11.0 : 4.2;
+                occlusionPullT = THREE.MathUtils.damp(occlusionPullT, targetOccT, tSpeed, delta);
+                occlusionLiftY = THREE.MathUtils.damp(occlusionLiftY, targetLiftY, lSpeed, delta);
+
+                if (occlusionPullT < 0.995 || occlusionLiftY > 0.03) {
+                  camera.position.set(
+                    controls.target.x + cleanChaseOffset.x * occlusionPullT,
+                    controls.target.y + cleanChaseOffset.y * occlusionPullT + occlusionLiftY,
+                    controls.target.z + cleanChaseOffset.z * occlusionPullT,
+                  );
+                  camera.lookAt(controls.target);
+                  occlusionWasApplied = true;
+                }
               }
+            } else {
+              controls.enableRotate = true;
+              controls.enableZoom = true;
+              controls.update();
+              occlusionWasApplied = false;
             }
-          }
+          } else {
+            vehicleAudio.setDriveActive(false);
+            controls.enableRotate = true;
+            controls.enableZoom = true;
+            controls.update();
+            occlusionWasApplied = false;
 
-          controls.update();
+            if (zoomState.active) {
+              const curDist = camera.position.distanceTo(controls.target);
+              const nextDist = THREE.MathUtils.damp(curDist, zoomState.targetDist, 10.0, delta);
+              _currentDir.subVectors(camera.position, controls.target).normalize();
+              camera.position.copy(controls.target).addScaledVector(_currentDir, nextDist);
 
-          if (zoomState.active) {
-            const curDist = camera.position.distanceTo(controls.target);
-            const nextDist = THREE.MathUtils.damp(curDist, zoomState.targetDist, 10.0, delta);
-            _currentDir.subVectors(camera.position, controls.target).normalize();
-            camera.position.copy(controls.target).addScaledVector(_currentDir, nextDist);
-
-            if (Math.abs(nextDist - zoomState.targetDist) < Math.max(0.4, zoomState.targetDist * 0.004)) {
-              camera.position.copy(controls.target).addScaledVector(_currentDir, zoomState.targetDist);
-              zoomState.active = false;
+              if (Math.abs(nextDist - zoomState.targetDist) < Math.max(0.4, zoomState.targetDist * 0.004)) {
+                camera.position.copy(controls.target).addScaledVector(_currentDir, zoomState.targetDist);
+                zoomState.active = false;
+              }
             }
           }
 
@@ -1181,6 +1535,7 @@ export default function GlobeCanvas({
           );
 
           const curStreetDist = camera.position.distanceTo(controls.target);
+          updateStreetFogForDist(curStreetDist);
           if (curStreetDist > STREET_EXIT_METERS && !zoomState.active && !driveModeRef.current) {
             exitStreetMode(2.25);
           } else {
@@ -1189,7 +1544,8 @@ export default function GlobeCanvas({
           }
 
           const camMoved = _prevCamPos.distanceToSquared(camera.position) > 1e-4;
-          const needsNext = zoomState.active || camMoved || drivingActive || chunkRevealProgress < 1;
+          const trafficAlive = !isSoftwareGl && Boolean(activeStreetData && activeElevation);
+          const needsNext = zoomState.active || camMoved || drivingActive || trafficAlive || chunkRevealProgress < 1;
           const done = () => {
             renderBusy = false;
             if (renderDirty || needsNext) requestRender();
@@ -1293,6 +1649,14 @@ export default function GlobeCanvas({
         applyLightingForMode('orbital', solarLightingRef.current, altKm);
         graticule.updateOpacity(altRatio);
         marker.updateScale(camDist);
+        oceanFleet.update(delta, camDist);
+
+        if (altKm <= 380) {
+          const focusGeo = flyState.active
+            ? vector3ToLatLon(flyState.targetDir)
+            : vector3ToLatLon(camera.position);
+          maybeEarlyHighAltPrefetch(focusGeo.lat, focusGeo.lon, altKm);
+        }
 
         const vpHeight = container?.clientHeight || window.innerHeight;
         tileManager.update(camera, vpHeight);
@@ -1302,7 +1666,8 @@ export default function GlobeCanvas({
 
         const camMoved = _prevCamPos.distanceToSquared(camera.position) > 1e-8;
         const keepSpinning = !isSoftwareGl && autoSpinRef.current;
-        const needsNext = flyState.active || zoomState.active || camMoved || keepSpinning;
+        const oceanAlive = !isSoftwareGl;
+        const needsNext = flyState.active || zoomState.active || camMoved || keepSpinning || oceanAlive;
 
         const done = () => {
           renderBusy = false;
@@ -1523,19 +1888,29 @@ export default function GlobeCanvas({
         controls.autoRotate = viewMode === 'orbital' && !isSoftwareGl && v;
         requestRender();
       },
+      setForceOffline: (v: boolean) => {
+        tileManager.setForceOffline(v);
+        requestRender();
+      },
       setDriveMode: (enabled: boolean) => {
         if (!enabled || viewMode !== 'street') {
           testCar.group.visible = false;
           testCar.state.speedMps = 0;
           carSpeedKmh = 0;
           pendingCarRoadSnap = false;
+          controls.enableRotate = true;
+          controls.enableZoom = true;
+          controls.minDistance = STREET_MIN_DIST;
+          occlusionWasApplied = false;
+          vehicleAudio.setDriveActive(false);
           pushTelemetry(true);
           requestRender();
           return;
         }
 
+        vehicleAudio.setDriveActive(true);
         if (carPlacedInStreet) {
-          // Preserve car's exact current world position and heading
+          // Preserve vehicle's exact current world position and heading
           pendingCarRoadSnap = false;
           testCar.group.visible = true;
           if (followCarRef.current) focusChaseCameraOnCar(false);
@@ -1550,6 +1925,100 @@ export default function GlobeCanvas({
         pushTelemetry(true);
         requestRender();
       },
+      setDriveCameraMode: (mode: DriveCameraMode) => {
+        driveCameraModeRef.current = mode;
+        if (viewMode === 'street' && driveModeRef.current && followCarRef.current) {
+          focusChaseCameraOnCar(true);
+        }
+        requestRender();
+      },
+      setVehicle: (id: VehicleId) => {
+        testCar.setVehicle(id);
+        if (viewMode === 'street' && driveModeRef.current) {
+          const spec = testCar.getVehicleSpec();
+          const trafficBoxes = aiTraffic.getColliders();
+          if (
+            !isVehicleFootprintClear(
+              testCar.state.x,
+              testCar.state.z,
+              testCar.state.heading,
+              spec.halfWidth,
+              spec.halfLength,
+              activeCollisionIndex,
+              activeChunkOffsetX,
+              activeChunkOffsetZ,
+              trafficBoxes,
+              0.25,
+            )
+          ) {
+            const pushed = resolveVehicleCollision(
+              testCar.state.x,
+              testCar.state.z,
+              testCar.state.heading,
+              0,
+              spec.halfWidth,
+              spec.halfLength,
+              activeCollisionIndex,
+              activeChunkOffsetX,
+              activeChunkOffsetZ,
+              trafficBoxes,
+            );
+            testCar.state.x = pushed.x;
+            testCar.state.z = pushed.z;
+            if (
+              !isVehicleFootprintClear(
+                testCar.state.x,
+                testCar.state.z,
+                testCar.state.heading,
+                spec.halfWidth,
+                spec.halfLength,
+                activeCollisionIndex,
+                activeChunkOffsetX,
+                activeChunkOffsetZ,
+                trafficBoxes,
+                0.2,
+              )
+            ) {
+              const waterPolys = activeStreetData?.polygons.filter((p) => p.kind === 'water').map((p) => p.points) || [];
+              const safe = findNearbyClearSpot(
+                testCar.state.x,
+                testCar.state.z,
+                testCar.state.heading,
+                activeStreetData?.roads || [],
+                activeElevation,
+                activeChunkOffsetX,
+                activeChunkOffsetZ,
+                waterPolys,
+                activeCollisionIndex,
+                spec.halfWidth,
+                spec.halfLength,
+                trafficBoxes,
+              );
+              testCar.placeAt(safe.x, safe.z, safe.heading, safe.y);
+            }
+          }
+          if (followCarRef.current) {
+            const curDist = camera.position.distanceTo(controls.target);
+            const desired = spec.cameraDist;
+            if (Math.abs(curDist - desired) > 4.5) {
+              focusChaseCameraOnCar(true);
+            }
+          }
+        }
+        requestRender();
+      },
+      setQuality: (q: GraphicsQuality) => {
+        applyQualityConfig(q);
+        requestRender();
+      },
+      setAudioMuted: (m: boolean) => {
+        vehicleAudio.setMuted(m);
+      },
+      honkHorn: () => {
+        if (viewMode === 'street' && driveModeRef.current) {
+          vehicleAudio.playHorn(testCar.getVehicleSpec().hornKind);
+        }
+      },
       recenterCar: () => {
         if (viewMode === 'street' && driveModeRef.current) {
           focusChaseCameraOnCar(true);
@@ -1559,6 +2028,7 @@ export default function GlobeCanvas({
       recoverCar: () => {
         if (viewMode !== 'street' || !driveModeRef.current) return;
         const waterPolys = activeStreetData?.polygons.filter((p) => p.kind === 'water').map((p) => p.points) || [];
+        const spec = testCar.getVehicleSpec();
         const spawn = findNearestRoadSpawn(
           testCar.state.x,
           testCar.state.z,
@@ -1567,8 +2037,42 @@ export default function GlobeCanvas({
           activeChunkOffsetX,
           activeChunkOffsetZ,
           waterPolys,
+          activeCollisionIndex,
+          spec.halfWidth,
+          spec.halfLength,
+          aiTraffic.getColliders(),
+          testCar.state.heading,
         );
         testCar.placeAt(spawn.x, spawn.z, spawn.heading, spawn.y);
+        testCar.group.visible = true;
+        carPlacedInStreet = true;
+        pendingCarRoadSnap = false;
+        carSpeedKmh = 0;
+        if (followCarRef.current) {
+          focusChaseCameraOnCar(true);
+        }
+        pushTelemetry(true);
+        requestRender();
+      },
+      replaceNearby: () => {
+        if (viewMode !== 'street' || !driveModeRef.current) return;
+        const waterPolys = activeStreetData?.polygons.filter((p) => p.kind === 'water').map((p) => p.points) || [];
+        const spec = testCar.getVehicleSpec();
+        const clearSpot = findNearbyClearSpot(
+          testCar.state.x,
+          testCar.state.z,
+          testCar.state.heading,
+          activeStreetData?.roads || [],
+          activeElevation,
+          activeChunkOffsetX,
+          activeChunkOffsetZ,
+          waterPolys,
+          activeCollisionIndex,
+          spec.halfWidth,
+          spec.halfLength,
+          aiTraffic.getColliders(),
+        );
+        testCar.placeAt(clearSpot.x, clearSpot.z, clearSpot.heading, clearSpot.y);
         testCar.group.visible = true;
         carPlacedInStreet = true;
         pendingCarRoadSnap = false;
@@ -1711,12 +2215,15 @@ export default function GlobeCanvas({
         activeStreetWorld.dispose();
         activeStreetWorld = null;
       }
+      aiTraffic.dispose();
+      vehicleAudio.dispose();
       testCar.dispose();
       greenApronGeom.dispose();
       greenApronMat.dispose();
       skyDome.dispose();
       controls.dispose();
       tileManager.dispose();
+      oceanFleet.dispose();
       marker.dispose();
       starfield.dispose();
       graticule.dispose();
@@ -1764,6 +2271,28 @@ export default function GlobeCanvas({
   }, [driveMode]);
 
   useEffect(() => {
+    engineRef.current?.setDriveCameraMode(driveCameraMode);
+  }, [driveCameraMode]);
+
+  useEffect(() => {
+    engineRef.current?.setVehicle(activeVehicleId);
+  }, [activeVehicleId]);
+
+  useEffect(() => {
+    engineRef.current?.setQuality(quality);
+  }, [quality]);
+
+  useEffect(() => {
+    engineRef.current?.setAudioMuted(audioMuted);
+  }, [audioMuted]);
+
+  useEffect(() => {
+    if (hornNonce > 0) {
+      engineRef.current?.honkHorn();
+    }
+  }, [hornNonce]);
+
+  useEffect(() => {
     if (driveWakeNonce > 0) {
       engineRef.current?.wakeLoop();
     }
@@ -1782,6 +2311,13 @@ export default function GlobeCanvas({
   }, [recoverCarNonce]);
 
   useEffect(() => {
+    if (replaceNearbyNonce > 0) {
+      engineRef.current?.replaceNearby();
+    }
+  }, [replaceNearbyNonce]);
+
+  useEffect(() => {
+    engineRef.current?.setForceOffline(forceOffline);
     engineRef.current?.reloadStreetIfActive();
   }, [forceOffline]);
 

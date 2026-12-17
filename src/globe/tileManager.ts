@@ -3,6 +3,7 @@ import { OsmLayerConfig, resolveTileUrl } from './osmLayers';
 import {
   buildSphericalTileGeometry,
   GLOBE_RADIUS,
+  latDegToMercatorY,
   latLonToVector3,
   tileCenterLatLon,
   tileKey,
@@ -11,12 +12,13 @@ import {
   fetchAndCacheTileBlob,
   readCachedTileBlob,
   registerCacheResetListener,
+  writeCachedTileBlob,
 } from '../street/offlineCache';
 
 const BASE_ZOOM = 2;
 const MAX_ACTIVE_LEAVES = 64;
 const MAX_CACHE_SIZE = 440;
-const MAX_CONCURRENT_REQUESTS = 6;
+const MAX_CONCURRENT_REQUESTS = 10;
 
 type TileStatus = 'queued' | 'loading' | 'loaded' | 'error';
 
@@ -53,6 +55,8 @@ export class OsmTileManager {
   private onTileUpdate: () => void;
 
   private cache = new Map<string, TileEntry>();
+  private revalidatedSessionKeys = new Set<string>();
+  private forceOffline = false;
   private inFlight = 0;
   private frameCounter = 0;
   private currentFocusZoom = 2;
@@ -71,9 +75,14 @@ export class OsmTileManager {
     this.group.name = 'OsmTileGroup';
     this.unregisterCacheReset = registerCacheResetListener(() => {
       this.layerGeneration += 1;
+      this.revalidatedSessionKeys.clear();
       this.clearAllTiles();
       this.onTileUpdate();
     });
+  }
+
+  public setForceOffline(offline: boolean): void {
+    this.forceOffline = offline;
   }
 
   public getCurrentLayer(): OsmLayerConfig {
@@ -112,7 +121,30 @@ export class OsmTileManager {
     if (this.layer.id === layer.id) return;
     this.layer = layer;
     this.layerGeneration += 1;
+    this.revalidatedSessionKeys.clear();
     this.clearAllTiles();
+  }
+
+  /**
+   * Pre-warms nearby Z14/Z15/Z16 tiles early while zooming down from high altitude
+   * so cached tiles render immediately and newer online data is fetched silently ahead of handoff.
+   */
+  public prefetchAreaTiles(lat: number, lon: number, zooms: number[]): void {
+    if (this.disposed || this.forceOffline || !navigator.onLine) return;
+    for (const z of zooms) {
+      if (z > this.layer.maxZoom || z < BASE_ZOOM) continue;
+      const n = Math.pow(2, z);
+      const cx = ((Math.floor(((lon + 180) / 360) * n) % n) + n) % n;
+      const cy = Math.max(0, Math.min(n - 1, Math.floor(latDegToMercatorY(lat) * n)));
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const tx = (((cx + dx) % n) + n) % n;
+          const ty = Math.max(0, Math.min(n - 1, cy + dy));
+          this.ensureTileEntry(z, tx, ty, 300 + z);
+        }
+      }
+    }
+    this.pumpQueue();
   }
 
   public getStats(): TileStats {
@@ -319,6 +351,36 @@ export class OsmTileManager {
     }
   }
 
+  private buildTileTexture(img: HTMLImageElement): THREE.Texture {
+    const texture = new THREE.Texture(img);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.wrapS = THREE.ClampToEdgeWrapping;
+    texture.wrapT = THREE.ClampToEdgeWrapping;
+    texture.minFilter = THREE.LinearMipmapLinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.anisotropy = this.maxAnisotropy;
+    texture.generateMipmaps = true;
+    texture.needsUpdate = true;
+    return texture;
+  }
+
+  private decodeBlobToImage(blob: Blob): Promise<HTMLImageElement | null> {
+    return new Promise((resolve) => {
+      const objUrl = URL.createObjectURL(blob);
+      const img = new Image();
+      img.decoding = 'async';
+      img.onload = () => {
+        URL.revokeObjectURL(objUrl);
+        resolve(img.naturalWidth > 0 ? img : null);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objUrl);
+        resolve(null);
+      };
+      img.src = objUrl;
+    });
+  }
+
   private fetchTile(entry: TileEntry): void {
     entry.status = 'loading';
     this.inFlight += 1;
@@ -327,27 +389,28 @@ export class OsmTileManager {
     const url = resolveTileUrl(this.layer, entry.z, entry.x, entry.y);
     const cacheBlobKey = `${this.layer.id}/${entry.z}/${entry.x}/${entry.y}`;
 
-    const completeWithImage = (img: HTMLImageElement) => {
-      this.inFlight = Math.max(0, this.inFlight - 1);
+    const completeWithImage = (img: HTMLImageElement, releaseSlot = true) => {
+      if (releaseSlot) {
+        this.inFlight = Math.max(0, this.inFlight - 1);
+      }
       if (this.disposed || gen !== this.layerGeneration || !this.cache.has(entry.key)) {
-        this.pumpQueue();
+        if (releaseSlot) this.pumpQueue();
         return;
       }
 
-      const texture = new THREE.Texture(img);
-      texture.colorSpace = THREE.SRGBColorSpace;
-      texture.wrapS = THREE.ClampToEdgeWrapping;
-      texture.wrapT = THREE.ClampToEdgeWrapping;
-      texture.minFilter = THREE.LinearMipmapLinearFilter;
-      texture.magFilter = THREE.LinearFilter;
-      texture.anisotropy = this.maxAnisotropy;
-      texture.generateMipmaps = true;
-      texture.needsUpdate = true;
-
+      const texture = this.buildTileTexture(img);
       entry.image = img;
-      this.attachTextureToEntry(entry, texture);
+      if (entry.mesh) {
+        const oldTex = entry.texture;
+        entry.texture = texture;
+        entry.mesh.material.map = texture;
+        entry.mesh.material.needsUpdate = true;
+        oldTex?.dispose();
+      } else {
+        this.attachTextureToEntry(entry, texture);
+      }
       this.onTileUpdate();
-      this.pumpQueue();
+      if (releaseSlot) this.pumpQueue();
     };
 
     const handleFailure = () => {
@@ -357,7 +420,7 @@ export class OsmTileManager {
         return;
       }
 
-      if (entry.retries < 1) {
+      if (entry.retries < 1 && !this.forceOffline && navigator.onLine) {
         entry.retries += 1;
         entry.status = 'queued';
         setTimeout(() => {
@@ -374,7 +437,7 @@ export class OsmTileManager {
     };
 
     const loadDirectImage = () => {
-      if (!navigator.onLine) {
+      if (this.forceOffline || !navigator.onLine) {
         handleFailure();
         return;
       }
@@ -386,30 +449,70 @@ export class OsmTileManager {
       img.src = url;
     };
 
-    void (async () => {
-      const cachedBlob = await readCachedTileBlob(cacheBlobKey);
-      const blob = cachedBlob ?? (navigator.onLine ? await fetchAndCacheTileBlob(url, cacheBlobKey, 5000) : null);
-      if (blob) {
-        const objUrl = URL.createObjectURL(blob);
-        const img = new Image();
-        img.decoding = 'async';
-        img.onload = () => {
-          URL.revokeObjectURL(objUrl);
-          completeWithImage(img);
-        };
-        img.onerror = () => {
-          URL.revokeObjectURL(objUrl);
-          loadDirectImage();
-        };
-        img.src = objUrl;
+    // Silently revalidate an already-displayed cached tile against online servers
+    const silentRevalidateOnline = async (cachedSize: number) => {
+      if (
+        this.disposed ||
+        this.forceOffline ||
+        !navigator.onLine ||
+        this.revalidatedSessionKeys.has(cacheBlobKey)
+      ) {
         return;
+      }
+      this.revalidatedSessionKeys.add(cacheBlobKey);
+
+      const ctrl = new AbortController();
+      const timer = window.setTimeout(() => ctrl.abort(), 5000);
+      try {
+        const res = await fetch(url, { mode: 'cors', signal: ctrl.signal });
+        clearTimeout(timer);
+        if (!res.ok) return;
+        const freshBlob = await res.blob();
+        if (freshBlob.size <= 64 || freshBlob.size === cachedSize) return;
+        await writeCachedTileBlob(cacheBlobKey, freshBlob);
+        if (this.disposed || gen !== this.layerGeneration || !this.cache.has(entry.key)) return;
+        const freshImg = await this.decodeBlobToImage(freshBlob);
+        if (freshImg) {
+          completeWithImage(freshImg, false);
+        }
+      } catch {
+        clearTimeout(timer);
+      }
+    };
+
+    void (async () => {
+      // 1. Offline-first: check cached IndexedDB/Cache API tile immediately and render as-is
+      const cachedBlob = await readCachedTileBlob(cacheBlobKey);
+      if (cachedBlob) {
+        const img = await this.decodeBlobToImage(cachedBlob);
+        if (img) {
+          completeWithImage(img, true);
+          // Silently check for fresher online data in background without delaying display
+          void silentRevalidateOnline(cachedBlob.size);
+          return;
+        }
+      }
+
+      if (this.forceOffline || !navigator.onLine) {
+        handleFailure();
+        return;
+      }
+
+      // 2. Otherwise fetch from network and persist to IndexedDB
+      const fetchedBlob = await fetchAndCacheTileBlob(url, cacheBlobKey, 5000);
+      if (fetchedBlob) {
+        this.revalidatedSessionKeys.add(cacheBlobKey);
+        const img = await this.decodeBlobToImage(fetchedBlob);
+        if (img) {
+          completeWithImage(img, true);
+          return;
+        }
       }
       loadDirectImage();
     })();
   }
 
   private attachTextureToEntry(entry: TileEntry, texture: THREE.Texture): void {
-    // Coarser tiles sit slightly recessed so high-zoom street tiles sit flush at exact ground radius
     const radius =
       entry.z === BASE_ZOOM
         ? GLOBE_RADIUS * 0.999975
@@ -447,14 +550,35 @@ export class OsmTileManager {
     canvas.width = 128;
     canvas.height = 128;
     const ctx = canvas.getContext('2d')!;
-    ctx.fillStyle = this.layer.oceanFallbackColor;
-    ctx.fillRect(0, 0, 128, 128);
-    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(0.5, 0.5, 127, 127);
-    ctx.fillStyle = 'rgba(255,255,255,0.22)';
-    ctx.font = '10px monospace';
-    ctx.fillText(`${z}/${x}/${y}`, 8, 18);
+
+    // Prefer cropping loaded ancestor tile so uncached land squares never turn solid blue
+    const ancestor = z > BASE_ZOOM ? this.getBestAncestorTile(z - 1, x >> 1, y >> 1) : null;
+    if (ancestor) {
+      const dz = z - ancestor.z;
+      const scale = 1 << dz;
+      const localX = x % scale;
+      const localY = y % scale;
+      const sw = ancestor.image.naturalWidth / scale;
+      const sh = ancestor.image.naturalHeight / scale;
+      ctx.drawImage(
+        ancestor.image,
+        localX * sw,
+        localY * sh,
+        sw,
+        sh,
+        0,
+        0,
+        128,
+        128,
+      );
+    } else {
+      // Earth-neutral dark green/slate cartographic grid (never solid ocean blue over land)
+      ctx.fillStyle = '#243328';
+      ctx.fillRect(0, 0, 128, 128);
+      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(0.5, 0.5, 127, 127);
+    }
 
     const tex = new THREE.CanvasTexture(canvas);
     tex.colorSpace = THREE.SRGBColorSpace;

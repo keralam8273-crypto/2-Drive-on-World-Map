@@ -9,6 +9,7 @@ import {
   fetchAndCacheTileBlob,
   readCachedTileBlob,
   registerCacheResetListener,
+  writeCachedTileBlob,
 } from './offlineCache';
 
 export interface TileImageLookup {
@@ -33,9 +34,11 @@ export interface StreetUnderlayHandle {
 const MAX_STREET_TILE_CACHE = 240;
 const streetTileImageCache = new Map<string, HTMLImageElement>();
 const inFlightTileLoads = new Map<string, Promise<HTMLImageElement | null>>();
+const revalidatedStreetKeys = new Set<string>();
 
 registerCacheResetListener(() => {
   streetTileImageCache.clear();
+  revalidatedStreetKeys.clear();
 });
 
 function getCachedOrGlobeTile(
@@ -92,6 +95,7 @@ function loadTileImage(
   x: number,
   y: number,
   forceOffline = false,
+  onBackgroundRefresh?: () => void,
 ): Promise<HTMLImageElement | null> {
   const key = `${layer.id}/${z}/${x}/${y}`;
   const existing = streetTileImageCache.get(key);
@@ -103,13 +107,40 @@ function loadTileImage(
   if (inflight) return inflight;
 
   const promise = (async (): Promise<HTMLImageElement | null> => {
-    // 1. Check persistent IndexedDB / Cache API first (works offline too)
+    const url = resolveTileUrl(layer, z, x, y);
+
+    // 1. Check persistent IndexedDB / Cache API first -> display cached 2D tile immediately!
     const cachedBlob = await readCachedTileBlob(key);
     if (cachedBlob) {
       const img = await imageFromBlob(cachedBlob);
       if (img) {
         cacheTileImage(key, img);
         inFlightTileLoads.delete(key);
+
+        // Silently check for newer online tile in background without blocking or clearing current display
+        if (!forceOffline && navigator.onLine && !revalidatedStreetKeys.has(key)) {
+          revalidatedStreetKeys.add(key);
+          void (async () => {
+            const ctrl = new AbortController();
+            const timer = window.setTimeout(() => ctrl.abort(), 5000);
+            try {
+              const res = await fetch(url, { mode: 'cors', signal: ctrl.signal });
+              clearTimeout(timer);
+              if (!res.ok) return;
+              const freshBlob = await res.blob();
+              if (freshBlob.size > 64 && freshBlob.size !== cachedBlob.size) {
+                await writeCachedTileBlob(key, freshBlob);
+                const freshImg = await imageFromBlob(freshBlob);
+                if (freshImg) {
+                  cacheTileImage(key, freshImg);
+                  onBackgroundRefresh?.();
+                }
+              }
+            } catch {
+              clearTimeout(timer);
+            }
+          })();
+        }
         return img;
       }
     }
@@ -119,11 +150,10 @@ function loadTileImage(
       return null;
     }
 
-    const url = resolveTileUrl(layer, z, x, y);
-
     // 2. Fetch and persist blob to browser storage when CORS permits
     const fetchedBlob = await fetchAndCacheTileBlob(url, key, 5200);
     if (fetchedBlob) {
+      revalidatedStreetKeys.add(key);
       const img = await imageFromBlob(fetchedBlob);
       if (img) {
         cacheTileImage(key, img);
@@ -444,14 +474,14 @@ export function createStreetTileUnderlay(
 
   for (const t of primaryTiles) {
     if (!getCachedOrGlobeTile(layer, zPrimary, t.x, t.y, globeLookup)) {
-      void loadTileImage(layer, zPrimary, t.x, t.y, forceOffline).then((img) => {
+      void loadTileImage(layer, zPrimary, t.x, t.y, forceOffline, scheduleRepaint).then((img) => {
         if (img && !disposed) scheduleRepaint();
       });
     }
   }
   for (const t of detailTiles) {
     if (!getCachedOrGlobeTile(layer, zDetail, t.x, t.y, globeLookup)) {
-      void loadTileImage(layer, zDetail, t.x, t.y, forceOffline).then((img) => {
+      void loadTileImage(layer, zDetail, t.x, t.y, forceOffline, scheduleRepaint).then((img) => {
         if (img && !disposed) scheduleRepaint();
       });
     }

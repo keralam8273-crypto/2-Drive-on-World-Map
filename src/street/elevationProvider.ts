@@ -2,6 +2,7 @@ import { latDegToMercatorY } from '../globe/projection';
 import {
   fetchAndCacheTileBlob,
   readCachedElevation,
+  readCachedTileBlob,
   registerCacheResetListener,
   writeCachedElevation,
 } from './offlineCache';
@@ -88,7 +89,12 @@ function decodeBlobToTilePixels(blob: Blob): Promise<Uint8ClampedArray | null> {
   });
 }
 
-async function loadTerrariumTilePixels(z: number, x: number, y: number): Promise<Uint8ClampedArray | null> {
+async function loadTerrariumTilePixels(
+  z: number,
+  x: number,
+  y: number,
+  localOnly = false,
+): Promise<Uint8ClampedArray | null> {
   const key = `${z}/${x}/${y}`;
   if (tilePixelCache.has(key)) {
     return tilePixelCache.get(key) ?? null;
@@ -96,7 +102,9 @@ async function loadTerrariumTilePixels(z: number, x: number, y: number): Promise
 
   const url = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
   const cacheBlobKey = `terrarium/${key}`;
-  const blob = await fetchAndCacheTileBlob(url, cacheBlobKey, 3200);
+  const blob = localOnly
+    ? await readCachedTileBlob(cacheBlobKey)
+    : await fetchAndCacheTileBlob(url, cacheBlobKey, 3200);
   if (blob) {
     const pixels = await decodeBlobToTilePixels(blob);
     if (pixels) {
@@ -105,7 +113,7 @@ async function loadTerrariumTilePixels(z: number, x: number, y: number): Promise
     }
   }
 
-  if (!navigator.onLine) return null;
+  if (localOnly || !navigator.onLine) return null;
 
   return new Promise((resolve) => {
     const img = new Image();
@@ -260,35 +268,33 @@ export async function sampleLocalElevationGrid(
 
   let usedTerrarium = false;
   const tiles = new Map<string, Uint8ClampedArray>();
-
-  if (!forceOffline && navigator.onLine) {
-    const n = Math.pow(2, TERRARIUM_ZOOM);
-    const minGeo = localMetersToLatLon(-halfExtentMeters, halfExtentMeters, centerLat, centerLon);
-    const maxGeo = localMetersToLatLon(halfExtentMeters, -halfExtentMeters, centerLat, centerLon);
-
-    const txMin = Math.floor(((minGeo.lon + 180) / 360) * n);
-    const txMax = Math.floor(((maxGeo.lon + 180) / 360) * n);
-    const tyMin = Math.floor(latDegToMercatorY(maxGeo.lat) * n);
-    const tyMax = Math.floor(latDegToMercatorY(minGeo.lat) * n);
-
-    const jobs: Promise<void>[] = [];
-    for (let tx = txMin; tx <= txMax; tx++) {
-      for (let ty = tyMin; ty <= tyMax; ty++) {
-        const wrappedX = ((tx % n) + n) % n;
-        const clampedY = Math.max(0, Math.min(n - 1, ty));
-        const key = `${TERRARIUM_ZOOM}/${wrappedX}/${clampedY}`;
-        jobs.push(
-          loadTerrariumTilePixels(TERRARIUM_ZOOM, wrappedX, clampedY).then((pixels) => {
-            if (pixels) tiles.set(key, pixels);
-          }),
-        );
-      }
-    }
-    await Promise.all(jobs);
-    usedTerrarium = tiles.size > 0;
-  }
+  const localOnly = forceOffline || !navigator.onLine;
 
   const n = Math.pow(2, TERRARIUM_ZOOM);
+  const minGeo = localMetersToLatLon(-halfExtentMeters, halfExtentMeters, centerLat, centerLon);
+  const maxGeo = localMetersToLatLon(halfExtentMeters, -halfExtentMeters, centerLat, centerLon);
+
+  const txMin = Math.floor(((minGeo.lon + 180) / 360) * n);
+  const txMax = Math.floor(((maxGeo.lon + 180) / 360) * n);
+  const tyMin = Math.floor(latDegToMercatorY(maxGeo.lat) * n);
+  const tyMax = Math.floor(latDegToMercatorY(minGeo.lat) * n);
+
+  const jobs: Promise<void>[] = [];
+  for (let tx = txMin; tx <= txMax; tx++) {
+    for (let ty = tyMin; ty <= tyMax; ty++) {
+      const wrappedX = ((tx % n) + n) % n;
+      const clampedY = Math.max(0, Math.min(n - 1, ty));
+      const key = `${TERRARIUM_ZOOM}/${wrappedX}/${clampedY}`;
+      jobs.push(
+        loadTerrariumTilePixels(TERRARIUM_ZOOM, wrappedX, clampedY, localOnly).then((pixels) => {
+          if (pixels) tiles.set(key, pixels);
+        }),
+      );
+    }
+  }
+  await Promise.all(jobs);
+  usedTerrarium = tiles.size > 0;
+
   let minRaw = Infinity;
   let maxRaw = -Infinity;
   let sumRaw = 0;
@@ -400,8 +406,51 @@ export async function sampleLocalElevationGrid(
   };
 }
 
+export function getTerrariumTileRequests(
+  centerLat: number,
+  centerLon: number,
+  halfExtentMeters = 680,
+): { cacheBlobKey: string; url: string }[] {
+  const n = Math.pow(2, TERRARIUM_ZOOM);
+  const minGeo = localMetersToLatLon(-halfExtentMeters, halfExtentMeters, centerLat, centerLon);
+  const maxGeo = localMetersToLatLon(halfExtentMeters, -halfExtentMeters, centerLat, centerLon);
+
+  const txMin = Math.floor(((minGeo.lon + 180) / 360) * n);
+  const txMax = Math.floor(((maxGeo.lon + 180) / 360) * n);
+  const tyMin = Math.floor(latDegToMercatorY(maxGeo.lat) * n);
+  const tyMax = Math.floor(latDegToMercatorY(minGeo.lat) * n);
+
+  const out: { cacheBlobKey: string; url: string }[] = [];
+  const seen = new Set<string>();
+  for (let tx = txMin; tx <= txMax; tx++) {
+    for (let ty = tyMin; ty <= tyMax; ty++) {
+      const wrappedX = ((tx % n) + n) % n;
+      const clampedY = Math.max(0, Math.min(n - 1, ty));
+      const key = `${TERRARIUM_ZOOM}/${wrappedX}/${clampedY}`;
+      const cacheBlobKey = `terrarium/${key}`;
+      if (seen.has(cacheBlobKey)) continue;
+      seen.add(cacheBlobKey);
+      out.push({
+        cacheBlobKey,
+        url: `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${key}.png`,
+      });
+    }
+  }
+  return out;
+}
+
+export async function processCachedElevationLocalOnly(
+  lat: number,
+  lon: number,
+  halfExtentMeters = 680,
+  gridSegments = 76,
+): Promise<ElevationField> {
+  return sampleLocalElevationGrid(lat, lon, halfExtentMeters, gridSegments, true);
+}
+
 export async function precacheElevationChunk(lat: number, lon: number): Promise<number> {
   const field = await sampleLocalElevationGrid(lat, lon, 680, 76, false);
   return field.heights.length * 4 + 256;
 }
+
 

@@ -1,22 +1,40 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import GlobeCanvas, { FlyToTarget, TelemetryState } from './components/GlobeCanvas';
+import GlobeCanvas, { DriveCameraMode, FlyToTarget, TelemetryState } from './components/GlobeCanvas';
 import GlobeOverlay from './components/GlobeOverlay';
 import { OSM_LAYERS, OsmLayerConfig } from './globe/osmLayers';
-import { precacheElevationChunk, sampleLocalElevationGrid } from './street/elevationProvider';
-import { precacheOsmChunk } from './street/osmStreetData';
+import { getTerrariumTileRequests, processCachedElevationLocalOnly } from './street/elevationProvider';
+import { downloadRawOsmChunk, precacheOsmChunk, processCachedRawOsmChunk } from './street/osmStreetData';
 import {
   CacheStats,
   clearAllBrowserCache,
   clearRegionSetupFlag,
   downloadInitialRegionPack,
   getCacheStats,
+  getLocationCacheKey,
   getSavedRegionSetup,
   PackDownloadProgress,
+  readCachedOsmJson,
   REGION_PACK_OPTIONS,
+  RegionPackOption,
+  registerCachedPlace,
   saveRegionSetup,
 } from './street/offlineCache';
 import { classifyRegion, KADAPPURAM_PRESET } from './street/regionProfile';
+import { GraphicsQuality } from './street/streetWorldBuilder';
 import { DriveInputState } from './street/testCar';
+import { VehicleId } from './street/vehicles/vehicleRegistry';
+
+const QUALITY_STORAGE_KEY = 'terraosm_graphics_quality_v1';
+
+function readInitialQuality(): GraphicsQuality {
+  try {
+    const saved = localStorage.getItem(QUALITY_STORAGE_KEY);
+    if (saved === 'low' || saved === 'medium' || saved === 'high') return saved;
+  } catch {
+    // ignore storage failures
+  }
+  return 'medium';
+}
 
 export default function App() {
   const savedSetup = getSavedRegionSetup();
@@ -29,9 +47,16 @@ export default function App() {
 
   const [driveMode, setDriveMode] = useState(false);
   const [followCar, setFollowCar] = useState(true);
+  const [driveCameraMode, setDriveCameraMode] = useState<DriveCameraMode>('chase');
+  const [activeVehicleId, setActiveVehicleId] = useState<VehicleId>('car');
+  const [quality, setQuality] = useState<GraphicsQuality>(readInitialQuality);
+  const [audioMuted, setAudioMuted] = useState(false);
+  const [hornNonce, setHornNonce] = useState(0);
+  const [phoneOpen, setPhoneOpen] = useState(false);
   const [driveWakeNonce, setDriveWakeNonce] = useState(0);
   const [recenterCarNonce, setRecenterCarNonce] = useState(0);
   const [recoverCarNonce, setRecoverCarNonce] = useState(0);
+  const [replaceNearbyNonce, setReplaceNearbyNonce] = useState(0);
   const driveInputRef = useRef<DriveInputState>({
     forward: false,
     backward: false,
@@ -89,6 +114,15 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [refreshCacheStats]);
 
+  const handleChangeQuality = useCallback((next: GraphicsQuality) => {
+    setQuality(next);
+    try {
+      localStorage.setItem(QUALITY_STORAGE_KEY, next);
+    } catch {
+      // ignore storage failures
+    }
+  }, []);
+
   const resetDriveInputs = useCallback(() => {
     driveInputRef.current.forward = false;
     driveInputRef.current.backward = false;
@@ -108,13 +142,29 @@ export default function App() {
 
   const handleToggleDriveMode = useCallback(() => {
     resetDriveInputs();
+    setPhoneOpen(false);
     setDriveMode((prev) => !prev);
   }, [resetDriveInputs]);
 
+  const handleCycleDriveCamera = useCallback(() => {
+    setDriveCameraMode((prev) => (prev === 'chase' ? 'wide' : prev === 'wide' ? 'hood' : 'chase'));
+  }, []);
+
   const handleExitDriveMode = useCallback(() => {
     resetDriveInputs();
+    setPhoneOpen(false);
     setDriveMode(false);
   }, [resetDriveInputs]);
+
+  const handleSetPhoneOpen = useCallback(
+    (open: boolean) => {
+      if (open) {
+        resetDriveInputs();
+      }
+      setPhoneOpen(open);
+    },
+    [resetDriveInputs],
+  );
 
   const handleFlyTo = useCallback(
     (
@@ -124,10 +174,13 @@ export default function App() {
       showMarker = true,
       label?: string,
       localLabel?: string,
+      preserveDrive = false,
     ) => {
       setAutoSpin(false);
       resetDriveInputs();
-      setDriveMode(false);
+      if (!preserveDrive) {
+        setDriveMode(false);
+      }
       setPinnedLabel(showMarker && label ? label : null);
       setFlyTo((prev) => ({
         lat,
@@ -155,8 +208,10 @@ export default function App() {
     setDownloadingPack(false);
     setPackProgress(null);
     resetDriveInputs();
+    setPhoneOpen(false);
     setDriveMode(false);
     setFollowCar(true);
+    setDriveCameraMode('chase');
     setForceOffline(false);
     setAutoSpin(false);
     setSolarLighting(false);
@@ -199,12 +254,18 @@ export default function App() {
           regionOpt,
           activeLayer,
           mb * 1024 * 1024,
-          async (lat, lon) => {
-            const elev = await sampleLocalElevationGrid(lat, lon, 680, 76, false);
-            const prof = classifyRegion(lat, lon, elev.meanRawElev);
-            return precacheOsmChunk(lat, lon, prof, elev);
+          {
+            getTerrariumTilesForCenter: (lat, lon) => getTerrariumTileRequests(lat, lon, 680),
+            fetchRawOsmSector: (lat, lon, signal) => downloadRawOsmChunk(lat, lon, 680, signal),
+            processLocalElevSector: async (lat, lon) => {
+              await processCachedElevationLocalOnly(lat, lon, 680, 76);
+            },
+            processLocalOsmSector: async (lat, lon) => {
+              const elev = await processCachedElevationLocalOnly(lat, lon, 680, 76);
+              const prof = classifyRegion(lat, lon, elev.meanRawElev);
+              await processCachedRawOsmChunk(lat, lon, prof);
+            },
           },
-          (lat, lon) => precacheElevationChunk(lat, lon),
           (prog) => {
             if (!ctrl.signal.aborted) {
               setPackProgress(prog);
@@ -214,6 +275,7 @@ export default function App() {
         );
         if (!ctrl.signal.aborted) {
           saveRegionSetup(regionOpt.id, mb);
+          registerCachedPlace(regionOpt);
           await refreshCacheStats();
           setRegionSetupOpen(false);
           const label = regionOpt.localLabel
@@ -230,8 +292,55 @@ export default function App() {
     [activeLayer, handleFlyTo, refreshCacheStats],
   );
 
+  const handleDownloadLocationPack = useCallback(
+    async (
+      location: RegionPackOption,
+      mb: number,
+      onProgress: (prog: PackDownloadProgress) => void,
+      signal?: AbortSignal,
+    ): Promise<boolean> => {
+      try {
+        await downloadInitialRegionPack(
+          location,
+          activeLayer,
+          mb * 1024 * 1024,
+          {
+            getTerrariumTilesForCenter: (lat, lon) => getTerrariumTileRequests(lat, lon, 680),
+            fetchRawOsmSector: (lat, lon, sig) => downloadRawOsmChunk(lat, lon, 680, sig),
+            processLocalElevSector: async (lat, lon) => {
+              await processCachedElevationLocalOnly(lat, lon, 680, 76);
+            },
+            processLocalOsmSector: async (lat, lon) => {
+              const elev = await processCachedElevationLocalOnly(lat, lon, 680, 76);
+              const prof = classifyRegion(lat, lon, elev.meanRawElev);
+              await processCachedRawOsmChunk(lat, lon, prof);
+            },
+          },
+          onProgress,
+          signal,
+        );
+        if (signal?.aborted) return false;
+
+        const key = getLocationCacheKey(location.lat, location.lon);
+        const existingOsm = await readCachedOsmJson(key);
+        if (!existingOsm) {
+          const elev = await processCachedElevationLocalOnly(location.lat, location.lon, 680, 76);
+          const prof = classifyRegion(location.lat, location.lon, elev.meanRawElev);
+          await precacheOsmChunk(location.lat, location.lon, prof, elev);
+        }
+
+        registerCachedPlace(location);
+        await refreshCacheStats();
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [activeLayer, refreshCacheStats],
+  );
+
   return (
-    <main className="relative w-screen h-screen overflow-hidden bg-[#060913]">
+    <main className="relative w-full h-[100dvh] overflow-hidden bg-[#060913]">
       <GlobeCanvas
         layer={activeLayer}
         showGraticule={showGraticule}
@@ -241,10 +350,16 @@ export default function App() {
         forceOffline={forceOffline}
         driveMode={driveMode}
         followCar={followCar}
+        driveCameraMode={driveCameraMode}
+        activeVehicleId={activeVehicleId}
+        quality={quality}
+        audioMuted={audioMuted}
+        hornNonce={hornNonce}
         driveInputRef={driveInputRef}
         driveWakeNonce={driveWakeNonce}
         recenterCarNonce={recenterCarNonce}
         recoverCarNonce={recoverCarNonce}
+        replaceNearbyNonce={replaceNearbyNonce}
         onExitDriveMode={handleExitDriveMode}
         flyTo={flyTo}
         zoomCommand={zoomCommand}
@@ -270,14 +385,26 @@ export default function App() {
         onToggleDriveMode={handleToggleDriveMode}
         followCar={followCar}
         onToggleFollowCar={() => setFollowCar((v) => !v)}
+        driveCameraMode={driveCameraMode}
+        onCycleDriveCamera={handleCycleDriveCamera}
         onRecenterCar={() => setRecenterCarNonce((n) => n + 1)}
         onRecoverCar={() => setRecoverCarNonce((n) => n + 1)}
+        onReplaceNearby={() => setReplaceNearbyNonce((n) => n + 1)}
         onSetDriveInput={handleSetDriveInput}
         onResetDriveInputs={resetDriveInputs}
         onFlyTo={handleFlyTo}
         onZoomIn={handleZoomIn}
         onZoomOut={handleZoomOut}
         onResetView={handleResetView}
+        activeVehicleId={activeVehicleId}
+        onSelectVehicle={setActiveVehicleId}
+        quality={quality}
+        onChangeQuality={handleChangeQuality}
+        audioMuted={audioMuted}
+        onToggleAudioMuted={() => setAudioMuted((m) => !m)}
+        onHorn={() => setHornNonce((n) => n + 1)}
+        phoneOpen={phoneOpen}
+        onSetPhoneOpen={handleSetPhoneOpen}
         cacheStats={cacheStats}
         onClearCache={() => void handleClearCache()}
         regionSetupOpen={regionSetupOpen}
@@ -288,6 +415,7 @@ export default function App() {
         downloadingPack={downloadingPack}
         packProgress={packProgress}
         onDownloadRegionPack={(regionId, mb) => void handleDownloadRegionPack(regionId, mb)}
+        onDownloadLocationPack={handleDownloadLocationPack}
         telemetry={telemetry}
         pinnedLabel={pinnedLabel}
       />

@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Camera,
   Car,
   ChevronDown,
   ChevronUp,
@@ -16,12 +17,16 @@ import {
   LifeBuoy,
   MapPin,
   Minus,
+  Move,
   Plus,
   RotateCcw,
   Search,
+  Smartphone,
   Sparkles,
   Sun,
   Trash2,
+  Volume2,
+  VolumeX,
   Wifi,
   WifiOff,
   X,
@@ -32,10 +37,14 @@ import {
   CacheStats,
   PackDownloadProgress,
   REGION_PACK_OPTIONS,
+  RegionPackOption,
 } from '../street/offlineCache';
 import { KADAPPURAM_PRESET } from '../street/regionProfile';
+import { GraphicsQuality } from '../street/streetWorldBuilder';
 import { DriveInputState } from '../street/testCar';
-import { TelemetryState } from './GlobeCanvas';
+import { VehicleId } from '../street/vehicles/vehicleRegistry';
+import { DriveCameraMode, TelemetryState } from './GlobeCanvas';
+import InGamePhone from './InGamePhone';
 
 interface NominatimResult {
   place_id: number;
@@ -62,8 +71,11 @@ interface GlobeOverlayProps {
   onToggleDriveMode: () => void;
   followCar: boolean;
   onToggleFollowCar: () => void;
+  driveCameraMode: DriveCameraMode;
+  onCycleDriveCamera: () => void;
   onRecenterCar: () => void;
   onRecoverCar: () => void;
+  onReplaceNearby: () => void;
   onSetDriveInput: (key: keyof DriveInputState, active: boolean) => void;
   onResetDriveInputs: () => void;
   onFlyTo: (
@@ -73,10 +85,20 @@ interface GlobeOverlayProps {
     showMarker?: boolean,
     label?: string,
     localLabel?: string,
+    preserveDrive?: boolean,
   ) => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
   onResetView: () => void;
+  activeVehicleId: VehicleId;
+  onSelectVehicle: (id: VehicleId) => void;
+  quality: GraphicsQuality;
+  onChangeQuality: (q: GraphicsQuality) => void;
+  audioMuted: boolean;
+  onToggleAudioMuted: () => void;
+  onHorn: () => void;
+  phoneOpen: boolean;
+  onSetPhoneOpen: (open: boolean) => void;
   cacheStats: CacheStats | null;
   onClearCache: () => void;
   regionSetupOpen: boolean;
@@ -87,6 +109,12 @@ interface GlobeOverlayProps {
   downloadingPack: boolean;
   packProgress: PackDownloadProgress | null;
   onDownloadRegionPack: (regionId: string, packMb: number) => void;
+  onDownloadLocationPack: (
+    location: RegionPackOption,
+    packMb: number,
+    onProgress: (prog: PackDownloadProgress) => void,
+    signal?: AbortSignal,
+  ) => Promise<boolean>;
   telemetry: TelemetryState;
   pinnedLabel: string | null;
 }
@@ -108,14 +136,26 @@ export default function GlobeOverlay({
   onToggleDriveMode,
   followCar,
   onToggleFollowCar,
+  driveCameraMode,
+  onCycleDriveCamera,
   onRecenterCar,
   onRecoverCar,
+  onReplaceNearby,
   onSetDriveInput,
   onResetDriveInputs,
   onFlyTo,
   onZoomIn,
   onZoomOut,
   onResetView,
+  activeVehicleId,
+  onSelectVehicle,
+  quality,
+  onChangeQuality,
+  audioMuted,
+  onToggleAudioMuted,
+  onHorn,
+  phoneOpen,
+  onSetPhoneOpen,
   cacheStats,
   onClearCache,
   regionSetupOpen,
@@ -126,6 +166,7 @@ export default function GlobeOverlay({
   downloadingPack,
   packProgress,
   onDownloadRegionPack,
+  onDownloadLocationPack,
   telemetry,
   pinnedLabel,
 }: GlobeOverlayProps) {
@@ -158,15 +199,29 @@ export default function GlobeOverlay({
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
 
-      if (e.key === 'h' || e.key === 'H') {
+      if (e.key === 'Escape' && phoneOpen) {
+        onSetPhoneOpen(false);
+        return;
+      }
+
+      if ((e.key === 'h' || e.key === 'H') && !(driveMode && telemetry.viewMode === 'street')) {
         setDockCollapsed((prev) => !prev);
         return;
       }
 
-      if (!driveMode || telemetry.viewMode !== 'street') return;
+      if (!driveMode || telemetry.viewMode !== 'street' || phoneOpen) return;
 
       const k = e.key.toLowerCase();
-      if (k === 'w' || e.key === 'ArrowUp') {
+      if (k === 'h') {
+        e.preventDefault();
+        onHorn();
+      } else if (k === 'r') {
+        e.preventDefault();
+        onReplaceNearby();
+      } else if (k === 'c' || k === 'v') {
+        e.preventDefault();
+        onCycleDriveCamera();
+      } else if (k === 'w' || e.key === 'ArrowUp') {
         e.preventDefault();
         setDriveControl('forward', true);
       } else if (k === 's' || e.key === 'ArrowDown') {
@@ -207,7 +262,7 @@ export default function GlobeOverlay({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [driveMode, telemetry.viewMode, onSetDriveInput, onResetDriveInputs]);
+  }, [driveMode, telemetry.viewMode, phoneOpen, onSetPhoneOpen, onHorn, onReplaceNearby, onCycleDriveCamera, onSetDriveInput, onResetDriveInputs]);
 
   useEffect(() => {
     if (!driveMode) {
@@ -319,13 +374,26 @@ export default function GlobeOverlay({
       : pinnedLabel;
 
   const isCleanDriveHud = driveMode && telemetry.viewMode === 'street';
+  const cameraModeLabel =
+    driveCameraMode === 'wide' ? 'Wide' : driveCameraMode === 'hood' ? 'Hood' : 'Chase';
 
   return (
-    <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-4 sm:p-5">
-      {/* Top Row: Clean single Return button during Drive mode, or Telemetry + Actions in Map/Globe */}
-      <div className={`flex items-start gap-4 ${isCleanDriveHud ? 'justify-end' : 'justify-between'}`}>
-        {!isCleanDriveHud && (
-          <div className="pointer-events-auto rounded-xl border border-white/10 bg-[#0a101f]/90 px-4 py-3 shadow-lg max-w-[calc(100vw-2rem)]">
+    <div className="pointer-events-none fixed inset-x-0 top-0 h-[100dvh] max-h-[100dvh] z-10 flex flex-col justify-between safe-hud-insets overflow-hidden">
+      {/* Top Row: Speed + Action buttons during Drive mode, or Telemetry + Actions in Map/Globe */}
+      <div
+        className={`flex items-start justify-between w-full min-w-0 ${
+          isCleanDriveHud ? 'gap-2' : 'flex-wrap sm:flex-nowrap gap-2.5 sm:gap-4'
+        }`}
+      >
+        {isCleanDriveHud ? (
+          <div className="pointer-events-none shrink-0 flex items-baseline gap-1.5 pt-2 text-slate-100 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]">
+            <span className="font-mono-tabular text-base sm:text-lg font-semibold tracking-tight">
+              {telemetry.carSpeedKmh}
+            </span>
+            <span className="text-[11px] font-medium text-slate-300">km/h</span>
+          </div>
+        ) : (
+          <div className="pointer-events-auto rounded-xl border border-white/10 bg-[#0a101f]/90 px-3.5 py-2.5 sm:px-4 sm:py-3 shadow-lg min-w-0 max-w-full">
             <div className="flex items-center gap-2.5">
               <Globe2 className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
               <h1 className="text-sm font-semibold tracking-tight text-slate-100 whitespace-nowrap">
@@ -400,30 +468,81 @@ export default function GlobeOverlay({
           </div>
         )}
 
-        {/* Top-Right Action: Clean Recover to Road + Return buttons in Drive mode; Region Pack / Clear Cache / Reset / Test Drive otherwise */}
-        <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-2 shrink-0">
+        {/* Top-Right Action: Camera, Phone, Audio, Recover & Return buttons in Drive mode; Region Pack / Clear Cache / Reset / Test Drive otherwise */}
+        <div
+          className={`pointer-events-auto flex flex-wrap items-center justify-end min-w-0 max-w-full ${
+            isCleanDriveHud ? 'gap-1.5 sm:gap-2 flex-1' : 'gap-1.5 sm:gap-2 w-full sm:w-auto sm:shrink'
+          }`}
+        >
           {isCleanDriveHud ? (
             <>
               <button
                 type="button"
+                onClick={onCycleDriveCamera}
+                title={`Switch driving camera angle (${cameraModeLabel} — press C)`}
+                aria-label={`Camera view: ${cameraModeLabel}. Tap to switch`}
+                className="min-h-[44px] h-11 rounded-xl border border-sky-400/45 bg-[#0a101f]/90 px-2.5 sm:px-3 text-xs font-semibold text-sky-200 hover:bg-sky-500/20 active:bg-sky-500/30 transition-colors whitespace-nowrap shadow-lg flex items-center gap-1.5 shrink-0"
+              >
+                <Camera className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
+                <span>{cameraModeLabel}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onSetPhoneOpen(true)}
+                title="Open Smartphone Menu (Garage, GPS & Quality)"
+                aria-label="Open Phone Menu"
+                className="min-w-[44px] min-h-[44px] h-11 rounded-xl border border-sky-400/50 bg-[#0a101f]/90 px-2.5 sm:px-3 text-xs font-semibold text-sky-200 hover:bg-sky-500/20 active:bg-sky-500/30 transition-colors whitespace-nowrap shadow-lg flex items-center justify-center gap-1.5 shrink-0"
+              >
+                <Smartphone className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">Phone</span>
+              </button>
+              <button
+                type="button"
+                onClick={onToggleAudioMuted}
+                title={audioMuted ? 'Unmute engine & horn audio' : 'Mute engine & horn audio'}
+                aria-label={audioMuted ? 'Unmute audio' : 'Mute audio'}
+                className="h-11 w-11 shrink-0 rounded-xl border border-white/20 bg-[#0a101f]/88 text-slate-100 hover:bg-[#131d36] active:bg-[#1b2848] transition-colors shadow-lg flex items-center justify-center"
+              >
+                {audioMuted ? (
+                  <VolumeX className="h-4 w-4 text-slate-400" aria-hidden="true" />
+                ) : (
+                  <Volume2 className="h-4 w-4 text-emerald-300" aria-hidden="true" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={onReplaceNearby}
+                title="Replace Nearby — shift vehicle to a clear spot beside or ahead (R)"
+                aria-label="Replace vehicle to a nearby clear spot"
+                className="min-w-[44px] min-h-[44px] h-11 rounded-xl border border-emerald-400/50 bg-[#0a101f]/90 px-2.5 sm:px-3 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/20 active:bg-emerald-500/30 transition-colors whitespace-nowrap shadow-lg flex items-center justify-center gap-1.5 shrink-0"
+              >
+                <Move className="h-4 w-4 text-emerald-300 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">Replace Nearby</span>
+                <span className="sm:hidden">Replace</span>
+              </button>
+              <button
+                type="button"
                 onClick={onRecoverCar}
-                title="Place car back onto nearest dry road"
-                className={`h-10 rounded-xl border px-3.5 text-xs font-semibold transition-colors whitespace-nowrap shadow-lg flex items-center gap-1.5 ${
+                title="Place vehicle back onto nearest dry road"
+                aria-label="Recover vehicle to nearest road"
+                className={`min-w-[44px] min-h-[44px] h-11 rounded-xl border px-2.5 sm:px-3 text-xs font-semibold transition-colors whitespace-nowrap shadow-lg flex items-center justify-center gap-1.5 shrink-0 ${
                   telemetry.carInWater
                     ? 'border-amber-400/80 bg-amber-500/25 text-amber-100 hover:bg-amber-500/35'
                     : 'border-white/20 bg-[#0a101f]/88 text-slate-100 hover:bg-[#131d36]'
                 }`}
               >
-                <LifeBuoy className={`h-3.5 w-3.5 ${telemetry.carInWater ? 'text-amber-300' : 'text-sky-400'}`} aria-hidden="true" />
-                <span>Recover to Road</span>
+                <LifeBuoy className={`h-4 w-4 shrink-0 ${telemetry.carInWater ? 'text-amber-300' : 'text-sky-400'}`} aria-hidden="true" />
+                <span className="hidden sm:inline">Recover to Road</span>
               </button>
               <button
                 type="button"
                 onClick={onToggleDriveMode}
-                className="h-10 rounded-xl border border-white/20 bg-[#0a101f]/88 px-4 text-xs font-semibold text-slate-100 hover:bg-[#131d36] transition-colors whitespace-nowrap shadow-lg flex items-center gap-1.5"
+                aria-label="Exit drive mode"
+                className="min-w-[44px] min-h-[44px] h-11 rounded-xl border border-white/20 bg-[#0a101f]/88 px-2.5 sm:px-3.5 text-xs font-semibold text-slate-100 hover:bg-[#131d36] active:bg-[#1b2848] transition-colors whitespace-nowrap shadow-lg flex items-center justify-center gap-1.5 shrink-0"
               >
-                <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Return</span>
+                <ArrowLeft className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">Return</span>
+                <span className="sm:hidden">Exit</span>
               </button>
             </>
           ) : (
@@ -581,15 +700,24 @@ export default function GlobeOverlay({
 
             {packProgress && (
               <div className="mt-4 rounded-lg border border-white/10 bg-[#060913] p-3">
-                <div className="flex items-center justify-between text-xs text-slate-300">
-                  <span className="truncate">{packProgress.statusText}</span>
-                  <span className="font-mono-tabular shrink-0 ml-2 text-sky-300">
+                <div className="flex items-center justify-between text-[11px] font-medium uppercase tracking-wider text-slate-400 mb-1">
+                  <span>
+                    {packProgress.phase === 'processing'
+                      ? 'Phase 2 of 2 · Local Processing'
+                      : packProgress.phase === 'done'
+                        ? 'Complete'
+                        : 'Phase 1 of 2 · Fast Raw Download'}
+                  </span>
+                  <span className="font-mono-tabular text-sky-300">
                     {(packProgress.downloadedBytes / (1024 * 1024)).toFixed(1)} MB
                   </span>
                 </div>
+                <div className="text-xs text-slate-200 truncate">{packProgress.statusText}</div>
                 <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
                   <div
-                    className="h-full bg-sky-400 transition-all duration-200"
+                    className={`h-full transition-all duration-150 ${
+                      packProgress.phase === 'processing' ? 'bg-emerald-400' : 'bg-sky-400'
+                    }`}
                     style={{
                       width: `${Math.min(
                         100,
@@ -618,7 +746,13 @@ export default function GlobeOverlay({
                 className="h-10 rounded-lg bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-60 transition-colors flex items-center gap-1.5"
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{downloadingPack ? 'Downloading...' : 'Download & Start'}</span>
+                <span>
+                  {downloadingPack
+                    ? packProgress?.phase === 'processing'
+                      ? 'Processing...'
+                      : 'Downloading...'
+                    : 'Download & Start'}
+                </span>
               </button>
             </div>
           </div>
@@ -628,8 +762,8 @@ export default function GlobeOverlay({
       {/* Bottom Area: Clean Driving Controls OR Collapsible Dock + Attribution */}
       <div className="relative flex flex-col items-center justify-end gap-2">
         {isCleanDriveHud ? (
-          <div className="pointer-events-none w-full flex items-end justify-between gap-3 px-1">
-            <div className="pointer-events-auto flex items-center gap-2">
+          <div className="pointer-events-none w-full max-w-full flex items-end justify-between gap-2">
+            <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
               <button
                 type="button"
                 aria-label="Steer left"
@@ -640,7 +774,7 @@ export default function GlobeOverlay({
                 onPointerUp={() => setDriveControl('left', false)}
                 onPointerCancel={() => setDriveControl('left', false)}
                 onLostPointerCapture={() => setDriveControl('left', false)}
-                className={`touch-none select-none h-14 w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
+                className={`touch-control-pad h-12 w-12 min-[380px]:h-13 min-[380px]:w-13 sm:h-14 sm:w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
                   activeKeys.left
                     ? 'border-sky-300 bg-sky-500/40 text-white'
                     : 'border-white/20 bg-[#0a101f]/85 text-slate-100 hover:bg-[#131d36]'
@@ -658,7 +792,7 @@ export default function GlobeOverlay({
                 onPointerUp={() => setDriveControl('right', false)}
                 onPointerCancel={() => setDriveControl('right', false)}
                 onLostPointerCapture={() => setDriveControl('right', false)}
-                className={`touch-none select-none h-14 w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
+                className={`touch-control-pad h-12 w-12 min-[380px]:h-13 min-[380px]:w-13 sm:h-14 sm:w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
                   activeKeys.right
                     ? 'border-sky-300 bg-sky-500/40 text-white'
                     : 'border-white/20 bg-[#0a101f]/85 text-slate-100 hover:bg-[#131d36]'
@@ -668,7 +802,17 @@ export default function GlobeOverlay({
               </button>
             </div>
 
-            <div className="pointer-events-auto flex items-center gap-2">
+            <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={onHorn}
+                title="Horn (H)"
+                aria-label="Honk vehicle horn"
+                className="touch-control-pad h-12 w-11 min-[380px]:h-13 min-[380px]:w-12 sm:h-14 sm:w-auto sm:px-3.5 rounded-2xl border border-sky-400/45 bg-[#0a101f]/85 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 active:bg-sky-500/40 flex items-center justify-center gap-1.5 shadow-xl transition-colors"
+              >
+                <Volume2 className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">Horn</span>
+              </button>
               <button
                 type="button"
                 aria-label="Reverse"
@@ -679,7 +823,7 @@ export default function GlobeOverlay({
                 onPointerUp={() => setDriveControl('backward', false)}
                 onPointerCancel={() => setDriveControl('backward', false)}
                 onLostPointerCapture={() => setDriveControl('backward', false)}
-                className={`touch-none select-none h-14 w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
+                className={`touch-control-pad h-12 w-12 min-[380px]:h-13 min-[380px]:w-13 sm:h-14 sm:w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
                   activeKeys.backward || activeKeys.brake
                     ? 'border-amber-300 bg-amber-500/40 text-white'
                     : 'border-amber-400/40 bg-[#0a101f]/85 text-amber-200 hover:bg-amber-500/20'
@@ -697,7 +841,7 @@ export default function GlobeOverlay({
                 onPointerUp={() => setDriveControl('forward', false)}
                 onPointerCancel={() => setDriveControl('forward', false)}
                 onLostPointerCapture={() => setDriveControl('forward', false)}
-                className={`touch-none select-none h-14 w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
+                className={`touch-control-pad h-12 w-12 min-[380px]:h-13 min-[380px]:w-13 sm:h-14 sm:w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
                   activeKeys.forward
                     ? 'border-emerald-300 bg-emerald-500/45 text-white'
                     : 'border-emerald-400/45 bg-[#0a101f]/85 text-emerald-200 hover:bg-emerald-500/25'
@@ -833,7 +977,7 @@ export default function GlobeOverlay({
               </div>
 
               {/* Scene Toggles, Offline Mode & Zoom */}
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5 max-w-full">
                 <button
                   type="button"
                   onClick={onToggleForceOffline}
@@ -1086,6 +1230,35 @@ export default function GlobeOverlay({
           </div>
         </div>
       </div>
+
+      {/* In-Game Smartphone Menu Overlay (cleanly dismisses back to Drive HUD) */}
+      {phoneOpen && (
+        <InGamePhone
+          onClose={() => onSetPhoneOpen(false)}
+          activeVehicleId={activeVehicleId}
+          onSelectVehicle={onSelectVehicle}
+          onJumpToLocation={(lat, lon, alt, showMarker, label, localLabel) =>
+            onFlyTo(lat, lon, alt, showMarker, label, localLabel, true)
+          }
+          onDownloadLocationPack={onDownloadLocationPack}
+          quality={quality}
+          onChangeQuality={onChangeQuality}
+          audioMuted={audioMuted}
+          onToggleAudioMuted={onToggleAudioMuted}
+          forceOffline={forceOffline}
+          onToggleForceOffline={onToggleForceOffline}
+          cacheStats={cacheStats}
+          onOpenRegionSetup={onOpenRegionSetup}
+          onClearCache={() => {
+            onClearCache();
+          }}
+          onResetView={onResetView}
+          currentLat={telemetry.centerLat}
+          currentLon={telemetry.centerLon}
+          currentRegionLabel={telemetry.regionLabel}
+          isCurrentStreetLoaded={telemetry.viewMode === 'street' && telemetry.streetStatus !== 'loading'}
+        />
+      )}
     </div>
   );
 }

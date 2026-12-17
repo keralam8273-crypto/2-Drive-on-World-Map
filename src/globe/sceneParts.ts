@@ -6,14 +6,15 @@ export interface GlobeCoreHandle {
   coreMaterial: THREE.MeshStandardMaterial;
 }
 
-export function createGlobeCore(initialPolarColor: string): GlobeCoreHandle {
+export function createGlobeCore(_initialPolarColor: string): GlobeCoreHandle {
   const group = new THREE.Group();
   group.name = 'GlobeCore';
 
+  // Neutral deep earthy slate core so uncached regions never flash bright ocean-blue over land
   const coreGeom = new THREE.SphereGeometry(GLOBE_RADIUS * 0.9985, 64, 48);
   const coreMaterial = new THREE.MeshStandardMaterial({
-    color: new THREE.Color(initialPolarColor),
-    roughness: 0.92,
+    color: new THREE.Color(0x1f2d24),
+    roughness: 0.94,
     metalness: 0.04,
   });
 
@@ -128,7 +129,6 @@ export function createGraticuleGroup(): GraticuleHandle {
   return {
     group,
     updateOpacity: (altitudeRatio: number) => {
-      // Fade graticule cleanly below ~25 km altitude so grid lines never obstruct street inspection
       const fade = THREE.MathUtils.smoothstep(altitudeRatio, 0.0025, 0.025);
       gridMaterial.opacity = 0.2 * fade;
       majorMaterial.opacity = 0.42 * fade;
@@ -139,6 +139,191 @@ export function createGraticuleGroup(): GraticuleHandle {
       });
       gridMaterial.dispose();
       majorMaterial.dispose();
+    },
+  };
+}
+
+export interface OrbitalOceanFleetHandle {
+  group: THREE.Group;
+  update: (dt: number, cameraDistance: number) => void;
+  dispose: () => void;
+}
+
+interface OceanVesselRoute {
+  latA: number;
+  lonA: number;
+  latB: number;
+  lonB: number;
+  progress: number;
+  speed: number; // progress units per second
+  kind: 'ship' | 'boat';
+  pivot: THREE.Group;
+  vesselRoot: THREE.Group;
+  wakeMesh: THREE.Mesh;
+}
+
+// Verified open-water sea & ocean shipping/fishing routes around the globe
+const OCEAN_ROUTES: { latA: number; lonA: number; latB: number; lonB: number; kind: 'ship' | 'boat'; speed: number }[] = [
+  // Arabian Sea off Kadappuram & Kerala coast (strictly west of 76.0E shoreline)
+  { latA: 10.65, lonA: 75.55, latB: 9.85, lonB: 75.82, kind: 'boat', speed: 0.022 },
+  { latA: 10.32, lonA: 75.72, latB: 10.85, lonB: 75.42, kind: 'boat', speed: 0.019 },
+  { latA: 11.4, lonA: 74.2, latB: 8.6, lonB: 76.1, kind: 'ship', speed: 0.011 },
+  { latA: 9.2, lonA: 73.5, latB: 13.8, lonB: 71.5, kind: 'ship', speed: 0.008 },
+  // Indian Ocean & Bay of Bengal
+  { latA: 4.5, lonA: 78.2, latB: 6.2, lonB: 84.5, kind: 'ship', speed: 0.008 },
+  { latA: 13.0, lonA: 83.0, latB: 17.5, lonB: 86.2, kind: 'ship', speed: 0.009 },
+  { latA: 11.8, lonA: 64.0, latB: 13.6, lonB: 53.5, kind: 'ship', speed: 0.007 },
+  // Red Sea & Mediterranean
+  { latA: 19.5, lonA: 39.0, latB: 25.0, lonB: 36.0, kind: 'ship', speed: 0.01 },
+  { latA: 35.2, lonA: 17.5, latB: 36.8, lonB: 7.2, kind: 'ship', speed: 0.008 },
+  // North & English Channel
+  { latA: 50.2, lonA: -2.2, latB: 50.9, lonB: 1.2, kind: 'boat', speed: 0.016 },
+  { latA: 54.5, lonA: 3.0, latB: 57.2, lonB: 5.5, kind: 'ship', speed: 0.011 },
+  // North & South Atlantic
+  { latA: 42.0, lonA: -46.0, latB: 45.5, lonB: -26.0, kind: 'ship', speed: 0.006 },
+  { latA: 39.2, lonA: -69.5, latB: 36.8, lonB: -72.0, kind: 'boat', speed: 0.014 },
+  { latA: -24.2, lonA: -41.5, latB: -26.5, lonB: -37.0, kind: 'ship', speed: 0.01 },
+  { latA: -36.5, lonA: 19.5, latB: -34.0, lonB: 28.0, kind: 'ship', speed: 0.009 },
+  // East Asia / Pacific / Tasman Sea
+  { latA: 34.4, lonA: 140.8, latB: 31.8, lonB: 137.2, kind: 'ship', speed: 0.01 },
+  { latA: 35.1, lonA: 139.9, latB: 34.8, lonB: 140.4, kind: 'boat', speed: 0.02 },
+  { latA: 16.5, lonA: 115.0, latB: 8.5, lonB: 110.2, kind: 'ship', speed: 0.008 },
+  { latA: -34.1, lonA: 152.2, latB: -36.2, lonB: 154.8, kind: 'ship', speed: 0.011 },
+  { latA: 26.0, lonA: -145.0, latB: 29.0, lonB: -132.0, kind: 'ship', speed: 0.006 },
+];
+
+export function createOrbitalOceanFleet(): OrbitalOceanFleetHandle {
+  const group = new THREE.Group();
+  group.name = 'OrbitalOceanFleet';
+
+  const disposables: (THREE.BufferGeometry | THREE.Material)[] = [];
+  const track = <T extends THREE.BufferGeometry | THREE.Material>(item: T): T => {
+    disposables.push(item);
+    return item;
+  };
+
+  const shipHullMat = track(new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.55, metalness: 0.25 }));
+  const shipDeckMat = track(new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.42, metalness: 0.1 }));
+  const funnelMat = track(new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.45, metalness: 0.2 }));
+  const boatHullMat = track(new THREE.MeshStandardMaterial({ color: 0x1d4ed8, roughness: 0.5, metalness: 0.15 }));
+  const wakeMat = track(
+    new THREE.MeshBasicMaterial({
+      color: 0xe0f2fe,
+      transparent: true,
+      opacity: 0.55,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    }),
+  );
+
+  // Shared geometries oriented facing +Z locally (aligned to travel tangent)
+  const shipHullGeom = track(new THREE.BoxGeometry(5.5, 2.8, 22));
+  const shipBowGeom = track(new THREE.ConeGeometry(2.9, 6.2, 4).rotateY(Math.PI / 4).rotateX(Math.PI / 2));
+  const shipBridgeGeom = track(new THREE.BoxGeometry(4.4, 3.6, 7.0));
+  const shipFunnelGeom = track(new THREE.CylinderGeometry(0.85, 1.0, 2.6, 8));
+  const boatHullGeom = track(new THREE.BoxGeometry(3.4, 1.8, 11.5));
+  const boatCabinGeom = track(new THREE.BoxGeometry(2.6, 2.0, 4.2));
+  const wakeGeom = track(new THREE.PlaneGeometry(5.2, 22).rotateX(-Math.PI / 2));
+
+  const routes: OceanVesselRoute[] = OCEAN_ROUTES.map((cfg, i) => {
+    const pivot = new THREE.Group();
+    const vesselRoot = new THREE.Group();
+    pivot.add(vesselRoot);
+
+    const wakeMesh = new THREE.Mesh(wakeGeom, wakeMat);
+    wakeMesh.position.set(0, 0.2, cfg.kind === 'ship' ? -17 : -11);
+    wakeMesh.renderOrder = 23;
+    vesselRoot.add(wakeMesh);
+
+    if (cfg.kind === 'ship') {
+      const hull = new THREE.Mesh(shipHullGeom, shipHullMat);
+      hull.position.y = 1.4;
+      hull.renderOrder = 24;
+      vesselRoot.add(hull);
+
+      const bow = new THREE.Mesh(shipBowGeom, shipHullMat);
+      bow.position.set(0, 1.4, 14);
+      bow.renderOrder = 24;
+      vesselRoot.add(bow);
+
+      const bridge = new THREE.Mesh(shipBridgeGeom, shipDeckMat);
+      bridge.position.set(0, 4.2, -4.5);
+      bridge.renderOrder = 24;
+      vesselRoot.add(bridge);
+
+      const funnel = new THREE.Mesh(shipFunnelGeom, funnelMat);
+      funnel.position.set(0, 7.0, -5.8);
+      funnel.renderOrder = 24;
+      vesselRoot.add(funnel);
+    } else {
+      const hull = new THREE.Mesh(boatHullGeom, boatHullMat);
+      hull.position.y = 0.9;
+      hull.renderOrder = 24;
+      vesselRoot.add(hull);
+
+      const cabin = new THREE.Mesh(boatCabinGeom, shipDeckMat);
+      cabin.position.set(0, 2.6, -1.0);
+      cabin.renderOrder = 24;
+      vesselRoot.add(cabin);
+    }
+
+    group.add(pivot);
+    return {
+      ...cfg,
+      progress: (i * 0.31) % 1,
+      pivot,
+      vesselRoot,
+      wakeMesh,
+    };
+  });
+
+  const posA = new THREE.Vector3();
+  const posB = new THREE.Vector3();
+  const posCur = new THREE.Vector3();
+  const posNext = new THREE.Vector3();
+  const normal = new THREE.Vector3();
+  const forward = new THREE.Vector3();
+  const right = new THREE.Vector3();
+  const basisMat = new THREE.Matrix4();
+
+  return {
+    group,
+    update: (dt, cameraDistance) => {
+      const altitude = Math.max(0.004, cameraDistance - GLOBE_RADIUS);
+      // Visible from top-down & high-altitude globe views, smoothly shrinking down near coastlines
+      const baseScale = THREE.MathUtils.clamp(altitude * 0.00058, 0.00022, 1.35);
+
+      for (let i = 0; i < routes.length; i++) {
+        const r = routes[i];
+        r.progress = (r.progress + r.speed * dt) % 1;
+        // Smooth ping-pong or cyclic glide along the route
+        const t = r.progress < 0.5 ? r.progress * 2 : (1 - r.progress) * 2;
+        const tNext = Math.min(1, Math.max(0, t + (r.progress < 0.5 ? 0.015 : -0.015)));
+
+        latLonToVector3(r.latA, r.lonA, GLOBE_RADIUS + 0.001, posA);
+        latLonToVector3(r.latB, r.lonB, GLOBE_RADIUS + 0.001, posB);
+
+        posCur.copy(posA).lerp(posB, t).normalize().multiplyScalar(GLOBE_RADIUS + 0.0012);
+        posNext.copy(posA).lerp(posB, tNext).normalize().multiplyScalar(GLOBE_RADIUS + 0.0012);
+
+        normal.copy(posCur).normalize();
+        forward.subVectors(posNext, posCur);
+        if (forward.lengthSq() < 1e-10) forward.set(0, 0, 1);
+        // Project tangent onto surface orthogonal to normal
+        forward.addScaledVector(normal, -forward.dot(normal)).normalize();
+        right.crossVectors(normal, forward).normalize();
+        forward.crossVectors(right, normal).normalize();
+
+        basisMat.makeBasis(right, normal, forward);
+        r.pivot.position.copy(posCur);
+        r.pivot.quaternion.setFromRotationMatrix(basisMat);
+
+        const kindBoost = r.kind === 'ship' ? 1.15 : 0.85;
+        r.vesselRoot.scale.setScalar(baseScale * kindBoost);
+      }
+    },
+    dispose: () => {
+      for (const d of disposables) d.dispose();
     },
   };
 }
@@ -162,7 +347,6 @@ export function createLocationMarker(): LocationMarkerHandle {
   const pinPivot = new THREE.Group();
   group.add(pinPivot);
 
-  // 1. Outer metallic collar ring
   const ringGeom = new THREE.TorusGeometry(22, 2.8, 12, 32);
   ringGeom.rotateX(Math.PI / 2);
   const ringMat = new THREE.MeshStandardMaterial({
@@ -175,7 +359,6 @@ export function createLocationMarker(): LocationMarkerHandle {
   ringMesh.renderOrder = 25;
   pinPivot.add(ringMesh);
 
-  // 2. Matte slate anchor pad
   const baseGeom = new THREE.CylinderGeometry(13, 15, 4, 24);
   const baseMat = new THREE.MeshStandardMaterial({
     color: 0x0f172a,
@@ -187,7 +370,6 @@ export function createLocationMarker(): LocationMarkerHandle {
   baseMesh.renderOrder = 25;
   pinPivot.add(baseMesh);
 
-  // 3. Tapered titanium stem
   const stemGeom = new THREE.CylinderGeometry(2.8, 4.8, 44, 16);
   const stemMat = new THREE.MeshStandardMaterial({
     color: 0xcbd5e1,
@@ -199,7 +381,6 @@ export function createLocationMarker(): LocationMarkerHandle {
   stemMesh.renderOrder = 25;
   pinPivot.add(stemMesh);
 
-  // 4. Emissive beacon head
   const headGeom = new THREE.SphereGeometry(13.5, 24, 24);
   const headMat = new THREE.MeshStandardMaterial({
     color: 0xf97316,

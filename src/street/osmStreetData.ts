@@ -1,8 +1,10 @@
 import { ElevationField, latLonToLocalMeters, localMetersToLatLon } from './elevationProvider';
 import {
   readCachedOsmJson,
+  readCachedRawOsm,
   registerCacheResetListener,
   writeCachedOsmJson,
+  writeCachedRawOsm,
 } from './offlineCache';
 import { RegionProfile, ResidentialRoofStyle } from './regionProfile';
 
@@ -146,10 +148,14 @@ const OVERPASS_MIRRORS: { name: string; url: string }[] = [
 // Cache ONLY genuine live OSM responses (never cache procedural fallback under online key)
 const liveOsmCache = new Map<string, StreetWorldData>();
 const reversePlaceCache = new Map<string, StreetPlaceSign | null>();
+const revalidatedOsmSessionKeys = new Set<string>();
+const inflightRawOsmKeys = new Set<string>();
 
 registerCacheResetListener(() => {
   liveOsmCache.clear();
   reversePlaceCache.clear();
+  revalidatedOsmSessionKeys.clear();
+  inflightRawOsmKeys.clear();
 });
 
 function cacheKey(lat: number, lon: number): string {
@@ -1774,6 +1780,244 @@ async function fetchReversePanchayatSign(
   }
 }
 
+function buildOverpassQueryForCenter(centerLat: number, centerLon: number, radiusMeters: number): string {
+  const queryRadius = Math.min(radiusMeters, 460);
+  const sw = localMetersToLatLon(-queryRadius, queryRadius, centerLat, centerLon);
+  const ne = localMetersToLatLon(queryRadius, -queryRadius, centerLat, centerLon);
+  const south = sw.lat.toFixed(6);
+  const west = sw.lon.toFixed(6);
+  const north = ne.lat.toFixed(6);
+  const east = ne.lon.toFixed(6);
+  return `[out:json][timeout:14][bbox:${south},${west},${north},${east}];(way["building"];node["amenity"];way["amenity"];node["shop"];way["shop"];node["office"];way["office"];way["aeroway"];node["aeroway"];node["historic"];way["historic"];node["tourism"];node["tourism"];node["place"];way["place"];way["highway"];way["natural"];way["waterway"];way["landuse"];way["leisure"];relation["building"];relation["natural"="water"];relation["aeroway"];node["natural"="tree"];);out body;>;out skel qt;`;
+}
+
+async function fetchRawOverpassText(
+  centerLat: number,
+  centerLon: number,
+  radiusMeters: number,
+  onStatus?: (message: string) => void,
+  outerSignal?: AbortSignal,
+): Promise<{ text: string; mirrorName: string } | null> {
+  if (!navigator.onLine || outerSignal?.aborted) return null;
+
+  const query = buildOverpassQueryForCenter(centerLat, centerLon, radiusMeters);
+  const encodedBody = `data=${encodeURIComponent(query)}`;
+
+  for (let idx = 0; idx < OVERPASS_MIRRORS.length; idx++) {
+    if (outerSignal?.aborted) return null;
+    const mirror = OVERPASS_MIRRORS[idx];
+    onStatus?.(`Querying ${mirror.name} (${idx + 1}/${OVERPASS_MIRRORS.length})...`);
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 8500);
+    const onOuter = () => controller.abort();
+    outerSignal?.addEventListener('abort', onOuter, { once: true });
+
+    try {
+      const response = await fetch(mirror.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          Accept: '*/*',
+        },
+        body: encodedBody,
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      outerSignal?.removeEventListener('abort', onOuter);
+      if (!response.ok) continue;
+
+      const text = await response.text();
+      if (text.length > 48 && text.trimStart().startsWith('{') && text.includes('"elements"')) {
+        return { text, mirrorName: mirror.name };
+      }
+    } catch {
+      clearTimeout(timer);
+      outerSignal?.removeEventListener('abort', onOuter);
+    }
+  }
+
+  if (outerSignal?.aborted) return null;
+
+  // Fallback to official CORS-enabled OpenStreetMap v0.6 Map JSON API (smaller ~330m bbox)
+  onStatus?.('Trying official OpenStreetMap API...');
+  const osmController = new AbortController();
+  const osmTimer = window.setTimeout(() => osmController.abort(), 9000);
+  const onOuter = () => osmController.abort();
+  outerSignal?.addEventListener('abort', onOuter, { once: true });
+  try {
+    const osmSw = localMetersToLatLon(-330, 330, centerLat, centerLon);
+    const osmNe = localMetersToLatLon(330, -330, centerLat, centerLon);
+    const bboxUrl = `https://api.openstreetmap.org/api/0.6/map.json?bbox=${osmSw.lon.toFixed(6)},${osmSw.lat.toFixed(6)},${osmNe.lon.toFixed(6)},${osmNe.lat.toFixed(6)}`;
+    const res = await fetch(bboxUrl, {
+      headers: { Accept: 'application/json' },
+      signal: osmController.signal,
+    });
+    clearTimeout(osmTimer);
+    outerSignal?.removeEventListener('abort', onOuter);
+    if (res.ok) {
+      const text = await res.text();
+      if (text.length > 48 && text.trimStart().startsWith('{') && text.includes('"elements"')) {
+        return { text, mirrorName: 'api.openstreetmap.org' };
+      }
+    }
+  } catch {
+    clearTimeout(osmTimer);
+    outerSignal?.removeEventListener('abort', onOuter);
+  }
+
+  return null;
+}
+
+/**
+ * Phase 1 helper: downloads raw Overpass JSON text and persists directly into IndexedDB
+ * with ZERO JSON.parse, Nominatim lookup, or 3D geometry building.
+ */
+export async function downloadRawOsmChunk(
+  centerLat: number,
+  centerLon: number,
+  radiusMeters = 680,
+  signal?: AbortSignal,
+): Promise<number> {
+  const key = cacheKey(centerLat, centerLon);
+  const existingRaw = await readCachedRawOsm(key);
+  if (existingRaw?.text) return existingRaw.text.length;
+  const existingParsed = await readCachedOsmJson<StreetWorldData>(key);
+  if (existingParsed && existingParsed.source === 'overpass') return 16384;
+
+  const res = await fetchRawOverpassText(centerLat, centerLon, radiusMeters, undefined, signal);
+  if (!res) return 0;
+
+  return writeCachedRawOsm(
+    key,
+    {
+      text: res.text,
+      centerLat,
+      centerLon,
+      radiusMeters,
+      mirrorName: res.mirrorName,
+    },
+    true,
+  );
+}
+
+/**
+ * Phase 2 helper: parses an already-downloaded raw OSM JSON payload from IndexedDB
+ * purely locally (zero network fetches).
+ */
+export async function processCachedRawOsmChunk(
+  centerLat: number,
+  centerLon: number,
+  region: RegionProfile,
+): Promise<void> {
+  const key = cacheKey(centerLat, centerLon);
+  if (liveOsmCache.has(key)) return;
+  const existingParsed = await readCachedOsmJson<StreetWorldData>(key);
+  if (existingParsed && existingParsed.source === 'overpass') {
+    liveOsmCache.set(key, existingParsed);
+    return;
+  }
+
+  const rawRec = await readCachedRawOsm(key);
+  if (!rawRec?.text) return;
+
+  try {
+    const json = JSON.parse(rawRec.text) as { elements?: OverpassElement[] };
+    const elements = json.elements || [];
+    if (elements.length < 3) return;
+    const parsed = parseOverpassJson(
+      elements,
+      rawRec.centerLat,
+      rawRec.centerLon,
+      rawRec.radiusMeters,
+      region,
+      rawRec.mirrorName,
+    );
+    if (parsed.roads.length + parsed.buildings.length + parsed.waterways.length + parsed.aeroways.length >= 2) {
+      liveOsmCache.set(key, parsed);
+      await writeCachedOsmJson(key, parsed, true);
+    }
+  } catch {
+    // Ignore malformed raw cache
+  }
+}
+
+/**
+ * Early high-altitude online pre-warm: fetches raw Overpass JSON silently in background
+ * when zooming toward a region from orbit without blocking UI frames.
+ */
+export async function precacheOsmRawIfNeeded(
+  centerLat: number,
+  centerLon: number,
+  radiusMeters = 680,
+): Promise<void> {
+  if (!navigator.onLine) return;
+  const key = cacheKey(centerLat, centerLon);
+  if (liveOsmCache.has(key) || inflightRawOsmKeys.has(key)) return;
+
+  inflightRawOsmKeys.add(key);
+  try {
+    const existingRaw = await readCachedRawOsm(key);
+    const existingParsed = await readCachedOsmJson<StreetWorldData>(key);
+    if (existingRaw || existingParsed?.source === 'overpass') return;
+    await downloadRawOsmChunk(centerLat, centerLon, radiusMeters);
+  } finally {
+    inflightRawOsmKeys.delete(key);
+  }
+}
+
+/**
+ * Silent background online refresh for cached areas: swaps in newer OSM data
+ * only if the online snapshot brings more or fresher elements.
+ */
+export async function revalidateOsmInBackground(
+  centerLat: number,
+  centerLon: number,
+  radiusMeters: number,
+  region: RegionProfile,
+  elevation: ElevationField,
+  driveHint?: DriveAheadHint,
+  onUpdated?: (freshData: StreetWorldData) => void,
+): Promise<void> {
+  if (!navigator.onLine) return;
+  const key = cacheKey(centerLat, centerLon);
+  if (revalidatedOsmSessionKeys.has(key)) return;
+  revalidatedOsmSessionKeys.add(key);
+
+  const res = await fetchRawOverpassText(centerLat, centerLon, radiusMeters);
+  if (!res) return;
+
+  try {
+    const json = JSON.parse(res.text) as { elements?: OverpassElement[] };
+    const elements = json.elements || [];
+    if (elements.length < 3) return;
+    const parsed = parseOverpassJson(elements, centerLat, centerLon, radiusMeters, region, res.mirrorName);
+    if (parsed.roads.length + parsed.buildings.length + parsed.waterways.length + parsed.aeroways.length < 2) {
+      return;
+    }
+
+    const prev = liveOsmCache.get(key);
+    const prevScore = prev ? prev.buildings.length + prev.roads.length * 2 + prev.places.length : -1;
+    const nextScore = parsed.buildings.length + parsed.roads.length * 2 + parsed.places.length;
+
+    await writeCachedRawOsm(key, {
+      text: res.text,
+      centerLat,
+      centerLon,
+      radiusMeters,
+      mirrorName: res.mirrorName,
+    });
+    liveOsmCache.set(key, parsed);
+    await writeCachedOsmJson(key, parsed);
+
+    if (onUpdated && (!prev || prev.source !== 'overpass' || nextScore !== prevScore)) {
+      onUpdated(predictAndExtendAheadRoads(parsed, elevation, driveHint));
+    }
+  } catch {
+    // Keep existing cached data untouched
+  }
+}
+
 export async function fetchOsmStreetData(
   centerLat: number,
   centerLon: number,
@@ -1783,15 +2027,19 @@ export async function fetchOsmStreetData(
   forceOffline = false,
   onStatus?: (message: string) => void,
   driveHint?: DriveAheadHint,
+  onBackgroundUpdate?: (freshData: StreetWorldData) => void,
 ): Promise<StreetWorldData> {
   const key = cacheKey(centerLat, centerLon);
   const memCached = liveOsmCache.get(key);
   if (memCached) {
     onStatus?.(`Loaded cached live OSM (${memCached.sourceMirror || 'Overpass'})`);
+    if (!forceOffline && navigator.onLine) {
+      void revalidateOsmInBackground(centerLat, centerLon, radiusMeters, region, elevation, driveHint, onBackgroundUpdate);
+    }
     return predictAndExtendAheadRoads(memCached, elevation, driveHint);
   }
 
-  // Check persistent browser storage cache (IndexedDB) first — accelerates revisits & offline play
+  // 1. Check processed IndexedDB chunk first — instant offline/revisit display
   const diskCached = await readCachedOsmJson<StreetWorldData>(key);
   if (
     diskCached &&
@@ -1803,7 +2051,40 @@ export async function fetchOsmStreetData(
       liveOsmCache.set(key, diskCached);
     }
     onStatus?.(`Loaded browser-cached OSM (${diskCached.sourceMirror || 'Saved'})`);
+    if (!forceOffline && navigator.onLine) {
+      void revalidateOsmInBackground(centerLat, centerLon, radiusMeters, region, elevation, driveHint, onBackgroundUpdate);
+    }
     return predictAndExtendAheadRoads(diskCached, elevation, driveHint);
+  }
+
+  // 2. Check Phase 1 raw Overpass payload in IndexedDB (if downloaded cleanly before Phase 2 parsed it)
+  const rawCached = await readCachedRawOsm(key);
+  if (rawCached?.text) {
+    try {
+      const json = JSON.parse(rawCached.text) as { elements?: OverpassElement[] };
+      const elements = json.elements || [];
+      if (elements.length >= 3) {
+        const parsed = parseOverpassJson(
+          elements,
+          rawCached.centerLat,
+          rawCached.centerLon,
+          rawCached.radiusMeters,
+          region,
+          rawCached.mirrorName,
+        );
+        if (parsed.roads.length + parsed.buildings.length + parsed.waterways.length + parsed.aeroways.length >= 2) {
+          liveOsmCache.set(key, parsed);
+          void writeCachedOsmJson(key, parsed);
+          onStatus?.(`Loaded raw-cached OSM (${rawCached.mirrorName})`);
+          if (!forceOffline && navigator.onLine) {
+            void revalidateOsmInBackground(centerLat, centerLon, radiusMeters, region, elevation, driveHint, onBackgroundUpdate);
+          }
+          return predictAndExtendAheadRoads(parsed, elevation, driveHint);
+        }
+      }
+    } catch {
+      // Proceed to network or procedural
+    }
   }
 
   if (forceOffline || !navigator.onLine) {
@@ -1814,17 +2095,6 @@ export async function fetchOsmStreetData(
 
   // Kick off fast non-blocking reverse geocoding in parallel so local Grama Panchayat / village names are ready
   const reversePromise = fetchReversePanchayatSign(centerLat, centerLon, region);
-
-  // Tighter ~460m bbox for Overpass speed, full terrain extent for rendering
-  const queryRadius = Math.min(radiusMeters, 460);
-  const sw = localMetersToLatLon(-queryRadius, queryRadius, centerLat, centerLon);
-  const ne = localMetersToLatLon(queryRadius, -queryRadius, centerLat, centerLon);
-  const south = sw.lat.toFixed(6);
-  const west = sw.lon.toFixed(6);
-  const north = ne.lat.toFixed(6);
-  const east = ne.lon.toFixed(6);
-
-  const query = `[out:json][timeout:14][bbox:${south},${west},${north},${east}];(way["building"];node["amenity"];way["amenity"];node["shop"];way["shop"];node["office"];way["office"];way["aeroway"];node["aeroway"];node["historic"];way["historic"];node["tourism"];way["tourism"];node["place"];way["place"];way["highway"];way["natural"];way["waterway"];way["landuse"];way["leisure"];relation["building"];relation["natural"="water"];relation["aeroway"];node["natural"="tree"];);out body;>;out skel qt;`;
 
   const attachReversePlace = async (parsed: StreetWorldData): Promise<StreetWorldData> => {
     const hasPanchayat = parsed.places.some((p) => p.isPanchayat);
@@ -1837,74 +2107,32 @@ export async function fetchOsmStreetData(
     return parsed;
   };
 
-  for (let idx = 0; idx < OVERPASS_MIRRORS.length; idx++) {
-    const mirror = OVERPASS_MIRRORS[idx];
-    onStatus?.(`Querying ${mirror.name} (${idx + 1}/${OVERPASS_MIRRORS.length})...`);
-
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 9500);
-
+  const fetched = await fetchRawOverpassText(centerLat, centerLon, radiusMeters, onStatus);
+  if (fetched) {
     try {
-      const response = await fetch(mirror.url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-          Accept: '*/*',
-        },
-        body: `data=${encodeURIComponent(query)}`,
-        signal: controller.signal,
-      });
-
-      clearTimeout(timer);
-      if (!response.ok) continue;
-
-      const text = await response.text();
-      if (!text.trim().startsWith('{')) continue;
-
-      const json = JSON.parse(text) as { elements?: OverpassElement[] };
+      const json = JSON.parse(fetched.text) as { elements?: OverpassElement[] };
       const elements = json.elements || [];
-      if (elements.length < 3) continue;
-
-      const parsed = await attachReversePlace(
-        parseOverpassJson(elements, centerLat, centerLon, radiusMeters, region, mirror.name),
-      );
-      if (parsed.roads.length + parsed.buildings.length + parsed.waterways.length + parsed.aeroways.length >= 2) {
-        liveOsmCache.set(key, parsed);
-        void writeCachedOsmJson(key, parsed);
-        return predictAndExtendAheadRoads(parsed, elevation, driveHint);
+      if (elements.length >= 3) {
+        revalidatedOsmSessionKeys.add(key);
+        const parsed = await attachReversePlace(
+          parseOverpassJson(elements, centerLat, centerLon, radiusMeters, region, fetched.mirrorName),
+        );
+        if (parsed.roads.length + parsed.buildings.length + parsed.waterways.length + parsed.aeroways.length >= 2) {
+          liveOsmCache.set(key, parsed);
+          void writeCachedRawOsm(key, {
+            text: fetched.text,
+            centerLat,
+            centerLon,
+            radiusMeters,
+            mirrorName: fetched.mirrorName,
+          });
+          void writeCachedOsmJson(key, parsed);
+          return predictAndExtendAheadRoads(parsed, elevation, driveHint);
+        }
       }
     } catch {
-      clearTimeout(timer);
+      // Fallback to procedural
     }
-  }
-
-  // Fallback to official CORS-enabled OpenStreetMap v0.6 Map JSON API (smaller ~330m bbox)
-  onStatus?.('Trying official OpenStreetMap API...');
-  const osmController = new AbortController();
-  const osmTimer = window.setTimeout(() => osmController.abort(), 9500);
-  try {
-    const osmSw = localMetersToLatLon(-330, 330, centerLat, centerLon);
-    const osmNe = localMetersToLatLon(330, -330, centerLat, centerLon);
-    const bboxUrl = `https://api.openstreetmap.org/api/0.6/map.json?bbox=${osmSw.lon.toFixed(6)},${osmSw.lat.toFixed(6)},${osmNe.lon.toFixed(6)},${osmNe.lat.toFixed(6)}`;
-    const res = await fetch(bboxUrl, {
-      headers: { Accept: 'application/json' },
-      signal: osmController.signal,
-    });
-    clearTimeout(osmTimer);
-    if (res.ok) {
-      const json = (await res.json()) as { elements?: OverpassElement[] };
-      const elements = json.elements || [];
-      const parsed = await attachReversePlace(
-        parseOverpassJson(elements, centerLat, centerLon, radiusMeters, region, 'api.openstreetmap.org'),
-      );
-      if (parsed.roads.length + parsed.buildings.length >= 2) {
-        liveOsmCache.set(key, parsed);
-        void writeCachedOsmJson(key, parsed);
-        return predictAndExtendAheadRoads(parsed, elevation, driveHint);
-      }
-    }
-  } catch {
-    clearTimeout(osmTimer);
   }
 
   // Seamless coordinate-seeded procedural fallback
@@ -1930,4 +2158,5 @@ export async function precacheOsmChunk(
     return 0;
   }
 }
+
 

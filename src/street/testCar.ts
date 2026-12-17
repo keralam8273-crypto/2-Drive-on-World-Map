@@ -1,6 +1,19 @@
 import * as THREE from 'three';
+import {
+  ColliderBox,
+  isVehicleFootprintClear,
+  resolveVehicleCollision,
+  WorldCollisionIndex,
+} from './collision';
 import { ElevationField } from './elevationProvider';
 import { StreetRoad } from './osmStreetData';
+import {
+  createVehicleRig,
+  getVehicleSpec,
+  VehicleId,
+  VehicleModelRig,
+  VehicleSpec,
+} from './vehicles/vehicleRegistry';
 
 export interface DriveInputState {
   forward: boolean;
@@ -22,6 +35,9 @@ export interface CarKinematics {
 export interface TestCarHandle {
   group: THREE.Group;
   state: CarKinematics;
+  getVehicleId: () => VehicleId;
+  getVehicleSpec: () => VehicleSpec;
+  setVehicle: (id: VehicleId) => void;
   placeAt: (x: number, z: number, heading: number, groundY: number) => void;
   shiftOrigin: (dx: number, dz: number) => void;
   step: (
@@ -31,17 +47,11 @@ export interface TestCarHandle {
     roads: StreetRoad[],
     chunkOffsetX?: number,
     chunkOffsetZ?: number,
-  ) => { dx: number; dy: number; dz: number; speedKmh: number };
+    collisionIndex?: WorldCollisionIndex | null,
+    trafficColliders?: ColliderBox[],
+  ) => { dx: number; dy: number; dz: number; speedKmh: number; collided: boolean };
   dispose: () => void;
 }
-
-const WHEEL_RADIUS = 0.34;
-const MAX_FORWARD_SPEED = 24.0; // ~86 km/h brisk testing pace
-const MAX_REVERSE_SPEED = 9.0;
-const ACCEL_RATE = 15.5;
-const REVERSE_RATE = 11.0;
-const BRAKE_DECEL = 26.0;
-const COAST_DRAG = 2.6;
 
 export function sampleDrivableGroundY(
   x: number,
@@ -55,7 +65,7 @@ export function sampleDrivableGroundY(
   const lz = z - chunkOffsetZ;
   const base = elevation ? Math.max(0.08, elevation.sampleHeight(lx, lz)) : 0.2;
 
-  // Match bridge elevation arc from streetWorldBuilder so the car drives smoothly across bridges
+  // Match bridge elevation arc from streetWorldBuilder so vehicles drive smoothly across bridges
   for (const r of roads) {
     if (!r.isBridge || r.points.length < 2) continue;
     const halfW = r.width * 0.6;
@@ -111,6 +121,85 @@ export function isPointInWaterOrOffshore(
   return false;
 }
 
+function alignHeadingNearCurrent(roadHeading: number, currentHeading: number): number {
+  const flipped = roadHeading + Math.PI;
+  const diffDirect = Math.atan2(Math.sin(roadHeading - currentHeading), Math.cos(roadHeading - currentHeading));
+  const diffFlip = Math.atan2(Math.sin(flipped - currentHeading), Math.cos(flipped - currentHeading));
+  return Math.abs(diffDirect) <= Math.abs(diffFlip) ? roadHeading : flipped;
+}
+
+function findOpenGroundSpiral(
+  targetX: number,
+  targetZ: number,
+  preferredHeading: number,
+  elevation: ElevationField | null,
+  roads: StreetRoad[],
+  chunkOffsetX: number,
+  chunkOffsetZ: number,
+  waterPolygons: [number, number][][],
+  collisionIndex: WorldCollisionIndex | null,
+  halfWidth: number,
+  halfLength: number,
+  trafficBoxes: ColliderBox[],
+  minDistFromTarget = 0,
+): { found: boolean; x: number; z: number; heading: number; y: number } {
+  const radii = minDistFromTarget > 0 ? [5, 8, 12, 17, 24, 34, 46, 62] : [0, 4, 8, 13, 19, 27, 37, 50, 66];
+  const angleCount = 12;
+  const aheadX = -Math.sin(preferredHeading);
+  const aheadZ = -Math.cos(preferredHeading);
+
+  for (const r of radii) {
+    if (r < minDistFromTarget) continue;
+    const steps = r === 0 ? 1 : angleCount;
+    let bestSpot: { x: number; z: number; score: number } | null = null;
+
+    for (let ai = 0; ai < steps; ai++) {
+      // Sweep angles prioritizing slightly ahead, then beside, then behind
+      const angleOffset = (ai % 2 === 0 ? 1 : -1) * Math.ceil(ai / 2) * ((Math.PI * 2) / angleCount);
+      const ang = preferredHeading + angleOffset;
+      const wx = targetX - Math.sin(ang) * r;
+      const wz = targetZ - Math.cos(ang) * r;
+
+      if (isPointInWaterOrOffshore(wx, wz, elevation, waterPolygons, chunkOffsetX, chunkOffsetZ)) continue;
+      if (
+        !isVehicleFootprintClear(
+          wx,
+          wz,
+          preferredHeading,
+          halfWidth,
+          halfLength,
+          collisionIndex,
+          chunkOffsetX,
+          chunkOffsetZ,
+          trafficBoxes,
+          0.45,
+        )
+      ) {
+        continue;
+      }
+
+      const fwdBias = r > 0 ? ((wx - targetX) * aheadX + (wz - targetZ) * aheadZ) / r : 1;
+      const score = r - fwdBias * 2.5;
+      if (!bestSpot || score < bestSpot.score) {
+        bestSpot = { x: wx, z: wz, score };
+      }
+    }
+
+    if (bestSpot) {
+      const y = sampleDrivableGroundY(bestSpot.x, bestSpot.z, elevation, roads, chunkOffsetX, chunkOffsetZ);
+      return { found: true, x: bestSpot.x, z: bestSpot.z, heading: preferredHeading, y };
+    }
+  }
+
+  return {
+    found: false,
+    x: targetX,
+    z: targetZ,
+    heading: preferredHeading,
+    y: sampleDrivableGroundY(targetX, targetZ, elevation, roads, chunkOffsetX, chunkOffsetZ),
+  };
+}
+
 export function findNearestRoadSpawn(
   targetX: number,
   targetZ: number,
@@ -119,20 +208,28 @@ export function findNearestRoadSpawn(
   chunkOffsetX = 0,
   chunkOffsetZ = 0,
   waterPolygons: [number, number][][] = [],
+  collisionIndex: WorldCollisionIndex | null = null,
+  halfWidth = 1.05,
+  halfLength = 2.35,
+  trafficBoxes: ColliderBox[] = [],
+  preferredHeading = 0,
 ): { x: number; z: number; heading: number; y: number } {
   const localTargetX = targetX - chunkOffsetX;
   const localTargetZ = targetZ - chunkOffsetZ;
 
-  const searchPass = (maxDistLimit: number) => {
+  const searchPass = (maxDistLimit: number, requireObstacleClear: boolean) => {
     let bestScore = Infinity;
     let found = false;
     let bestLocalX = localTargetX;
     let bestLocalZ = localTargetZ;
-    let bestHeading = 0;
+    let bestHeading = preferredHeading;
+
+    const alongOffsets = [0, 6, -6, 14, -14];
 
     for (const r of roads) {
       if (r.tier === 'footpath' || r.points.length < 2) continue;
       const tierBonus = r.tier === 'highway' ? 0 : r.tier === 'secondary' ? 4 : 9;
+      const widthPenalty = r.width < halfWidth * 2.2 ? 7 : 0;
 
       for (let i = 0; i < r.points.length - 1; i++) {
         const [x0, z0] = r.points[i];
@@ -141,221 +238,313 @@ export function findNearestRoadSpawn(
         const dz = z1 - z0;
         const lenSq = dx * dx + dz * dz;
         if (lenSq < 1) continue;
-        const t = Math.max(0, Math.min(1, ((localTargetX - x0) * dx + (localTargetZ - z0) * dz) / lenSq));
-        const px = x0 + t * dx;
-        const pz = z0 + t * dz;
+        const len = Math.sqrt(lenSq);
+        const ux = dx / len;
+        const uz = dz / len;
+        const baseT = Math.max(0, Math.min(1, ((localTargetX - x0) * dx + (localTargetZ - z0) * dz) / lenSq));
+        const roadHeading = Math.atan2(-dx, -dz);
 
-        // Never spawn submerged in coastal water or water polygons (bridges are safe above water)
-        if (!r.isBridge) {
-          if (elevation?.isCoastal && elevation.sampleRawElevation(px, pz) <= 0.35) continue;
-          if (waterPolygons.some((poly) => poly.length >= 3 && pointInWaterPoly2D(px, pz, poly))) continue;
-        }
+        for (const shift of alongOffsets) {
+          if (shift !== 0 && !requireObstacleClear) break;
+          const shiftedT = Math.max(0, Math.min(1, baseT + shift / len));
+          const px = x0 + shiftedT * dx;
+          const pz = z0 + shiftedT * dz;
 
-        const dist = Math.hypot(localTargetX - px, localTargetZ - pz);
-        const score = dist + tierBonus;
-        if (dist < maxDistLimit && score < bestScore) {
-          bestScore = score;
-          bestLocalX = px;
-          bestLocalZ = pz;
-          bestHeading = Math.atan2(-dx, -dz);
-          found = true;
+          if (!r.isBridge) {
+            if (elevation?.isCoastal && elevation.sampleRawElevation(px, pz) <= 0.35) continue;
+            if (waterPolygons.some((poly) => poly.length >= 3 && pointInWaterPoly2D(px, pz, poly))) continue;
+          }
+
+          const dist = Math.hypot(localTargetX - px, localTargetZ - pz);
+          if (dist >= maxDistLimit) continue;
+
+          const worldX = px + chunkOffsetX;
+          const worldZ = pz + chunkOffsetZ;
+
+          if (
+            requireObstacleClear &&
+            !isVehicleFootprintClear(
+              worldX,
+              worldZ,
+              roadHeading,
+              halfWidth,
+              halfLength,
+              collisionIndex,
+              chunkOffsetX,
+              chunkOffsetZ,
+              trafficBoxes,
+              0.42,
+            )
+          ) {
+            // Also try slight lateral lane shifts across road width before skipping
+            const perpX = -uz;
+            const perpZ = ux;
+            let cleared = false;
+            for (const lat of [1.6, -1.6]) {
+              const cx = worldX + perpX * lat;
+              const cz = worldZ + perpZ * lat;
+              if (
+                !r.isBridge &&
+                isPointInWaterOrOffshore(cx, cz, elevation, waterPolygons, chunkOffsetX, chunkOffsetZ)
+              ) {
+                continue;
+              }
+              if (
+                isVehicleFootprintClear(
+                  cx,
+                  cz,
+                  roadHeading,
+                  halfWidth,
+                  halfLength,
+                  collisionIndex,
+                  chunkOffsetX,
+                  chunkOffsetZ,
+                  trafficBoxes,
+                  0.42,
+                )
+              ) {
+                const score = dist + tierBonus + widthPenalty + 2.5;
+                if (score < bestScore) {
+                  bestScore = score;
+                  bestLocalX = cx - chunkOffsetX;
+                  bestLocalZ = cz - chunkOffsetZ;
+                  bestHeading = roadHeading;
+                  found = true;
+                }
+                cleared = true;
+                break;
+              }
+            }
+            void cleared;
+            continue;
+          }
+
+          const score = dist + tierBonus + widthPenalty + (shift === 0 ? 0 : 3);
+          if (score < bestScore) {
+            bestScore = score;
+            bestLocalX = px;
+            bestLocalZ = pz;
+            bestHeading = roadHeading;
+            found = true;
+          }
         }
       }
     }
     return { found, bestLocalX, bestLocalZ, bestHeading };
   };
 
-  let res = searchPass(220);
+  // Prefer clear road center within 240m -> anywhere -> spiral open ground -> raw road fallback
+  let res = searchPass(240, true);
   if (!res.found) {
-    res = searchPass(Infinity);
+    res = searchPass(Infinity, true);
   }
 
-  const worldX = res.bestLocalX + chunkOffsetX;
-  const worldZ = res.bestLocalZ + chunkOffsetZ;
-  const y = sampleDrivableGroundY(worldX, worldZ, elevation, roads, chunkOffsetX, chunkOffsetZ);
-  return { x: worldX, z: worldZ, heading: res.bestHeading, y };
+  if (res.found) {
+    const worldX = res.bestLocalX + chunkOffsetX;
+    const worldZ = res.bestLocalZ + chunkOffsetZ;
+    const col = resolveVehicleCollision(
+      worldX,
+      worldZ,
+      res.bestHeading,
+      0,
+      halfWidth,
+      halfLength,
+      collisionIndex,
+      chunkOffsetX,
+      chunkOffsetZ,
+      trafficBoxes,
+    );
+    const y = sampleDrivableGroundY(col.x, col.z, elevation, roads, chunkOffsetX, chunkOffsetZ);
+    return { x: col.x, z: col.z, heading: res.bestHeading, y };
+  }
+
+  const spiral = findOpenGroundSpiral(
+    targetX,
+    targetZ,
+    preferredHeading,
+    elevation,
+    roads,
+    chunkOffsetX,
+    chunkOffsetZ,
+    waterPolygons,
+    collisionIndex,
+    halfWidth,
+    halfLength,
+    trafficBoxes,
+    0,
+  );
+  if (spiral.found) {
+    return { x: spiral.x, z: spiral.z, heading: spiral.heading, y: spiral.y };
+  }
+
+  const fallbackRoad = searchPass(Infinity, false);
+  const wx = fallbackRoad.bestLocalX + chunkOffsetX;
+  const wz = fallbackRoad.bestLocalZ + chunkOffsetZ;
+  const col = resolveVehicleCollision(
+    wx,
+    wz,
+    fallbackRoad.bestHeading,
+    0,
+    halfWidth,
+    halfLength,
+    collisionIndex,
+    chunkOffsetX,
+    chunkOffsetZ,
+    trafficBoxes,
+  );
+  const y = sampleDrivableGroundY(col.x, col.z, elevation, roads, chunkOffsetX, chunkOffsetZ);
+  return { x: col.x, z: col.z, heading: fallbackRoad.bestHeading, y };
 }
 
-export function createTestCar(): TestCarHandle {
+/**
+ * Finds the nearest unobstructed road or open spot right beside or ahead of the vehicle
+ * so a stuck car can be replaced cleanly with one tap while preserving smooth orientation.
+ */
+export function findNearbyClearSpot(
+  curX: number,
+  curZ: number,
+  curHeading: number,
+  roads: StreetRoad[],
+  elevation: ElevationField | null,
+  chunkOffsetX = 0,
+  chunkOffsetZ = 0,
+  waterPolygons: [number, number][][] = [],
+  collisionIndex: WorldCollisionIndex | null = null,
+  halfWidth = 1.05,
+  halfLength = 2.35,
+  trafficBoxes: ColliderBox[] = [],
+): { x: number; z: number; heading: number; y: number } {
+  const localX = curX - chunkOffsetX;
+  const localZ = curZ - chunkOffsetZ;
+  const fwdX = -Math.sin(curHeading);
+  const fwdZ = -Math.cos(curHeading);
+
+  // 1. Check nearby road spots within 55m that are clear & smoothly shifted away from trapped spot
+  let bestRoadCandidate: { x: number; z: number; heading: number; score: number } | null = null;
+  const segStepShifts = [0, 5, -5, 11, -11];
+
+  for (const r of roads) {
+    if (r.tier === 'footpath' || r.points.length < 2) continue;
+    for (let i = 0; i < r.points.length - 1; i++) {
+      const [x0, z0] = r.points[i];
+      const [x1, z1] = r.points[i + 1];
+      const dx = x1 - x0;
+      const dz = z1 - z0;
+      const lenSq = dx * dx + dz * dz;
+      if (lenSq < 1) continue;
+      const len = Math.sqrt(lenSq);
+      const baseT = Math.max(0, Math.min(1, ((localX - x0) * dx + (localZ - z0) * dz) / lenSq));
+      const roadHeading = alignHeadingNearCurrent(Math.atan2(-dx, -dz), curHeading);
+
+      for (const shift of segStepShifts) {
+        const t = Math.max(0, Math.min(1, baseT + shift / len));
+        const px = x0 + t * dx;
+        const pz = z0 + t * dz;
+        const worldX = px + chunkOffsetX;
+        const worldZ = pz + chunkOffsetZ;
+        const moveDist = Math.hypot(worldX - curX, worldZ - curZ);
+        if (moveDist < 3.2 || moveDist > 58) continue;
+
+        if (!r.isBridge && isPointInWaterOrOffshore(worldX, worldZ, elevation, waterPolygons, chunkOffsetX, chunkOffsetZ)) {
+          continue;
+        }
+        if (
+          !isVehicleFootprintClear(
+            worldX,
+            worldZ,
+            roadHeading,
+            halfWidth,
+            halfLength,
+            collisionIndex,
+            chunkOffsetX,
+            chunkOffsetZ,
+            trafficBoxes,
+            0.48,
+          )
+        ) {
+          continue;
+        }
+
+        const aheadDot = ((worldX - curX) * fwdX + (worldZ - curZ) * fwdZ) / moveDist;
+        const score = moveDist - aheadDot * 4.0 + (r.tier === 'local' ? 3 : 0);
+        if (!bestRoadCandidate || score < bestRoadCandidate.score) {
+          bestRoadCandidate = { x: worldX, z: worldZ, heading: roadHeading, score };
+        }
+      }
+    }
+  }
+
+  // Prefer a short clear shift right beside/ahead if a road spot is within ~18m or if no close open-ground spot beats it
+  if (bestRoadCandidate && bestRoadCandidate.score <= 18) {
+    const y = sampleDrivableGroundY(
+      bestRoadCandidate.x,
+      bestRoadCandidate.z,
+      elevation,
+      roads,
+      chunkOffsetX,
+      chunkOffsetZ,
+    );
+    return { x: bestRoadCandidate.x, z: bestRoadCandidate.z, heading: bestRoadCandidate.heading, y };
+  }
+
+  // 2. Check close open-ground spots slightly ahead/beside (5m..16m)
+  const spiralClose = findOpenGroundSpiral(
+    curX,
+    curZ,
+    curHeading,
+    elevation,
+    roads,
+    chunkOffsetX,
+    chunkOffsetZ,
+    waterPolygons,
+    collisionIndex,
+    halfWidth,
+    halfLength,
+    trafficBoxes,
+    4.5,
+  );
+
+  if (bestRoadCandidate && (!spiralClose.found || Math.hypot(bestRoadCandidate.x - curX, bestRoadCandidate.z - curZ) <= 28)) {
+    const y = sampleDrivableGroundY(
+      bestRoadCandidate.x,
+      bestRoadCandidate.z,
+      elevation,
+      roads,
+      chunkOffsetX,
+      chunkOffsetZ,
+    );
+    return { x: bestRoadCandidate.x, z: bestRoadCandidate.z, heading: bestRoadCandidate.heading, y };
+  }
+
+  if (spiralClose.found) {
+    return { x: spiralClose.x, z: spiralClose.z, heading: spiralClose.heading, y: spiralClose.y };
+  }
+
+  // 3. Fallback to full road/open-ground spawn search
+  return findNearestRoadSpawn(
+    curX,
+    curZ,
+    roads,
+    elevation,
+    chunkOffsetX,
+    chunkOffsetZ,
+    waterPolygons,
+    collisionIndex,
+    halfWidth,
+    halfLength,
+    trafficBoxes,
+    curHeading,
+  );
+}
+
+export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandle {
   const group = new THREE.Group();
-  group.name = 'ProceduralTestCar';
+  group.name = 'PlayerVehicleRoot';
 
-  const disposables: (THREE.BufferGeometry | THREE.Material)[] = [];
-  const track = <T extends THREE.BufferGeometry | THREE.Material>(item: T): T => {
-    disposables.push(item);
-    return item;
-  };
-
-  // PBR Materials (no creatures/people — tinted automotive glass cabin)
-  const paintMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0xe11d48,
-      roughness: 0.28,
-      metalness: 0.58,
-    }),
-  );
-  const trimMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0x1e293b,
-      roughness: 0.72,
-      metalness: 0.25,
-    }),
-  );
-  const glassMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0x0f172a,
-      roughness: 0.12,
-      metalness: 0.75,
-    }),
-  );
-  const tireMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0x111827,
-      roughness: 0.9,
-      metalness: 0.05,
-    }),
-  );
-  const rimMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0xe2e8f0,
-      roughness: 0.25,
-      metalness: 0.85,
-    }),
-  );
-  const headlightMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0xfffbeb,
-      emissive: 0xfef08a,
-      emissiveIntensity: 1.5,
-      roughness: 0.15,
-    }),
-  );
-  const taillightMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0xef4444,
-      emissive: 0xdc2626,
-      emissiveIntensity: 0.8,
-      roughness: 0.2,
-    }),
-  );
-
-  // Lower chassis / underbody skirt
-  const underGeom = track(new THREE.BoxGeometry(1.88, 0.24, 4.28));
-  const underMesh = new THREE.Mesh(underGeom, trimMat);
-  underMesh.position.set(0, 0.36, 0);
-  underMesh.castShadow = true;
-  underMesh.receiveShadow = true;
-  group.add(underMesh);
-
-  // Main painted body shell
-  const bodyGeom = track(new THREE.BoxGeometry(1.84, 0.52, 4.18));
-  const bodyMesh = new THREE.Mesh(bodyGeom, paintMat);
-  bodyMesh.position.set(0, 0.72, 0);
-  bodyMesh.castShadow = true;
-  bodyMesh.receiveShadow = true;
-  group.add(bodyMesh);
-
-  // Sloped front hood cap for aerodynamic silhouette
-  const hoodGeom = track(new THREE.BoxGeometry(1.74, 0.12, 1.28));
-  const hoodMesh = new THREE.Mesh(hoodGeom, paintMat);
-  hoodMesh.position.set(0, 0.96, -1.36);
-  hoodMesh.rotation.x = 0.08;
-  hoodMesh.castShadow = true;
-  group.add(hoodMesh);
-
-  // Cabin roof & pillars
-  const cabinRoofGeom = track(new THREE.BoxGeometry(1.48, 0.12, 1.82));
-  const cabinRoofMesh = new THREE.Mesh(cabinRoofGeom, paintMat);
-  cabinRoofMesh.position.set(0, 1.46, 0.18);
-  cabinRoofMesh.castShadow = true;
-  group.add(cabinRoofMesh);
-
-  // Tinted cabin greenhouse (zero interior people/creatures)
-  const glassGeom = track(new THREE.BoxGeometry(1.52, 0.48, 2.08));
-  const glassMesh = new THREE.Mesh(glassGeom, glassMat);
-  glassMesh.position.set(0, 1.2, 0.16);
-  glassMesh.castShadow = true;
-  group.add(glassMesh);
-
-  // Front & rear bumpers
-  const bumperGeom = track(new THREE.BoxGeometry(1.88, 0.22, 0.16));
-  const frontBumper = new THREE.Mesh(bumperGeom, trimMat);
-  frontBumper.position.set(0, 0.44, -2.14);
-  group.add(frontBumper);
-  const rearBumper = new THREE.Mesh(bumperGeom, trimMat);
-  rearBumper.position.set(0, 0.44, 2.14);
-  group.add(rearBumper);
-
-  // Side mirrors
-  const mirrorGeom = track(new THREE.BoxGeometry(0.18, 0.1, 0.14));
-  const mirrorL = new THREE.Mesh(mirrorGeom, paintMat);
-  mirrorL.position.set(-0.98, 1.04, -0.52);
-  group.add(mirrorL);
-  const mirrorR = new THREE.Mesh(mirrorGeom, paintMat);
-  mirrorR.position.set(0.98, 1.04, -0.52);
-  group.add(mirrorR);
-
-  // Headlights (front -Z) & Tail lights (rear +Z)
-  const lightGeom = track(new THREE.BoxGeometry(0.36, 0.14, 0.08));
-  for (const sx of [-0.62, 0.62]) {
-    const hl = new THREE.Mesh(lightGeom, headlightMat);
-    hl.position.set(sx, 0.74, -2.1);
-    group.add(hl);
-
-    const tl = new THREE.Mesh(lightGeom, taillightMat);
-    tl.position.set(sx, 0.78, 2.1);
-    group.add(tl);
-  }
-
-  // Subtle projected ground headlight glow plane (fast, zero dynamic SpotLight shader overhead)
-  const beamGeom = track(new THREE.PlaneGeometry(2.6, 5.5));
-  beamGeom.rotateX(-Math.PI / 2);
-  const beamMat = track(
-    new THREE.MeshBasicMaterial({
-      color: 0xfef3c7,
-      transparent: true,
-      opacity: 0.16,
-      depthWrite: false,
-    }),
-  );
-  const beamMesh = new THREE.Mesh(beamGeom, beamMat);
-  beamMesh.position.set(0, 0.07, -4.6);
-  group.add(beamMesh);
-
-  // Wheels (4 rolling wheels, front 2 have steering yaw pivots)
-  const tireGeom = track(new THREE.CylinderGeometry(WHEEL_RADIUS, WHEEL_RADIUS, 0.26, 16));
-  tireGeom.rotateZ(Math.PI / 2);
-  const rimGeom = track(new THREE.CylinderGeometry(WHEEL_RADIUS * 0.58, WHEEL_RADIUS * 0.58, 0.275, 10));
-  rimGeom.rotateZ(Math.PI / 2);
-
-  const rollingMeshes: THREE.Group[] = [];
-  const frontSteerPivots: THREE.Group[] = [];
-
-  const wheelCoords: { x: number; z: number; front: boolean }[] = [
-    { x: -0.92, z: -1.32, front: true },
-    { x: 0.92, z: -1.32, front: true },
-    { x: -0.92, z: 1.32, front: false },
-    { x: 0.92, z: 1.32, front: false },
-  ];
-
-  for (const w of wheelCoords) {
-    const steerPivot = new THREE.Group();
-    steerPivot.position.set(w.x, WHEEL_RADIUS, w.z);
-    group.add(steerPivot);
-
-    const spinGroup = new THREE.Group();
-    steerPivot.add(spinGroup);
-
-    const tire = new THREE.Mesh(tireGeom, tireMat);
-    tire.castShadow = true;
-    spinGroup.add(tire);
-
-    const rim = new THREE.Mesh(rimGeom, rimMat);
-    spinGroup.add(rim);
-
-    rollingMeshes.push(spinGroup);
-    if (w.front) frontSteerPivots.push(steerPivot);
-  }
+  let currentId: VehicleId = initialVehicleId;
+  let currentSpec: VehicleSpec = getVehicleSpec(currentId);
+  let activeRig: VehicleModelRig = createVehicleRig(currentId);
+  group.add(activeRig.group);
 
   const state: CarKinematics = {
     x: 0,
@@ -380,19 +569,48 @@ export function createTestCar(): TestCarHandle {
     group.rotation.y = state.heading;
 
     if (elevation) {
-      // Sample terrain pitch & roll with smooth damping for natural slope transitions
       const fwdX = -Math.sin(state.heading);
       const fwdZ = -Math.cos(state.heading);
       const rightX = Math.cos(state.heading);
       const rightZ = -Math.sin(state.heading);
 
-      const hFront = sampleDrivableGroundY(state.x + fwdX * 1.5, state.z + fwdZ * 1.5, elevation, roads, chunkOffsetX, chunkOffsetZ);
-      const hBack = sampleDrivableGroundY(state.x - fwdX * 1.5, state.z - fwdZ * 1.5, elevation, roads, chunkOffsetX, chunkOffsetZ);
-      const hRight = sampleDrivableGroundY(state.x + rightX * 0.95, state.z + rightZ * 0.95, elevation, roads, chunkOffsetX, chunkOffsetZ);
-      const hLeft = sampleDrivableGroundY(state.x - rightX * 0.95, state.z - rightZ * 0.95, elevation, roads, chunkOffsetX, chunkOffsetZ);
+      const spanL = Math.max(1.2, currentSpec.halfLength * 0.72);
+      const spanW = Math.max(0.7, currentSpec.halfWidth * 0.9);
+      const hFront = sampleDrivableGroundY(
+        state.x + fwdX * spanL,
+        state.z + fwdZ * spanL,
+        elevation,
+        roads,
+        chunkOffsetX,
+        chunkOffsetZ,
+      );
+      const hBack = sampleDrivableGroundY(
+        state.x - fwdX * spanL,
+        state.z - fwdZ * spanL,
+        elevation,
+        roads,
+        chunkOffsetX,
+        chunkOffsetZ,
+      );
+      const hRight = sampleDrivableGroundY(
+        state.x + rightX * spanW,
+        state.z + rightZ * spanW,
+        elevation,
+        roads,
+        chunkOffsetX,
+        chunkOffsetZ,
+      );
+      const hLeft = sampleDrivableGroundY(
+        state.x - rightX * spanW,
+        state.z - rightZ * spanW,
+        elevation,
+        roads,
+        chunkOffsetX,
+        chunkOffsetZ,
+      );
 
-      const targetPitch = THREE.MathUtils.clamp(Math.atan2(hFront - hBack, 3.0), -0.35, 0.35);
-      const targetRoll = THREE.MathUtils.clamp(Math.atan2(hLeft - hRight, 1.9), -0.25, 0.25);
+      const targetPitch = THREE.MathUtils.clamp(Math.atan2(hFront - hBack, spanL * 2), -0.35, 0.35);
+      const targetRoll = THREE.MathUtils.clamp(Math.atan2(hLeft - hRight, spanW * 2), -0.25, 0.25);
       group.rotation.x = THREE.MathUtils.damp(group.rotation.x, targetPitch, 9.5, dt);
       group.rotation.z = THREE.MathUtils.damp(group.rotation.z, targetRoll, 9.5, dt);
     } else {
@@ -404,6 +622,32 @@ export function createTestCar(): TestCarHandle {
   return {
     group,
     state,
+    getVehicleId: () => currentId,
+    getVehicleSpec: () => currentSpec,
+    setVehicle: (nextId: VehicleId) => {
+      if (nextId === currentId) return;
+      const prevVisible = group.visible;
+      group.remove(activeRig.group);
+      activeRig.dispose();
+
+      currentId = nextId;
+      currentSpec = getVehicleSpec(nextId);
+      activeRig = createVehicleRig(nextId);
+      group.add(activeRig.group);
+      group.visible = prevVisible;
+
+      // Clamp active speed seamlessly if switching down to a slower vehicle without resetting position
+      state.speedMps = THREE.MathUtils.clamp(
+        state.speedMps,
+        -currentSpec.maxReverseSpeed,
+        currentSpec.maxForwardSpeed,
+      );
+      state.steerAngle = THREE.MathUtils.clamp(
+        state.steerAngle,
+        -currentSpec.maxSteerAngle,
+        currentSpec.maxSteerAngle,
+      );
+    },
     placeAt: (x: number, z: number, heading: number, groundY: number) => {
       state.x = x;
       state.y = groundY;
@@ -419,79 +663,115 @@ export function createTestCar(): TestCarHandle {
       group.position.x = state.x;
       group.position.z = state.z;
     },
-    step: (dt, input, elevation, roads, chunkOffsetX = 0, chunkOffsetZ = 0) => {
+    step: (
+      dt,
+      input,
+      elevation,
+      roads,
+      chunkOffsetX = 0,
+      chunkOffsetZ = 0,
+      collisionIndex = null,
+      trafficColliders = [],
+    ) => {
       const prevX = state.x;
       const prevY = state.y;
       const prevZ = state.z;
+      const spec = currentSpec;
 
       const throttle = input.forward ? 1 : 0;
       const reverse = input.backward ? 1 : 0;
 
-      // Longitudinal acceleration / braking / reverse
       if (input.brake) {
         const sign = Math.sign(state.speedMps);
-        const nextMag = Math.max(0, Math.abs(state.speedMps) - BRAKE_DECEL * dt);
+        const nextMag = Math.max(0, Math.abs(state.speedMps) - spec.brakeDecel * dt);
         state.speedMps = sign * nextMag;
       } else if (throttle && !reverse) {
         if (state.speedMps < 0) {
-          state.speedMps = Math.min(0, state.speedMps + BRAKE_DECEL * dt);
+          state.speedMps = Math.min(0, state.speedMps + spec.brakeDecel * dt);
         } else {
-          state.speedMps = Math.min(MAX_FORWARD_SPEED, state.speedMps + ACCEL_RATE * dt);
+          state.speedMps = Math.min(spec.maxForwardSpeed, state.speedMps + spec.accelRate * dt);
         }
       } else if (reverse && !throttle) {
         if (state.speedMps > 0.4) {
-          state.speedMps = Math.max(0, state.speedMps - BRAKE_DECEL * dt);
+          state.speedMps = Math.max(0, state.speedMps - spec.brakeDecel * dt);
         } else {
-          state.speedMps = Math.max(-MAX_REVERSE_SPEED, state.speedMps - REVERSE_RATE * dt);
+          state.speedMps = Math.max(-spec.maxReverseSpeed, state.speedMps - spec.reverseRate * dt);
         }
       } else {
-        state.speedMps *= Math.exp(-COAST_DRAG * dt);
+        state.speedMps *= Math.exp(-spec.coastDrag * dt);
         if (Math.abs(state.speedMps) < 0.05) state.speedMps = 0;
       }
 
-      // Brake / taillight glow feedback
       const brakingNow =
         input.brake ||
         (reverse && state.speedMps > 0.3) ||
         (throttle && state.speedMps < -0.3) ||
         state.speedMps < -0.2;
-      taillightMat.emissiveIntensity = brakingNow ? 2.4 : 0.75;
+      activeRig.taillightMat.emissiveIntensity = brakingNow ? 2.4 : 0.75;
 
-      // Smooth steering input & kinematic turn rate
       const targetSteer = (input.left ? 1 : 0) - (input.right ? 1 : 0);
-      state.steerAngle = THREE.MathUtils.damp(state.steerAngle, targetSteer * 0.44, 12.0, dt);
+      state.steerAngle = THREE.MathUtils.damp(state.steerAngle, targetSteer * spec.maxSteerAngle, 12.0, dt);
 
-      for (const pivot of frontSteerPivots) {
+      for (const pivot of activeRig.frontSteerPivots) {
         pivot.rotation.y = state.steerAngle;
       }
 
       if (Math.abs(state.speedMps) > 0.08) {
         const dirSign = state.speedMps >= 0 ? 1 : -1;
         const speedFactor = Math.min(1, Math.abs(state.speedMps) / 4.2);
-        const turnRate = state.steerAngle * 2.4 * dirSign * speedFactor;
+        const turnRate = state.steerAngle * spec.turnRateScale * dirSign * speedFactor;
         state.heading += turnRate * dt;
       }
 
-      // Integrate horizontal position along local -Z forward vector
       const fwdX = -Math.sin(state.heading);
       const fwdZ = -Math.cos(state.heading);
       let nextX = state.x + fwdX * state.speedMps * dt;
       let nextZ = state.z + fwdZ * state.speedMps * dt;
 
-      // Keep car out of deep coastal ocean if driving right onto the shoreline
+      // Prevent driving deep offshore
       if (elevation?.isCoastal && elevation.sampleRawElevation(nextX - chunkOffsetX, nextZ - chunkOffsetZ) <= 0.12) {
         nextX = state.x;
         nextZ = state.z;
         state.speedMps *= 0.25;
       }
 
-      state.x = nextX;
-      state.z = nextZ;
+      // Fast spatial bounding-box collision with buildings, compound walls (gates passable), and AI traffic
+      const col = resolveVehicleCollision(
+        nextX,
+        nextZ,
+        state.heading,
+        state.speedMps,
+        spec.halfWidth,
+        spec.halfLength,
+        collisionIndex,
+        chunkOffsetX,
+        chunkOffsetZ,
+        trafficColliders,
+      );
 
-      // Smooth terrain elevation handling with forward lookahead so slopes rise/dip cleanly without sinking or snapping
+      state.x = col.x;
+      state.z = col.z;
+      state.speedMps = col.speedMps;
+
+      // Smooth ground elevation tracking
       const hCenter = sampleDrivableGroundY(state.x, state.z, elevation, roads, chunkOffsetX, chunkOffsetZ);
-      const hFront = sampleDrivableGroundY(state.x + fwdX * 1.55, state.z + fwdZ * 1.55, elevation, roads, chunkOffsetX, chunkOffsetZ);
-      const hRear = sampleDrivableGroundY(state.x - fwdX * 1.55, state.z - fwdZ * 1.55, elevation, roads, chunkOffsetX, chunkOffsetZ);
+      const probeSpan = Math.max(1.2, spec.halfLength * 0.72);
+      const hFront = sampleDrivableGroundY(
+        state.x + fwdX * probeSpan,
+        state.z + fwdZ * probeSpan,
+        elevation,
+        roads,
+        chunkOffsetX,
+        chunkOffsetZ,
+      );
+      const hRear = sampleDrivableGroundY(
+        state.x - fwdX * probeSpan,
+        state.z - fwdZ * probeSpan,
+        elevation,
+        roads,
+        chunkOffsetX,
+        chunkOffsetZ,
+      );
       const aheadSign = state.speedMps >= -0.2 ? 1 : -1;
       const lookDist = 2.6 + Math.abs(state.speedMps) * 0.15;
       const hAhead = sampleDrivableGroundY(
@@ -511,9 +791,8 @@ export function createTestCar(): TestCarHandle {
       const smoothY = THREE.MathUtils.damp(state.y, targetSurfaceY, 10.5, dt);
       state.y = Math.max(smoothY, hCenter - 0.04);
 
-      // Spin wheels visually matching distance traveled
-      wheelSpin -= (state.speedMps * dt) / WHEEL_RADIUS;
-      for (const wheel of rollingMeshes) {
+      wheelSpin -= (state.speedMps * dt) / Math.max(0.2, activeRig.wheelRadius);
+      for (const wheel of activeRig.rollingMeshes) {
         wheel.rotation.x = wheelSpin;
       }
 
@@ -524,12 +803,11 @@ export function createTestCar(): TestCarHandle {
         dy: state.y - prevY,
         dz: state.z - prevZ,
         speedKmh: Math.round(Math.abs(state.speedMps) * 3.6),
+        collided: col.collided,
       };
     },
     dispose: () => {
-      for (const d of disposables) {
-        d.dispose();
-      }
+      activeRig.dispose();
     },
   };
 }

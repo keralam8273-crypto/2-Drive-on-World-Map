@@ -13,9 +13,18 @@ import {
 import { RegionProfile } from './regionProfile';
 import { createStreetTileUnderlay, TileImageLookup } from './streetTileUnderlay';
 
+export type GraphicsQuality = 'low' | 'medium' | 'high';
+
+export function getQualityShaderDistances(quality: GraphicsQuality): { near: number; far: number; foliageScale: number } {
+  if (quality === 'low') return { near: 230, far: 370, foliageScale: 0.42 };
+  if (quality === 'high') return { near: 500, far: 690, foliageScale: 1.0 };
+  return { near: 390, far: 580, foliageScale: 0.72 };
+}
+
 export interface StreetWorldHandle {
   group: THREE.Group;
   setRevealProgress?: (progress: number, isSwap: boolean) => void;
+  setQualitySettings?: (quality: GraphicsQuality) => void;
   dispose: () => void;
 }
 
@@ -32,18 +41,23 @@ export interface StreetBuildOptions {
   forceOffline: boolean;
   onTextureUpdate: () => void;
   beacons?: StreetBeaconSpec[];
+  quality?: GraphicsQuality;
 }
 
 interface RevealUniforms {
   uChunkReveal: { value: number };
   uSwapMode: { value: number };
+  uDrawFadeNear: { value: number };
+  uDrawFadeFar: { value: number };
 }
 
 function applyGtaRevealShader(mat: THREE.Material, uniforms: RevealUniforms): void {
-  mat.customProgramCacheKey = () => 'gta-chunk-reveal-v1';
+  mat.customProgramCacheKey = () => 'gta-chunk-reveal-v2';
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uChunkReveal = uniforms.uChunkReveal;
     shader.uniforms.uSwapMode = uniforms.uSwapMode;
+    shader.uniforms.uDrawFadeNear = uniforms.uDrawFadeNear;
+    shader.uniforms.uDrawFadeFar = uniforms.uDrawFadeFar;
 
     shader.vertexShader = `varying float vGtaViewDist;\n${shader.vertexShader}`.replace(
       '#include <project_vertex>',
@@ -51,10 +65,10 @@ function applyGtaRevealShader(mat: THREE.Material, uniforms: RevealUniforms): vo
     );
 
     shader.fragmentShader =
-      `uniform float uChunkReveal;\nuniform float uSwapMode;\nvarying float vGtaViewDist;\n${shader.fragmentShader}`.replace(
+      `uniform float uChunkReveal;\nuniform float uSwapMode;\nuniform float uDrawFadeNear;\nuniform float uDrawFadeFar;\nvarying float vGtaViewDist;\n${shader.fragmentShader}`.replace(
         '#include <dithering_fragment>',
         `#include <dithering_fragment>
-  float gtaDistFade = 1.0 - smoothstep(430.0, 630.0, vGtaViewDist);
+  float gtaDistFade = 1.0 - smoothstep(uDrawFadeNear, uDrawFadeFar, vGtaViewDist);
   float gtaReveal = uSwapMode > 0.5
     ? mix(1.0, uChunkReveal, smoothstep(85.0, 175.0, vGtaViewDist))
     : uChunkReveal;
@@ -3967,9 +3981,13 @@ export function buildStreetWorld(
   const group = new THREE.Group();
   group.name = 'StreetLevelWorld';
 
+  const initialQuality = options.quality ?? 'medium';
+  const initialDist = getQualityShaderDistances(initialQuality);
   const revealUniforms: RevealUniforms = {
     uChunkReveal: { value: 1 },
     uSwapMode: { value: 0 },
+    uDrawFadeNear: { value: initialDist.near },
+    uDrawFadeFar: { value: initialDist.far },
   };
 
   const disposables: (THREE.BufferGeometry | THREE.Material | THREE.Texture | { dispose: () => void })[] = [];
@@ -4142,12 +4160,14 @@ export function buildStreetWorld(
 
   // 9. Procedural Trees, Bushes & Grass Clumps (InstancedMesh, zero living creatures)
   const trees = createTreesInstanced(data, elevation, region, revealUniforms);
-  for (const inst of trees.meshes) {
-    group.add(inst);
+  const treeBaseCounts = trees.meshes.map((inst) => inst.count);
+  for (let i = 0; i < trees.meshes.length; i++) {
+    trees.meshes[i].count = Math.max(0, Math.round(treeBaseCounts[i] * initialDist.foliageScale));
+    group.add(trees.meshes[i]);
   }
   disposables.push(...trees.disposables);
 
-  // 9. Geographically Anchored Landmark Beacons (e.g. Kadappuram · കടപ്പുറം strictly at 10.5424302, 76.0277580)
+  // 10. Geographically Anchored Landmark Beacons (e.g. Kadappuram · കടപ്പുറം strictly at 10.5424302, 76.0277580)
   for (const b of options.beacons || []) {
     const groundY = Math.max(0.1, elevation.sampleHeight(b.x, b.z));
     const beacon = createStreetBeacon(b.title, b.subtitle, b.x, groundY, b.z);
@@ -4160,6 +4180,14 @@ export function buildStreetWorld(
     setRevealProgress: (progress: number, isSwap: boolean) => {
       revealUniforms.uChunkReveal.value = Math.max(0, Math.min(1, progress));
       revealUniforms.uSwapMode.value = isSwap ? 1 : 0;
+    },
+    setQualitySettings: (quality: GraphicsQuality) => {
+      const cfg = getQualityShaderDistances(quality);
+      revealUniforms.uDrawFadeNear.value = cfg.near;
+      revealUniforms.uDrawFadeFar.value = cfg.far;
+      for (let i = 0; i < trees.meshes.length; i++) {
+        trees.meshes[i].count = Math.max(0, Math.round(treeBaseCounts[i] * cfg.foliageScale));
+      }
     },
     dispose: () => {
       for (const d of disposables) {
