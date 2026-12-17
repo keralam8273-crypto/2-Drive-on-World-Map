@@ -64,6 +64,7 @@ export interface StreetRoad {
   tier: RoadTier;
   width: number;
   isBridge: boolean;
+  name?: string;
 }
 
 export type BuildingSubKind =
@@ -756,7 +757,8 @@ function pushWayFeatures(
       width = hw === 'service' ? 3.2 : 2.1;
     }
     const isBridge = !!tags.bridge && tags.bridge !== 'no';
-    roads.push({ points: pts, tier, width, isBridge });
+    const roadName = pickDisplayName(tags, false) || tags.ref?.trim() || undefined;
+    roads.push({ points: pts, tier, width, isBridge, name: roadName });
     return;
   }
 
@@ -2157,6 +2159,69 @@ export async function precacheOsmChunk(
   } catch {
     return 0;
   }
+}
+
+export function findNearbyLocationDetails(
+  localX: number,
+  localZ: number,
+  data: StreetWorldData | null,
+): { roadName: string | null; localityName: string | null } {
+  if (!data) return { roadName: null, localityName: null };
+
+  let bestNamedDist = Infinity;
+  let bestNamedRoad: string | null = null;
+  let bestAnyDist = Infinity;
+  let bestAnyRoad: StreetRoad | null = null;
+
+  for (const r of data.roads) {
+    if (r.points.length < 2) continue;
+    for (let i = 1; i < r.points.length; i++) {
+      const [x0, z0] = r.points[i - 1];
+      const [x1, z1] = r.points[i];
+      const dx = x1 - x0;
+      const dz = z1 - z0;
+      const lenSq = dx * dx + dz * dz || 1;
+      const t = Math.max(0, Math.min(1, ((localX - x0) * dx + (localZ - z0) * dz) / lenSq));
+      const px = x0 + t * dx;
+      const pz = z0 + t * dz;
+      const d = Math.hypot(localX - px, localZ - pz);
+      if (d < bestAnyDist) {
+        bestAnyDist = d;
+        bestAnyRoad = r;
+      }
+      if (r.name && d < 55 && d < bestNamedDist) {
+        bestNamedDist = d;
+        bestNamedRoad = r.name;
+      }
+    }
+  }
+
+  let roadName: string | null = null;
+  if (bestNamedRoad && (bestNamedDist <= 34 || bestNamedDist <= bestAnyDist + 12)) {
+    roadName = bestNamedRoad;
+  } else if (bestAnyRoad && bestAnyDist <= 32) {
+    roadName =
+      bestAnyRoad.name ||
+      (bestAnyRoad.tier === 'highway'
+        ? 'Main Highway'
+        : bestAnyRoad.tier === 'secondary'
+          ? 'Secondary Road'
+          : bestAnyRoad.tier === 'footpath'
+            ? 'Footpath / Lane'
+            : 'Local Street');
+  }
+
+  let bestPlaceDist = Infinity;
+  let localityName: string | null = null;
+  for (const p of data.places) {
+    const d = Math.hypot(localX - p.x, localZ - p.z);
+    if (d < 620 && d < bestPlaceDist) {
+      bestPlaceDist = d;
+      localityName = p.localName && p.localName !== p.name ? `${p.name} (${p.localName})` : p.name;
+    }
+  }
+
+  return { roadName, localityName };
 }
 
 

@@ -29,7 +29,12 @@ import {
   WorldCollisionIndex,
 } from '../street/collision';
 import { ElevationField, latLonToLocalMeters, localMetersToLatLon, sampleLocalElevationGrid } from '../street/elevationProvider';
-import { fetchOsmStreetData, precacheOsmRawIfNeeded, StreetWorldData } from '../street/osmStreetData';
+import {
+  fetchOsmStreetData,
+  findNearbyLocationDetails,
+  precacheOsmRawIfNeeded,
+  StreetWorldData,
+} from '../street/osmStreetData';
 import { classifyRegion, KADAPPURAM_PRESET } from '../street/regionProfile';
 import {
   buildStreetWorld,
@@ -77,6 +82,9 @@ export interface TelemetryState {
   buildingCount: number;
   carSpeedKmh: number;
   carInWater?: boolean;
+  carHeadingDeg?: number;
+  currentRoadName?: string | null;
+  currentLocalityName?: string | null;
 }
 
 export type DriveCameraMode = 'chase' | 'wide' | 'hood';
@@ -204,6 +212,7 @@ export default function GlobeCanvas({
 }: GlobeCanvasProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [contextLost, setContextLost] = useState(false);
+  const [webglError, setWebglError] = useState<string | null>(null);
 
   const layerRef = useRef(layer);
   const showGraticuleRef = useRef(showGraticule);
@@ -275,10 +284,18 @@ export default function GlobeCanvas({
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: !isSoftwareGl,
-      powerPreference: 'high-performance',
-    });
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: !isSoftwareGl,
+        powerPreference: 'high-performance',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'WebGL is disabled or unavailable in this browser.';
+      setWebglError(msg);
+      return;
+    }
+
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.05;
@@ -1110,6 +1127,12 @@ export default function GlobeCanvas({
               )
             : false;
 
+        const localFocusX = (driveModeRef.current ? testCar.state.x : controls.target.x) - activeChunkOffsetX;
+        const localFocusZ = (driveModeRef.current ? testCar.state.z : controls.target.z) - activeChunkOffsetZ;
+        const locDetails = findNearbyLocationDetails(localFocusX, localFocusZ, activeStreetData);
+        const headingDeg =
+          (((-testCar.state.heading * 180) / Math.PI) % 360 + 360) % 360;
+
         onTelemetryRef.current({
           cursorLat,
           cursorLon,
@@ -1128,6 +1151,9 @@ export default function GlobeCanvas({
           buildingCount,
           carSpeedKmh,
           carInWater,
+          carHeadingDeg: headingDeg,
+          currentRoadName: locDetails.roadName,
+          currentLocalityName: locDetails.localityName || regionLabel,
         });
         return;
       }
@@ -2349,12 +2375,16 @@ export default function GlobeCanvas({
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#060913]">
       <div ref={mountRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
-      {contextLost && (
-        <div className="absolute inset-0 flex items-center justify-center bg-[#060913]/95 z-30">
+      {(contextLost || webglError) && (
+        <div className="absolute inset-0 flex items-center justify-center bg-[#060913]/95 z-30 p-4">
           <div className="max-w-sm text-center px-6 py-5 rounded-xl border border-white/10 bg-[#0d1424]">
-            <p className="text-base font-semibold text-slate-100">WebGL Context Suspended</p>
+            <p className="text-base font-semibold text-slate-100">
+              {webglError ? '3D WebGL Unavailable' : 'WebGL Context Suspended'}
+            </p>
             <p className="mt-1.5 text-sm text-slate-400">
-              Your browser temporarily paused 3D rendering. Move or reload the page to resume the globe.
+              {webglError
+                ? `Could not initialize 3D graphics (${webglError}). Enable hardware acceleration or WebGL in your browser settings.`
+                : 'Your browser temporarily paused 3D rendering. Move or reload the page to resume the globe.'}
             </p>
           </div>
         </div>

@@ -3,11 +3,16 @@ import {
   Car,
   CheckCircle2,
   Compass,
+  Crosshair,
   Download,
   Gauge,
+  LocateFixed,
   MapPin,
+  Minus,
   Navigation,
+  Plus,
   RotateCcw,
+  Route,
   Search,
   Settings,
   Smartphone,
@@ -18,13 +23,15 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { LANDMARK_PRESETS } from '../globe/osmLayers';
+import { LANDMARK_PRESETS, OsmLayerConfig, resolveTileUrl } from '../globe/osmLayers';
+import { formatCoord, latDegToMercatorY } from '../globe/projection';
 import {
   CachedPlaceRecord,
   CacheStats,
   getAvailableCachedPlaces,
   getLocationCacheKey,
   PackDownloadProgress,
+  readCachedTileBlob,
   RegionPackOption,
 } from '../street/offlineCache';
 import { GraphicsQuality } from '../street/streetWorldBuilder';
@@ -32,6 +39,7 @@ import { VEHICLE_LIST, VehicleId } from '../street/vehicles/vehicleRegistry';
 
 interface InGamePhoneProps {
   onClose: () => void;
+  activeLayer: OsmLayerConfig;
   activeVehicleId: VehicleId;
   onSelectVehicle: (id: VehicleId) => void;
   onJumpToLocation: (
@@ -60,11 +68,15 @@ interface InGamePhoneProps {
   onResetView: () => void;
   currentLat: number;
   currentLon: number;
+  carHeadingDeg: number;
+  carSpeedKmh: number;
+  currentRoadName: string | null;
+  currentLocalityName: string | null;
   currentRegionLabel: string | null;
   isCurrentStreetLoaded: boolean;
 }
 
-type PhoneTab = 'garage' | 'gps' | 'settings';
+type PhoneTab = 'whereami' | 'garage' | 'gps' | 'settings';
 
 interface SearchSuggestion {
   id: string;
@@ -97,8 +109,381 @@ function parseCoordinatePair(raw: string): { lat: number; lon: number } | null {
   return { lat, lon };
 }
 
+function formatCompassDir(deg: number): string {
+  const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  const idx = Math.round((((deg % 360) + 360) % 360) / 45) % 8;
+  return dirs[idx];
+}
+
+function mercatorYToLatDeg(yNorm: number): number {
+  const n = Math.PI - 2 * Math.PI * yNorm;
+  return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+}
+
+interface LivePhoneMapProps {
+  activeLayer: OsmLayerConfig;
+  playerLat: number;
+  playerLon: number;
+  headingDeg: number;
+  forceOffline: boolean;
+  cachedPlaces: CachedPlaceRecord[];
+}
+
+function LivePhoneMap({
+  activeLayer,
+  playerLat,
+  playerLon,
+  headingDeg,
+  forceOffline,
+  cachedPlaces,
+}: LivePhoneMapProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [mapZoom, setMapZoom] = useState(16);
+  const [followMe, setFollowMe] = useState(true);
+
+  const playerRef = useRef({ lat: playerLat, lon: playerLon, heading: headingDeg });
+  playerRef.current = { lat: playerLat, lon: playerLon, heading: headingDeg };
+
+  const viewRef = useRef({ lat: playerLat, lon: playerLon, zoom: mapZoom, follow: followMe });
+  viewRef.current.zoom = mapZoom;
+  viewRef.current.follow = followMe;
+
+  const smoothPlayerRef = useRef({ lat: playerLat, lon: playerLon, heading: headingDeg });
+  const tileCacheRef = useRef<Map<string, HTMLImageElement | 'loading' | 'none'>>(new Map());
+  const dragRef = useRef<{ active: boolean; lastX: number; lastY: number }>({
+    active: false,
+    lastX: 0,
+    lastY: 0,
+  });
+
+  const cachedPlacesRef = useRef(cachedPlaces);
+  cachedPlacesRef.current = cachedPlaces;
+
+  // Reset tile cache when base map style changes
+  useEffect(() => {
+    tileCacheRef.current.clear();
+  }, [activeLayer.id]);
+
+  const handleCenterOnMe = () => {
+    setFollowMe(true);
+    viewRef.current.follow = true;
+    viewRef.current.lat = playerRef.current.lat;
+    viewRef.current.lon = playerRef.current.lon;
+  };
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    let rafId = 0;
+    let alive = true;
+
+    const loadTile = (z: number, x: number, y: number) => {
+      const key = `${activeLayer.id}/${z}/${x}/${y}`;
+      const cache = tileCacheRef.current;
+      if (cache.has(key)) return cache.get(key)!;
+      cache.set(key, 'loading');
+
+      void (async () => {
+        try {
+          const blob = await readCachedTileBlob(key);
+          if (!alive) return;
+          if (blob) {
+            const url = URL.createObjectURL(blob);
+            const img = new Image();
+            img.onload = () => {
+              URL.revokeObjectURL(url);
+              if (alive) cache.set(key, img);
+            };
+            img.onerror = () => {
+              URL.revokeObjectURL(url);
+              if (alive) cache.set(key, 'none');
+            };
+            img.src = url;
+            return;
+          }
+
+          if (forceOffline || !navigator.onLine) {
+            cache.set(key, 'none');
+            return;
+          }
+
+          const img = new Image();
+          img.crossOrigin = 'anonymous';
+          img.onload = () => {
+            if (alive) cache.set(key, img);
+          };
+          img.onerror = () => {
+            if (alive) cache.set(key, 'none');
+          };
+          img.src = resolveTileUrl(activeLayer, z, x, y);
+        } catch {
+          if (alive) cache.set(key, 'none');
+        }
+      })();
+
+      return 'loading';
+    };
+
+    let prevTime = performance.now();
+
+    const draw = (now: number) => {
+      if (!alive) return;
+      const dt = Math.min(0.08, Math.max(0.008, (now - prevTime) / 1000));
+      prevTime = now;
+
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const cssW = canvas.clientWidth || 310;
+      const cssH = canvas.clientHeight || 200;
+      if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+      }
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        rafId = requestAnimationFrame(draw);
+        return;
+      }
+
+      // Smoothly interpolate live vehicle position & heading
+      const target = playerRef.current;
+      const cur = smoothPlayerRef.current;
+      const lerpAlpha = 1 - Math.exp(-12 * dt);
+      cur.lat += (target.lat - cur.lat) * lerpAlpha;
+      cur.lon += (target.lon - cur.lon) * lerpAlpha;
+      const angleDiff = ((((target.heading - cur.heading) % 360) + 540) % 360) - 180;
+      cur.heading = (cur.heading + angleDiff * lerpAlpha + 360) % 360;
+
+      if (viewRef.current.follow) {
+        viewRef.current.lat = cur.lat;
+        viewRef.current.lon = cur.lon;
+      }
+
+      const z = viewRef.current.zoom;
+      const n = Math.pow(2, z);
+      const tilePx = 256;
+      const centerWorldX = ((viewRef.current.lon + 180) / 360) * n * tilePx;
+      const centerWorldY = latDegToMercatorY(viewRef.current.lat) * n * tilePx;
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+
+      // Clean dark cartographic grid background (never a plain blue placeholder box)
+      ctx.fillStyle = '#0e1726';
+      ctx.fillRect(0, 0, cssW, cssH);
+
+      const minWorldX = centerWorldX - cssW * 0.5;
+      const minWorldY = centerWorldY - cssH * 0.5;
+
+      const minTx = Math.floor(minWorldX / tilePx);
+      const maxTx = Math.floor((centerWorldX + cssW * 0.5) / tilePx);
+      const minTy = Math.floor(minWorldY / tilePx);
+      const maxTy = Math.floor((centerWorldY + cssH * 0.5) / tilePx);
+
+      // Subtle reference grid underneath uncached tiles
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+      ctx.lineWidth = 1;
+      for (let tx = minTx; tx <= maxTx + 1; tx++) {
+        const sx = tx * tilePx - minWorldX;
+        ctx.beginPath();
+        ctx.moveTo(sx, 0);
+        ctx.lineTo(sx, cssH);
+        ctx.stroke();
+      }
+      for (let ty = minTy; ty <= maxTy + 1; ty++) {
+        const sy = ty * tilePx - minWorldY;
+        ctx.beginPath();
+        ctx.moveTo(0, sy);
+        ctx.lineTo(cssW, sy);
+        ctx.stroke();
+      }
+
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        for (let ty = minTy; ty <= maxTy; ty++) {
+          if (ty < 0 || ty >= n) continue;
+          const wrappedX = ((tx % n) + n) % n;
+          const entry = loadTile(z, wrappedX, ty);
+          if (entry && entry !== 'loading' && entry !== 'none') {
+            const dx = Math.round(tx * tilePx - minWorldX);
+            const dy = Math.round(ty * tilePx - minWorldY);
+            ctx.drawImage(entry, dx, dy, tilePx, tilePx);
+          }
+        }
+      }
+
+      // Subtle dark vignette for crisp HUD contrast over bright cartography
+      const vignette = ctx.createRadialGradient(
+        cssW * 0.5,
+        cssH * 0.5,
+        Math.min(cssW, cssH) * 0.25,
+        cssW * 0.5,
+        cssH * 0.5,
+        Math.max(cssW, cssH) * 0.72,
+      );
+      vignette.addColorStop(0, 'rgba(6, 9, 19, 0)');
+      vignette.addColorStop(1, 'rgba(6, 9, 19, 0.36)');
+      ctx.fillStyle = vignette;
+      ctx.fillRect(0, 0, cssW, cssH);
+
+      // Nearby cached place pins
+      for (const place of cachedPlacesRef.current) {
+        const px = ((place.lon + 180) / 360) * n * tilePx - minWorldX;
+        const py = latDegToMercatorY(place.lat) * n * tilePx - minWorldY;
+        if (px < -20 || px > cssW + 20 || py < -20 || py > cssH + 20) continue;
+
+        ctx.beginPath();
+        ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#fbbf24';
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = '#090e1a';
+        ctx.stroke();
+
+        ctx.font = '600 10px "Plus Jakarta Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = 'rgba(9, 14, 26, 0.85)';
+        const tw = ctx.measureText(place.name).width;
+        ctx.fillRect(px - tw * 0.5 - 4, py - 19, tw + 8, 13);
+        ctx.fillStyle = '#fde68a';
+        ctx.fillText(place.name, px, py - 9.5);
+      }
+
+      // Live Player Marker & Direction Arrow
+      const playerPx = ((cur.lon + 180) / 360) * n * tilePx - minWorldX;
+      const playerPy = latDegToMercatorY(cur.lat) * n * tilePx - minWorldY;
+      const headingRad = (cur.heading * Math.PI) / 180;
+
+      // Accuracy & position halo
+      ctx.beginPath();
+      ctx.arc(playerPx, playerPy, 15, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.22)';
+      ctx.fill();
+
+      // Forward direction cone
+      ctx.save();
+      ctx.translate(playerPx, playerPy);
+      ctx.rotate(headingRad);
+
+      const coneGrad = ctx.createLinearGradient(0, 0, 0, -40);
+      coneGrad.addColorStop(0, 'rgba(56, 189, 248, 0.55)');
+      coneGrad.addColorStop(1, 'rgba(56, 189, 248, 0.0)');
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(-15, -38);
+      ctx.lineTo(15, -38);
+      ctx.closePath();
+      ctx.fillStyle = coneGrad;
+      ctx.fill();
+
+      // Crisp directional navigation arrow
+      ctx.beginPath();
+      ctx.moveTo(0, -11);
+      ctx.lineTo(8.5, 8);
+      ctx.lineTo(0, 4);
+      ctx.lineTo(-8.5, 8);
+      ctx.closePath();
+      ctx.fillStyle = '#38bdf8';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+
+      ctx.restore();
+      ctx.restore();
+
+      rafId = requestAnimationFrame(draw);
+    };
+
+    rafId = requestAnimationFrame(draw);
+    return () => {
+      alive = false;
+      cancelAnimationFrame(rafId);
+    };
+  }, [activeLayer, forceOffline]);
+
+  return (
+    <div className="relative rounded-2xl border border-white/15 bg-[#0e1726] overflow-hidden shadow-inner">
+      <canvas
+        ref={canvasRef}
+        className="block w-full h-[210px] touch-none cursor-grab active:cursor-grabbing"
+        onPointerDown={(e) => {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          dragRef.current = { active: true, lastX: e.clientX, lastY: e.clientY };
+        }}
+        onPointerMove={(e) => {
+          if (!dragRef.current.active) return;
+          const dx = e.clientX - dragRef.current.lastX;
+          const dy = e.clientY - dragRef.current.lastY;
+          dragRef.current.lastX = e.clientX;
+          dragRef.current.lastY = e.clientY;
+          if (Math.abs(dx) + Math.abs(dy) > 0.5) {
+            setFollowMe(false);
+            viewRef.current.follow = false;
+            const n = Math.pow(2, viewRef.current.zoom);
+            const totalPx = n * 256;
+            const curWorldX = ((viewRef.current.lon + 180) / 360) * totalPx - dx;
+            const curWorldY = latDegToMercatorY(viewRef.current.lat) * totalPx - dy;
+            viewRef.current.lon = (curWorldX / totalPx) * 360 - 180;
+            const normY = Math.max(0.001, Math.min(0.999, curWorldY / totalPx));
+            viewRef.current.lat = mercatorYToLatDeg(normY);
+          }
+        }}
+        onPointerUp={() => {
+          dragRef.current.active = false;
+        }}
+        onPointerCancel={() => {
+          dragRef.current.active = false;
+        }}
+      />
+
+      {/* Top-Left Live Follow Status + North Compass Indicator */}
+      <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-1.5">
+        <span className="rounded-lg border border-white/15 bg-[#060913]/88 px-2 py-1 text-[10px] font-semibold text-slate-200">
+          Z{mapZoom} · N↑
+        </span>
+      </div>
+
+      {/* Top-Right Zoom Controls */}
+      <div className="absolute top-2 right-2 flex flex-col rounded-lg border border-white/15 bg-[#060913]/88 overflow-hidden shadow">
+        <button
+          type="button"
+          onClick={() => setMapZoom((z) => Math.min(18, z + 1))}
+          aria-label="Zoom in mini map"
+          className="h-8 w-8 flex items-center justify-center text-slate-200 hover:bg-white/10 transition-colors"
+        >
+          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+        <div className="h-px w-full bg-white/10" aria-hidden="true" />
+        <button
+          type="button"
+          onClick={() => setMapZoom((z) => Math.max(13, z - 1))}
+          aria-label="Zoom out mini map"
+          className="h-8 w-8 flex items-center justify-center text-slate-200 hover:bg-white/10 transition-colors"
+        >
+          <Minus className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      </div>
+
+      {/* Bottom-Right Center on Me Button */}
+      <button
+        type="button"
+        onClick={handleCenterOnMe}
+        className={`absolute bottom-2 right-2 h-8 rounded-lg border px-2.5 text-[11px] font-semibold shadow-lg transition-colors flex items-center gap-1.5 ${
+          followMe
+            ? 'border-emerald-400/55 bg-[#060913]/90 text-emerald-300'
+            : 'border-sky-400 bg-sky-500 text-slate-950 hover:bg-sky-400'
+        }`}
+      >
+        <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
+        <span>Center on Me</span>
+      </button>
+    </div>
+  );
+}
+
 export default function InGamePhone({
   onClose,
+  activeLayer,
   activeVehicleId,
   onSelectVehicle,
   onJumpToLocation,
@@ -115,10 +500,14 @@ export default function InGamePhone({
   onResetView,
   currentLat,
   currentLon,
+  carHeadingDeg,
+  carSpeedKmh,
+  currentRoadName,
+  currentLocalityName,
   currentRegionLabel,
   isCurrentStreetLoaded,
 }: InGamePhoneProps) {
-  const [tab, setTab] = useState<PhoneTab>('garage');
+  const [tab, setTab] = useState<PhoneTab>('whereami');
   const [cacheJustCleared, setCacheJustCleared] = useState(false);
 
   // GPS state: cached-only list, live search suggestions, and download-before-open flow
@@ -169,7 +558,7 @@ export default function InGamePhone({
   }, [currentLat, currentLon, currentRegionLabel, isCurrentStreetLoaded]);
 
   useEffect(() => {
-    if (tab === 'gps') {
+    if (tab === 'gps' || tab === 'whereami') {
       void refreshCachedPlaces();
     }
   }, [tab, cacheStats, refreshCachedPlaces]);
@@ -396,6 +785,10 @@ export default function InGamePhone({
     setPendingDownload(null);
   };
 
+  const areaDisplay = currentLocalityName || currentRegionLabel || 'Open Area';
+  const roadDisplay = currentRoadName || 'Open Ground / Off-Road';
+  const compassText = `${formatCompassDir(carHeadingDeg)} · ${Math.round(carHeadingDeg)}°`;
+
   return (
     <div className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center sm:justify-end bg-black/45 safe-hud-insets">
       <div
@@ -424,6 +817,78 @@ export default function InGamePhone({
 
         {/* App Body */}
         <div className="flex-1 overflow-y-auto thin-scroll p-3.5 space-y-2.5">
+          {tab === 'whereami' && (
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Where Am I · Live Map
+                </h2>
+                <span className="text-[11px] font-mono-tabular text-sky-300">
+                  {compassText}
+                </span>
+              </div>
+
+              <LivePhoneMap
+                activeLayer={activeLayer}
+                playerLat={currentLat}
+                playerLon={currentLon}
+                headingDeg={carHeadingDeg}
+                forceOffline={forceOffline}
+                cachedPlaces={cachedPlaces}
+              />
+
+              {/* Current Area, Road & Coordinates Readout */}
+              <div className="rounded-xl border border-white/10 bg-[#0d1527] p-3 space-y-2.5">
+                <div className="flex items-start gap-2.5">
+                  <MapPin className="h-4 w-4 text-amber-400 mt-0.5 shrink-0" aria-hidden="true" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Current Locality / Area
+                    </div>
+                    <div className="text-xs font-semibold text-white truncate mt-0.5">
+                      {areaDisplay}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="h-px bg-white/8" />
+
+                <div className="flex items-start gap-2.5">
+                  <Route className="h-4 w-4 text-sky-400 mt-0.5 shrink-0" aria-hidden="true" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Nearby Road
+                    </div>
+                    <div className="text-xs font-medium text-slate-100 truncate mt-0.5">
+                      {roadDisplay}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="h-px bg-white/8" />
+
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Coordinates
+                    </div>
+                    <div className="text-xs font-mono-tabular text-emerald-300 mt-0.5">
+                      {formatCoord(currentLat, 'N', 'S')}, {formatCoord(currentLon, 'E', 'W')}
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Speed
+                    </div>
+                    <div className="text-xs font-mono-tabular text-slate-100 mt-0.5">
+                      {carSpeedKmh} km/h
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+
           {tab === 'garage' && (
             <>
               <div className="flex items-center justify-between">
@@ -482,10 +947,32 @@ export default function InGamePhone({
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
                   GPS · Locations
                 </h2>
-                <span className="text-[11px] font-mono-tabular text-slate-400">
-                  {cachedPlaces.length} cached
-                </span>
+                <button
+                  type="button"
+                  onClick={() => setTab('whereami')}
+                  className="text-[11px] font-semibold text-sky-300 hover:text-sky-200 flex items-center gap-1"
+                >
+                  <LocateFixed className="h-3 w-3" aria-hidden="true" />
+                  <span>Where Am I</span>
+                </button>
               </div>
+
+              {/* Compact Current Position Summary Bar */}
+              <button
+                type="button"
+                onClick={() => setTab('whereami')}
+                className="w-full text-left rounded-xl border border-sky-400/30 bg-sky-500/10 hover:bg-sky-500/15 px-3 py-2 transition-colors flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-sky-200 truncate">
+                    {areaDisplay} · {roadDisplay}
+                  </div>
+                  <div className="text-[10px] font-mono-tabular text-slate-300 truncate">
+                    {formatCoord(currentLat, 'N', 'S')}, {formatCoord(currentLon, 'E', 'W')} · {compassText}
+                  </div>
+                </div>
+                <span className="text-[10px] font-semibold text-sky-300 shrink-0">Live Map</span>
+              </button>
 
               {/* Search Input with Live Autocomplete Suggestions */}
               <div className="relative">
@@ -689,8 +1176,9 @@ export default function InGamePhone({
               ) : (
                 /* Upfront List: Strictly Loaded / Browser-Cached Places Only */
                 <div className="space-y-1.5 pt-0.5">
-                  <div className="text-[11px] text-slate-400 px-0.5">
-                    Loaded &amp; Cached Places
+                  <div className="flex items-center justify-between text-[11px] text-slate-400 px-0.5">
+                    <span>Loaded &amp; Cached Places</span>
+                    <span className="font-mono-tabular">{cachedPlaces.length} saved</span>
                   </div>
                   {loadingCachedList ? (
                     <div className="rounded-xl border border-white/10 bg-[#0d1527] px-3 py-4 text-center text-xs text-slate-400">
@@ -873,11 +1361,21 @@ export default function InGamePhone({
         </div>
 
         {/* Bottom Phone App Dock */}
-        <div className="grid grid-cols-3 border-t border-white/10 bg-[#060913] p-1.5 gap-1 shrink-0">
+        <div className="grid grid-cols-4 border-t border-white/10 bg-[#060913] p-1.5 gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setTab('whereami')}
+            className={`h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
+              tab === 'whereami' ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <LocateFixed className="h-4 w-4" aria-hidden="true" />
+            <span>Where Am I</span>
+          </button>
           <button
             type="button"
             onClick={() => setTab('garage')}
-            className={`h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+            className={`h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
               tab === 'garage' ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
             }`}
           >
@@ -887,7 +1385,7 @@ export default function InGamePhone({
           <button
             type="button"
             onClick={() => setTab('gps')}
-            className={`h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+            className={`h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
               tab === 'gps' ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
             }`}
           >
@@ -897,7 +1395,7 @@ export default function InGamePhone({
           <button
             type="button"
             onClick={() => setTab('settings')}
-            className={`h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+            className={`h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
               tab === 'settings' ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
             }`}
           >

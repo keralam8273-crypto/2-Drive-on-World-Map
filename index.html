@@ -23,7 +23,13 @@
     />
   </head>
   <body class="bg-[#060913] text-slate-100 antialiased overflow-hidden select-none">
-    <div id="root"></div>
+    <div id="root">
+      <noscript>
+        <div class="p-6 text-center text-sm text-slate-200">
+          TerraOSM requires JavaScript enabled to load the 3D OpenStreetMap globe.
+        </div>
+      </noscript>
+    </div>
     <script type="module" src="./src/main.tsx"></script>
   </body>
 </html>

@@ -99,6 +99,9 @@ export default function App() {
     buildingCount: 0,
     carSpeedKmh: 0,
     carInWater: false,
+    carHeadingDeg: 0,
+    currentRoadName: null,
+    currentLocalityName: null,
   });
 
   const refreshCacheStats = useCallback(async () => {

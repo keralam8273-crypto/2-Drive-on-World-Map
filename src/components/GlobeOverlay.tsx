@@ -1235,6 +1235,7 @@ export default function GlobeOverlay({
       {phoneOpen && (
         <InGamePhone
           onClose={() => onSetPhoneOpen(false)}
+          activeLayer={activeLayer}
           activeVehicleId={activeVehicleId}
           onSelectVehicle={onSelectVehicle}
           onJumpToLocation={(lat, lon, alt, showMarker, label, localLabel) =>
@@ -1255,6 +1256,10 @@ export default function GlobeOverlay({
           onResetView={onResetView}
           currentLat={telemetry.centerLat}
           currentLon={telemetry.centerLon}
+          carHeadingDeg={telemetry.carHeadingDeg ?? 0}
+          carSpeedKmh={telemetry.carSpeedKmh}
+          currentRoadName={telemetry.currentRoadName ?? null}
+          currentLocalityName={telemetry.currentLocalityName ?? telemetry.regionLabel ?? null}
           currentRegionLabel={telemetry.regionLabel}
           isCurrentStreetLoaded={telemetry.viewMode === 'street' && telemetry.streetStatus !== 'loading'}
         />
