@@ -526,7 +526,7 @@ export class LiveMapOverlays {
     this.hasLoadedData = true;
     this.recomputeChunkOffset();
     this.stageLabel = 'Trees, grass & local traffic';
-    this.applyRoadsStage(fallbackWorld.roads, region, [], playerX, playerZ);
+    this.applyRoadsStage(fallbackWorld.roads, region, [], playerX, playerZ, fallbackWorld.railways);
     this.buildTreesAndGrass(lat, lon, fallbackWorld.roads, [], region);
     this.onDataUpdated();
 
@@ -613,6 +613,7 @@ export class LiveMapOverlays {
     _buildings: StreetBuilding[],
     playerX: number,
     playerZ: number,
+    railways: { points: [number, number][]; kind: string; name?: string; isBridge: boolean }[] = [],
   ): void {
     this.activeRoads = roads;
     this.clearGroup(this.contentGroup);
@@ -621,8 +622,13 @@ export class LiveMapOverlays {
     this.signalStops = [];
     this.ambientVehicles = [];
 
-    // Strictly flat black asphalt roads + dashed centerlines + edge lines
+    // Strictly flat black asphalt roads + lines + side footpaths + guard rails
     this.buildRoadsOverlay(roads);
+
+    // Railway lines & automatic level crossings
+    if (railways.length > 0) {
+      this.buildRailwaysAndCrossingsOverlay(railways, roads);
+    }
 
     // Real Road Junctions: Zebra Crossings + Working 3D Traffic Lights
     this.buildJunctionSignals(roads, playerX - this.chunkOffsetX, playerZ - this.chunkOffsetZ);
@@ -665,8 +671,11 @@ export class LiveMapOverlays {
     // 1. Subtle NASA/Terrarium Elevation Relief outside road corridors (roads remain 100% level!)
     this.buildFlatSafeTerrainRelief(elevation, data.roads);
 
-    // 2. Crisp Flat Black Asphalt Roads + dashed centerlines + white edge lines
+    // 2. Crisp Flat Black Asphalt Roads + Lines + Side Footpaths + Guard Rails
     this.buildRoadsOverlay(data.roads);
+
+    // 2b. Railway Lines + Ballast + Sleepers + Steel Rails + Level Crossings
+    this.buildRailwaysAndCrossingsOverlay(data.railways, data.roads);
 
     // 3. Real Road Junctions: Zebra Crossings + Working 3D Traffic Lights
     this.buildJunctionSignals(data.roads, playerX - this.chunkOffsetX, playerZ - this.chunkOffsetZ);
@@ -1039,18 +1048,63 @@ export class LiveMapOverlays {
   }
 
   private buildRoadsOverlay(roads: StreetRoad[]): void {
-    const asphaltMat = new THREE.MeshStandardMaterial({
-      color: 0x1e242c,
-      roughness: 0.88,
-      metalness: 0.04,
+    // Rich dark asphalt materials per road tier (DoubleSide + upward +Y normals so roads are NEVER culled!)
+    const highwayAsphaltMat = new THREE.MeshStandardMaterial({
+      color: 0x161a20,
+      roughness: 0.86,
+      metalness: 0.05,
+      side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -6,
       polygonOffsetUnits: -6,
     });
+    const secondaryAsphaltMat = new THREE.MeshStandardMaterial({
+      color: 0x1e242c,
+      roughness: 0.88,
+      metalness: 0.04,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -5,
+      polygonOffsetUnits: -5,
+    });
+    const localAsphaltMat = new THREE.MeshStandardMaterial({
+      color: 0x262d37,
+      roughness: 0.9,
+      metalness: 0.03,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -4,
+    });
+    const footpathMat = new THREE.MeshStandardMaterial({
+      color: 0xc2c9d2,
+      roughness: 0.92,
+      metalness: 0.02,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
+    });
+    const curbMat = new THREE.MeshStandardMaterial({
+      color: 0x94a3b8,
+      roughness: 0.85,
+      metalness: 0.05,
+    });
+    const guardSteelMat = new THREE.MeshStandardMaterial({
+      color: 0xcbd5e1,
+      roughness: 0.36,
+      metalness: 0.78,
+    });
+    const guardPostMat = new THREE.MeshStandardMaterial({
+      color: 0x475569,
+      roughness: 0.55,
+      metalness: 0.62,
+    });
     const dashMat = new THREE.MeshBasicMaterial({
       color: 0xf8fafc,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.94,
+      side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -8,
       polygonOffsetUnits: -8,
@@ -1058,36 +1112,100 @@ export class LiveMapOverlays {
     const yellowDashMat = new THREE.MeshBasicMaterial({
       color: 0xfacc15,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.96,
+      side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -8,
       polygonOffsetUnits: -8,
     });
     const edgeMat = new THREE.MeshBasicMaterial({
-      color: 0xe2e8f0,
+      color: 0xf1f5f9,
       transparent: true,
-      opacity: 0.62,
+      opacity: 0.84,
+      side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -7,
       polygonOffsetUnits: -7,
     });
 
+    const hwVerts: number[] = [];
+    const hwIdx: number[] = [];
+    const secVerts: number[] = [];
+    const secIdx: number[] = [];
+    const locVerts: number[] = [];
+    const locIdx: number[] = [];
+    const fpVerts: number[] = [];
+    const fpIdx: number[] = [];
+
+    const pushFlatQuad = (
+      verts: number[],
+      idx: number[],
+      x0: number,
+      z0: number,
+      x1: number,
+      z1: number,
+      nx: number,
+      nz: number,
+      y: number,
+    ) => {
+      const base = verts.length / 3;
+      verts.push(
+        x0 + nx, y, z0 + nz, // v0: p0 + left
+        x0 - nx, y, z0 - nz, // v1: p0 - left
+        x1 + nx, y, z1 + nz, // v2: p1 + left
+        x1 - nx, y, z1 - nz, // v3: p1 - left
+      );
+      // Counter-clockwise winding when viewed from ABOVE (+Y normal!)
+      idx.push(base, base + 2, base + 1, base + 1, base + 2, base + 3);
+    };
+
     const unitQuad = new THREE.PlaneGeometry(1, 1);
     unitQuad.rotateX(-Math.PI / 2);
-
-    const roadVertices: number[] = [];
-    const roadIndices: number[] = [];
-    let vCount = 0;
+    const unitBox = new THREE.BoxGeometry(1, 1, 1);
 
     const dashMatrices: THREE.Matrix4[] = [];
     const yellowDashMatrices: THREE.Matrix4[] = [];
     const edgeMatrices: THREE.Matrix4[] = [];
+    const curbMatrices: THREE.Matrix4[] = [];
+    const railMatrices: THREE.Matrix4[] = [];
+    const postMatrices: THREE.Matrix4[] = [];
     const dummy = new THREE.Object3D();
 
     for (const r of roads) {
-      if (r.tier === 'footpath' || r.points.length < 2) continue;
-      const halfW = Math.max(2.6, Math.min(6.2, r.width * 0.56));
-      const isMain = r.tier === 'highway' || r.tier === 'secondary';
+      if (r.points.length < 2) continue;
+
+      if (r.tier === 'footpath') {
+        const halfW = Math.max(0.85, Math.min(1.8, r.width * 0.5));
+        for (let i = 1; i < r.points.length; i++) {
+          const [x0, z0] = r.points[i - 1];
+          const [x1, z1] = r.points[i];
+          const dx = x1 - x0;
+          const dz = z1 - z0;
+          const len = Math.hypot(dx, dz);
+          if (len < 1.0) continue;
+          const nx = (-dz / len) * halfW;
+          const nz = (dx / len) * halfW;
+          pushFlatQuad(fpVerts, fpIdx, x0, z0, x1, z1, nx, nz, OVERLAY_ROAD_Y + 0.015);
+        }
+        continue;
+      }
+
+      const halfW =
+        r.tier === 'highway'
+          ? Math.max(4.4, Math.min(7.2, r.width * 0.62))
+          : r.tier === 'secondary'
+            ? Math.max(3.5, Math.min(5.6, r.width * 0.58))
+            : Math.max(2.6, Math.min(4.2, r.width * 0.54));
+
+      const isHighway = r.tier === 'highway';
+      const isSecondary = r.tier === 'secondary';
+      const isMain = isHighway || isSecondary;
+      const roadY = isHighway ? OVERLAY_ROAD_Y + 0.012 : isSecondary ? OVERLAY_ROAD_Y + 0.006 : OVERLAY_ROAD_Y;
+      const targetVerts = isHighway ? hwVerts : isSecondary ? secVerts : locVerts;
+      const targetIdx = isHighway ? hwIdx : isSecondary ? secIdx : locIdx;
+
+      // Sidewalk width alongside roads
+      const sidewalkW = isHighway ? 1.85 : isSecondary ? 1.55 : 0.95;
 
       for (let i = 1; i < r.points.length; i++) {
         const [x0, z0] = r.points[i - 1];
@@ -1097,74 +1215,407 @@ export class LiveMapOverlays {
         const len = Math.hypot(dx, dz);
         if (len < 1.2) continue;
 
-        const nx = (-dz / len) * halfW;
-        const nz = (dx / len) * halfW;
-
-        // Strictly flat level quad at OVERLAY_ROAD_Y (zero tilt!)
-        roadVertices.push(
-          x0 + nx, OVERLAY_ROAD_Y, z0 + nz,
-          x0 - nx, OVERLAY_ROAD_Y, z0 - nz,
-          x1 + nx, OVERLAY_ROAD_Y, z1 + nz,
-          x1 - nx, OVERLAY_ROAD_Y, z1 - nz,
-        );
-        roadIndices.push(vCount, vCount + 1, vCount + 2, vCount + 1, vCount + 3, vCount + 2);
-        vCount += 4;
-
+        const ux = dx / len;
+        const uz = dz / len;
+        const perpX = -uz;
+        const perpZ = ux;
+        const nx = perpX * halfW;
+        const nz = perpZ * halfW;
         const yaw = Math.atan2(dx, dz);
-        // Center dashed line
-        const step = 8.0;
-        for (let d = 2.0; d < len - 1.5; d += step) {
-          const t = d / len;
-          dummy.position.set(x0 + dx * t, MARKING_Y, z0 + dz * t);
-          dummy.rotation.set(0, yaw, 0);
-          dummy.scale.set(isMain ? 0.22 : 0.16, 1, Math.min(3.4, len - d));
-          dummy.updateMatrix();
-          if (r.tier === 'highway') yellowDashMatrices.push(dummy.matrix.clone());
-          else dashMatrices.push(dummy.matrix.clone());
+        const midX = (x0 + x1) * 0.5;
+        const midZ = (z0 + z1) * 0.5;
+
+        // Strictly flat level black asphalt quad with UPWARD (+Y) normal!
+        pushFlatQuad(targetVerts, targetIdx, x0, z0, x1, z1, nx, nz, roadY);
+
+        // Side concrete footpaths & raised curb edge along both sides of roads
+        const swHalf = sidewalkW * 0.5;
+        for (const side of [-1, 1]) {
+          const sxOff = perpX * side * (halfW + swHalf);
+          const szOff = perpZ * side * (halfW + swHalf);
+          pushFlatQuad(
+            fpVerts,
+            fpIdx,
+            x0 + sxOff,
+            z0 + szOff,
+            x1 + sxOff,
+            z1 + szOff,
+            perpX * swHalf,
+            perpZ * swHalf,
+            roadY + 0.025,
+          );
+
+          // Curb lip between asphalt & footpath
+          if (len > 4.5 && curbMatrices.length < 1800) {
+            const cOff = halfW + 0.12;
+            dummy.position.set(midX + perpX * side * cOff, roadY + 0.06, midZ + perpZ * side * cOff);
+            dummy.rotation.set(0, yaw, 0);
+            dummy.scale.set(0.24, 0.14, len);
+            dummy.updateMatrix();
+            curbMatrices.push(dummy.matrix.clone());
+          }
         }
 
-        // Crisp side edge lines on main roads
-        if (isMain && len > 6) {
-          const ex = (-dz / len) * (halfW - 0.35);
-          const ez = (dx / len) * (halfW - 0.35);
-          for (const side of [-1, 1]) {
-            dummy.position.set((x0 + x1) * 0.5 + ex * side, MARKING_Y - 0.004, (z0 + z1) * 0.5 + ez * side);
+        // Center dashed line (double yellow on highways, crisp white dashes on streets/village roads)
+        const markY = roadY + 0.045;
+        const step = isHighway ? 7.5 : 7.0;
+        for (let d = 1.8; d < len - 1.2; d += step) {
+          const t = d / len;
+          const dashLen = Math.min(3.5, len - d);
+          if (isHighway) {
+            for (const ds of [-0.18, 0.18]) {
+              dummy.position.set(x0 + dx * t + perpX * ds, markY, z0 + dz * t + perpZ * ds);
+              dummy.rotation.set(0, yaw, 0);
+              dummy.scale.set(0.15, 1, dashLen);
+              dummy.updateMatrix();
+              yellowDashMatrices.push(dummy.matrix.clone());
+            }
+          } else {
+            dummy.position.set(x0 + dx * t, markY, z0 + dz * t);
             dummy.rotation.set(0, yaw, 0);
-            dummy.scale.set(0.14, 1, len);
+            dummy.scale.set(isSecondary ? 0.2 : 0.14, 1, dashLen);
+            dummy.updateMatrix();
+            dashMatrices.push(dummy.matrix.clone());
+          }
+        }
+
+        // Crisp continuous white edge lines on highways & secondary roads
+        if (isMain && len > 4) {
+          for (const side of [-1, 1]) {
+            dummy.position.set(
+              midX + perpX * side * (halfW - 0.32),
+              markY - 0.004,
+              midZ + perpZ * side * (halfW - 0.32),
+            );
+            dummy.rotation.set(0, yaw, 0);
+            dummy.scale.set(isHighway ? 0.18 : 0.13, 1, len);
             dummy.updateMatrix();
             edgeMatrices.push(dummy.matrix.clone());
+          }
+        }
+
+        // Galvanized W-beam safety guard rails along highways and major street segments
+        if ((isHighway && len > 10) || (isSecondary && len > 24)) {
+          const railDist = halfW + sidewalkW + 0.18;
+          const railLen = len - 3.6; // leave clean opening at segment corners/junctions
+          if (railLen > 5 && railMatrices.length < 700) {
+            for (const side of [-1, 1]) {
+              dummy.position.set(midX + perpX * side * railDist, roadY + 0.68, midZ + perpZ * side * railDist);
+              dummy.rotation.set(0, yaw, 0);
+              dummy.scale.set(0.14, 0.24, railLen);
+              dummy.updateMatrix();
+              railMatrices.push(dummy.matrix.clone());
+
+              const postStep = 6.0;
+              for (let d = 2.0; d <= len - 2.0 && postMatrices.length < 1800; d += postStep) {
+                const t = d / len;
+                dummy.position.set(
+                  x0 + dx * t + perpX * side * railDist,
+                  roadY + 0.42,
+                  z0 + dz * t + perpZ * side * railDist,
+                );
+                dummy.rotation.set(0, yaw, 0);
+                dummy.scale.set(0.1, 0.84, 0.1);
+                dummy.updateMatrix();
+                postMatrices.push(dummy.matrix.clone());
+              }
+            }
           }
         }
       }
     }
 
-    if (roadIndices.length > 0) {
-      const roadGeom = new THREE.BufferGeometry();
-      roadGeom.setAttribute('position', new THREE.Float32BufferAttribute(roadVertices, 3));
-      roadGeom.setIndex(roadIndices);
-      roadGeom.computeVertexNormals();
-      const roadMesh = new THREE.Mesh(roadGeom, asphaltMat);
-      roadMesh.name = 'LiveFlatAsphaltRoads';
-      roadMesh.receiveShadow = true;
-      roadMesh.renderOrder = 6;
-      this.contentGroup.add(roadMesh);
-    }
+    const addRoadRibbon = (verts: number[], idx: number[], mat: THREE.Material, name: string, order: number) => {
+      if (idx.length === 0) return;
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+      g.setIndex(idx);
+      g.computeVertexNormals();
+      const mesh = new THREE.Mesh(g, mat);
+      mesh.name = name;
+      mesh.receiveShadow = true;
+      mesh.renderOrder = order;
+      this.contentGroup.add(mesh);
+    };
 
-    const addInst = (matrices: THREE.Matrix4[], mat: THREE.Material, name: string) => {
+    addRoadRibbon(fpVerts, fpIdx, footpathMat, 'LiveRoadFootpaths', 4);
+    addRoadRibbon(locVerts, locIdx, localAsphaltMat, 'LiveLocalVillageRoads', 5);
+    addRoadRibbon(secVerts, secIdx, secondaryAsphaltMat, 'LiveSecondaryRoads', 6);
+    addRoadRibbon(hwVerts, hwIdx, highwayAsphaltMat, 'LiveHighwayAsphalt', 6);
+
+    const addInst = (geom: THREE.BufferGeometry, matrices: THREE.Matrix4[], mat: THREE.Material, name: string, order: number, castShadow = false) => {
       if (matrices.length === 0) return;
-      const inst = new THREE.InstancedMesh(unitQuad.clone(), mat, matrices.length);
+      const inst = new THREE.InstancedMesh(geom.clone(), mat, matrices.length);
       inst.name = name;
-      inst.renderOrder = 7;
+      inst.renderOrder = order;
+      inst.castShadow = castShadow;
+      inst.receiveShadow = true;
       for (let i = 0; i < matrices.length; i++) inst.setMatrixAt(i, matrices[i]);
       inst.instanceMatrix.needsUpdate = true;
       inst.computeBoundingSphere();
       this.contentGroup.add(inst);
     };
 
-    addInst(dashMatrices, dashMat, 'RoadWhiteDashes');
-    addInst(yellowDashMatrices, yellowDashMat, 'RoadYellowDashes');
-    addInst(edgeMatrices, edgeMat, 'RoadEdgeLines');
+    addInst(unitQuad, dashMatrices, dashMat, 'RoadWhiteDashes', 7);
+    addInst(unitQuad, yellowDashMatrices, yellowDashMat, 'RoadYellowDashes', 7);
+    addInst(unitQuad, edgeMatrices, edgeMat, 'RoadEdgeLines', 7);
+    addInst(unitBox, curbMatrices, curbMat, 'RoadCurbs', 7);
+    addInst(unitBox, railMatrices, guardSteelMat, 'RoadSafetyGuardRails', 8, true);
+    addInst(unitBox, postMatrices, guardPostMat, 'RoadGuardRailPosts', 8, true);
+
     unitQuad.dispose();
+    unitBox.dispose();
+  }
+
+  /**
+   * Renders crushed-stone railway ballast beds, instanced sleepers, twin steel rails,
+   * and automatic road-rail level crossings with striped barrier arms and X crossbucks.
+   */
+  private buildRailwaysAndCrossingsOverlay(
+    railways: { points: [number, number][]; kind: string; name?: string; isBridge: boolean }[],
+    roads: StreetRoad[],
+  ): void {
+    if (!railways || railways.length === 0) return;
+
+    const ballastMat = new THREE.MeshStandardMaterial({
+      color: 0x57534e,
+      roughness: 0.96,
+      metalness: 0.04,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -4,
+    });
+    const sleeperMat = new THREE.MeshStandardMaterial({
+      color: 0x44362a,
+      roughness: 0.92,
+      metalness: 0.05,
+    });
+    const steelRailMat = new THREE.MeshStandardMaterial({
+      color: 0xd1d5db,
+      roughness: 0.24,
+      metalness: 0.92,
+    });
+    const apronMat = new THREE.MeshStandardMaterial({
+      color: 0x64748b,
+      roughness: 0.85,
+      metalness: 0.1,
+      side: THREE.DoubleSide,
+    });
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5, metalness: 0.7 });
+    const whiteMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.45 });
+    const redMat = new THREE.MeshStandardMaterial({
+      color: 0xdc2626,
+      emissive: 0x991b1b,
+      emissiveIntensity: 0.35,
+      roughness: 0.35,
+    });
+    const yellowMat = new THREE.MeshBasicMaterial({
+      color: 0xfacc15,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -9,
+      polygonOffsetUnits: -9,
+    });
+
+    const ballastVerts: number[] = [];
+    const ballastIdx: number[] = [];
+    const railMatrices: THREE.Matrix4[] = [];
+    const sleeperMatrices: THREE.Matrix4[] = [];
+    const unitBox = new THREE.BoxGeometry(1, 1, 1);
+    const dummy = new THREE.Object3D();
+
+    const RAIL_GAUGE_HALF = 0.72; // ~1.44m standard gauge
+    const railY = OVERLAY_ROAD_Y + 0.06;
+
+    const placedCrossings: [number, number][] = [];
+
+    const segIntersect = (
+      ax: number, az: number, bx: number, bz: number,
+      cx: number, cz: number, dx: number, dz: number,
+    ): [number, number] | null => {
+      const rX = bx - ax;
+      const rZ = bz - az;
+      const sX = dx - cx;
+      const sZ = dz - cz;
+      const denom = rX * sZ - rZ * sX;
+      if (Math.abs(denom) < 1e-4) return null;
+      const t = ((cx - ax) * sZ - (cz - az) * sX) / denom;
+      const u = ((cx - ax) * rZ - (cz - az) * rX) / denom;
+      if (t >= 0 && t <= 1 && u >= 0 && u <= 1) {
+        return [ax + t * rX, az + t * rZ];
+      }
+      return null;
+    };
+
+    for (const rw of railways) {
+      if (rw.points.length < 2) continue;
+      for (let i = 1; i < rw.points.length; i++) {
+        const [x0, z0] = rw.points[i - 1];
+        const [x1, z1] = rw.points[i];
+        const dx = x1 - x0;
+        const dz = z1 - z0;
+        const len = Math.hypot(dx, dz);
+        if (len < 1.5) continue;
+
+        const ux = dx / len;
+        const uz = dz / len;
+        const perpX = -uz;
+        const perpZ = ux;
+        const yaw = Math.atan2(dx, dz);
+        const midX = (x0 + x1) * 0.5;
+        const midZ = (z0 + z1) * 0.5;
+
+        // Crushed granite ballast strip (upward +Y winding)
+        const bx = perpX * 1.65;
+        const bz = perpZ * 1.65;
+        const base = ballastVerts.length / 3;
+        ballastVerts.push(
+          x0 + bx, railY - 0.02, z0 + bz,
+          x0 - bx, railY - 0.02, z0 - bz,
+          x1 + bx, railY - 0.02, z1 + bz,
+          x1 - bx, railY - 0.02, z1 - bz,
+        );
+        ballastIdx.push(base, base + 2, base + 1, base + 1, base + 2, base + 3);
+
+        // Twin gleaming steel rails
+        for (const side of [-1, 1]) {
+          dummy.position.set(midX + perpX * side * RAIL_GAUGE_HALF, railY + 0.09, midZ + perpZ * side * RAIL_GAUGE_HALF);
+          dummy.rotation.set(0, yaw, 0);
+          dummy.scale.set(0.11, 0.14, len);
+          dummy.updateMatrix();
+          railMatrices.push(dummy.matrix.clone());
+        }
+
+        // Timber/concrete sleepers every 1.4m
+        for (let d = 0.7; d < len - 0.4 && sleeperMatrices.length < 2200; d += 1.4) {
+          const t = d / len;
+          dummy.position.set(x0 + dx * t, railY + 0.02, z0 + dz * t);
+          dummy.rotation.set(0, yaw, 0);
+          dummy.scale.set(2.35, 0.08, 0.24);
+          dummy.updateMatrix();
+          sleeperMatrices.push(dummy.matrix.clone());
+        }
+
+        // Detect road intersections -> build full railway level crossing!
+        for (const rd of roads) {
+          if (rd.tier === 'footpath' || rd.points.length < 2) continue;
+          for (let j = 1; j < rd.points.length; j++) {
+            const [rx0, rz0] = rd.points[j - 1];
+            const [rx1, rz1] = rd.points[j];
+            const hit = segIntersect(x0, z0, x1, z1, rx0, rz0, rx1, rz1);
+            if (!hit) continue;
+            const [hx, hz] = hit;
+            if (placedCrossings.some(([cx, cz]) => Math.hypot(cx - hx, cz - hz) < 28)) continue;
+            placedCrossings.push([hx, hz]);
+
+            const rdx = rx1 - rx0;
+            const rdz = rz1 - rz0;
+            const rLen = Math.hypot(rdx, rdz) || 1;
+            const rYaw = Math.atan2(rdx, rdz);
+            const rPerpX = -rdz / rLen;
+            const rPerpZ = rdx / rLen;
+            const rux = rdx / rLen;
+            const ruz = rdz / rLen;
+            const roadW = Math.max(6.2, Math.min(11.5, rd.width * 1.12));
+
+            // Concrete level-crossing apron flush across the rails
+            const apron = new THREE.Mesh(new THREE.PlaneGeometry(roadW + 1.2, 5.2).rotateX(-Math.PI / 2), apronMat);
+            apron.position.set(hx, railY + 0.03, hz);
+            apron.rotation.y = yaw;
+            apron.renderOrder = 7;
+            this.contentGroup.add(apron);
+
+            // Bold yellow X hazard box on crossing deck
+            for (const ang of [Math.PI / 4, -Math.PI / 4]) {
+              const bar = new THREE.Mesh(new THREE.PlaneGeometry(0.28, roadW * 0.92).rotateX(-Math.PI / 2), yellowMat);
+              bar.position.set(hx, railY + 0.06, hz);
+              bar.rotation.y = rYaw + ang;
+              bar.renderOrder = 8;
+              this.contentGroup.add(bar);
+            }
+
+            // Twin crossing gates & St. Andrew's Cross warning signposts on both sides of tracks
+            for (const side of [-1, 1]) {
+              const px = hx + perpX * side * 3.8 + rPerpX * side * (roadW * 0.56 + 0.8);
+              const pz = hz + perpZ * side * 3.8 + rPerpZ * side * (roadW * 0.56 + 0.8);
+
+              const post = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.12, 3.8, 8), poleMat);
+              post.position.set(px, 1.9, pz);
+              post.castShadow = true;
+              this.contentGroup.add(post);
+
+              // Red/white crossbuck X sign
+              for (const xa of [0.78, -0.78]) {
+                const arm = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.16, 0.06), whiteMat);
+                arm.position.set(px, 3.25, pz);
+                arm.rotation.y = rYaw;
+                arm.rotation.z = xa;
+                this.contentGroup.add(arm);
+              }
+
+              // Twin red warning beacons
+              for (const lx of [-0.28, 0.28]) {
+                const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 8), redMat);
+                lamp.position.set(px + rPerpX * lx, 2.55, pz + rPerpZ * lx);
+                this.contentGroup.add(lamp);
+              }
+
+              // Raised red-and-white striped barrier arm resting beside the track
+              const gatePivot = new THREE.Group();
+              gatePivot.position.set(px, 1.15, pz);
+              gatePivot.rotation.y = rYaw;
+              gatePivot.rotation.z = side > 0 ? 0.45 : -0.45; // open position tilted up so cars drive cleanly through!
+              const segCount = 6;
+              for (let s = 0; s < segCount; s++) {
+                const seg = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.11, 0.09), s % 2 === 0 ? redMat : whiteMat);
+                seg.position.x = -side * (0.4 + s * 0.68);
+                gatePivot.add(seg);
+              }
+              this.contentGroup.add(gatePivot);
+              void rux;
+              void ruz;
+            }
+          }
+        }
+      }
+    }
+
+    if (ballastIdx.length > 0) {
+      const bg = new THREE.BufferGeometry();
+      bg.setAttribute('position', new THREE.Float32BufferAttribute(ballastVerts, 3));
+      bg.setIndex(ballastIdx);
+      bg.computeVertexNormals();
+      const bm = new THREE.Mesh(bg, ballastMat);
+      bm.name = 'RailwayBallastBed';
+      bm.receiveShadow = true;
+      bm.renderOrder = 4;
+      this.contentGroup.add(bm);
+    }
+
+    if (sleeperMatrices.length > 0) {
+      const inst = new THREE.InstancedMesh(unitBox.clone(), sleeperMat, sleeperMatrices.length);
+      inst.name = 'RailwaySleepers';
+      inst.receiveShadow = true;
+      inst.renderOrder = 5;
+      for (let i = 0; i < sleeperMatrices.length; i++) inst.setMatrixAt(i, sleeperMatrices[i]);
+      inst.instanceMatrix.needsUpdate = true;
+      inst.computeBoundingSphere();
+      this.contentGroup.add(inst);
+    }
+
+    if (railMatrices.length > 0) {
+      const inst = new THREE.InstancedMesh(unitBox.clone(), steelRailMat, railMatrices.length);
+      inst.name = 'RailwaySteelTracks';
+      inst.castShadow = true;
+      inst.renderOrder = 6;
+      for (let i = 0; i < railMatrices.length; i++) inst.setMatrixAt(i, railMatrices[i]);
+      inst.instanceMatrix.needsUpdate = true;
+      inst.computeBoundingSphere();
+      this.contentGroup.add(inst);
+    }
+
+    unitBox.dispose();
   }
 
   private buildJunctionSignals(roads: StreetRoad[], focusLocalX = 0, focusLocalZ = 0): void {

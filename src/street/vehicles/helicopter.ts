@@ -150,19 +150,6 @@ export function createHelicopterRig(): VehicleModelRig {
       clearcoatRoughness: 0.12,
     }),
   );
-  const canopyGlassMat = track(
-    new THREE.MeshPhysicalMaterial({
-      color: 0x0c213d,
-      roughness: 0.05,
-      metalness: 0.22,
-      transparent: true,
-      opacity: 0.64,
-      depthWrite: false,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.04,
-      envMapIntensity: 1.4,
-    }),
-  );
   const sideGlassMat = track(
     new THREE.MeshPhysicalMaterial({
       color: 0x0f1f38,
@@ -174,12 +161,6 @@ export function createHelicopterRig(): VehicleModelRig {
   );
   const darkMetalMat = track(
     new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.44, metalness: 0.78 }),
-  );
-  const interiorMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x18202c, roughness: 0.88, metalness: 0.06 }),
-  );
-  const seatTrimMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.72, metalness: 0.12 }),
   );
   const chromeMat = track(
     new THREE.MeshStandardMaterial({ color: 0xdce3ec, roughness: 0.16, metalness: 0.94 }),
@@ -198,14 +179,6 @@ export function createHelicopterRig(): VehicleModelRig {
   );
   const bladeBandMat = track(
     new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.35, metalness: 0.1 }),
-  );
-  const avionicsGlowMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0x38bdf8,
-      emissive: 0x0ea5e9,
-      emissiveIntensity: 0.95,
-      roughness: 0.2,
-    }),
   );
   const beaconMat = track(
     new THREE.MeshStandardMaterial({
@@ -310,25 +283,24 @@ export function createHelicopterRig(): VehicleModelRig {
   //    Shape +X maps to +Z (aft), Shape -X maps to -Z (nose) via rotateY(-PI/2)
   // =========================================================================
   const hullShape = new THREE.Shape();
-  hullShape.moveTo(-2.32, 0.88); // sleek nose tip
-  hullShape.bezierCurveTo(-2.36, 0.68, -1.78, 0.6, -1.0, 0.6); // lower chin curve
+  hullShape.moveTo(-2.35, 0.96); // clean rounded nose apex
+  hullShape.bezierCurveTo(-2.32, 0.68, -1.78, 0.58, -1.0, 0.58); // smooth chin curve
   hullShape.lineTo(0.85, 0.62); // flat boat belly
   hullShape.bezierCurveTo(1.52, 0.64, 1.98, 0.96, 2.38, 1.42); // graceful upswept clamshell tailcone
   hullShape.lineTo(2.42, 1.76); // upper boom collar junction
-  hullShape.bezierCurveTo(1.88, 2.02, 1.32, 2.24, 0.55, 2.28); // sloping aft roof
-  hullShape.lineTo(-0.55, 2.26); // cabin crown
-  hullShape.bezierCurveTo(-0.96, 2.24, -1.28, 2.04, -1.52, 1.68); // canopy brow ridge
-  hullShape.lineTo(-1.35, 1.15); // recessed cabin bulkhead floor behind glass
-  hullShape.lineTo(-2.32, 0.88);
+  hullShape.bezierCurveTo(1.88, 2.04, 1.32, 2.24, 0.55, 2.28); // sloping aft roof
+  hullShape.lineTo(-0.58, 2.26); // cabin crown
+  hullShape.bezierCurveTo(-1.05, 2.24, -1.52, 1.96, -1.98, 1.42); // smooth sloping windshield curve
+  hullShape.bezierCurveTo(-2.18, 1.2, -2.32, 1.08, -2.35, 0.96);
 
   const hullGeom = track(
     new THREE.ExtrudeGeometry(hullShape, {
       depth: 1.24,
       bevelEnabled: true,
       bevelThickness: 0.34,
-      bevelSize: 0.16,
-      bevelSegments: 6,
-      curveSegments: 24,
+      bevelSize: 0.14,
+      bevelSegments: 7,
+      curveSegments: 28,
     }),
   );
   hullGeom.translate(0, 0, -0.62);
@@ -339,24 +311,24 @@ export function createHelicopterRig(): VehicleModelRig {
   hullMesh.receiveShadow = true;
   group.add(hullMesh);
 
-  // Sculpted Royal-Blue Lower Belly Fairing & Sponson Skirts
+  // Sculpted Royal-Blue Lower Belly Fairing & Seamless Nose Skirt
   const bellyShape = new THREE.Shape();
-  bellyShape.moveTo(-2.34, 0.88);
-  bellyShape.bezierCurveTo(-2.38, 0.66, -1.8, 0.56, -0.98, 0.56);
+  bellyShape.moveTo(-2.36, 0.98);
+  bellyShape.bezierCurveTo(-2.32, 0.66, -1.78, 0.55, -0.98, 0.55);
   bellyShape.lineTo(0.86, 0.58);
   bellyShape.bezierCurveTo(1.48, 0.62, 1.9, 0.9, 2.15, 1.18);
   bellyShape.lineTo(1.15, 1.08);
   bellyShape.lineTo(-0.92, 1.02);
-  bellyShape.bezierCurveTo(-1.55, 1.0, -2.02, 0.98, -2.34, 0.88);
+  bellyShape.bezierCurveTo(-1.62, 1.0, -2.06, 1.04, -2.36, 0.98);
 
   const bellyGeom = track(
     new THREE.ExtrudeGeometry(bellyShape, {
       depth: 1.32,
       bevelEnabled: true,
       bevelThickness: 0.34,
-      bevelSize: 0.14,
-      bevelSegments: 5,
-      curveSegments: 20,
+      bevelSize: 0.13,
+      bevelSegments: 6,
+      curveSegments: 24,
     }),
   );
   bellyGeom.translate(0, 0, -0.66);
@@ -369,34 +341,25 @@ export function createHelicopterRig(): VehicleModelRig {
   // Dynamic Crimson Racing Cheatline Ribbons along both flanks
   for (const side of [-1, 1]) {
     const stripeCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(side * 0.78, 0.92, -2.2),
-      new THREE.Vector3(side * 0.97, 1.06, -1.1),
+      new THREE.Vector3(side * 0.72, 0.98, -2.26),
+      new THREE.Vector3(side * 0.98, 1.06, -1.1),
       new THREE.Vector3(side * 0.99, 1.12, 0.45),
       new THREE.Vector3(side * 0.84, 1.24, 1.48),
       new THREE.Vector3(side * 0.45, 1.56, 2.45),
     ]);
-    const stripeGeom = track(new THREE.TubeGeometry(stripeCurve, 22, 0.045, 8, false));
+    const stripeGeom = track(new THREE.TubeGeometry(stripeCurve, 22, 0.042, 8, false));
     const stripe = new THREE.Mesh(stripeGeom, accentRedMat);
     group.add(stripe);
   }
 
-  // Smooth Nose Weather-Radar Radome Cap + Pitot Tube
-  const radome = new THREE.Mesh(
-    track(new THREE.SphereGeometry(0.46, 18, 14)),
-    liveryBlueMat,
+  // Subtle flush dark nose radar cap integrated smoothly into the curved bow
+  const noseCap = new THREE.Mesh(
+    track(new THREE.SphereGeometry(0.42, 18, 14)),
+    darkMetalMat,
   );
-  radome.scale.set(1.18, 0.72, 1.38);
-  radome.position.set(0, 0.88, -2.38);
-  radome.castShadow = true;
-  group.add(radome);
-
-  // Pitot probe on nose starboard side
-  const pitot = new THREE.Mesh(
-    track(new THREE.CylinderGeometry(0.015, 0.02, 0.34, 6)).rotateX(Math.PI / 2),
-    chromeMat,
-  );
-  pitot.position.set(0.36, 0.92, -2.76);
-  group.add(pitot);
+  noseCap.scale.set(1.22, 0.62, 0.66);
+  noseCap.position.set(0, 0.94, -2.32);
+  group.add(noseCap);
 
   // Registration plaque (high-res crisp canvas texture)
   const badgeTex = track(createVehicleSignTexture('#0b4a8b', '#f8fafc', 'SKY-01', 'AIR H145'));
@@ -410,74 +373,47 @@ export function createHelicopterRig(): VehicleModelRig {
   }
 
   // =========================================================================
-  // 3. COCKPIT INTERIOR + WRAPAROUND PANORAMIC TINTED BUBBLE CANOPY
+  // 3. WRAPAROUND GLOSSY SAPPHIRE PANORAMIC WINDSHIELD (flush on nose brow)
   // =========================================================================
-  // Cabin floor & center console
-  const floor = new THREE.Mesh(track(new THREE.BoxGeometry(1.42, 0.12, 1.55)), interiorMat);
-  floor.position.set(0, 0.82, -1.28);
-  group.add(floor);
-
-  const dash = new THREE.Mesh(track(new THREE.BoxGeometry(1.36, 0.38, 0.56)), interiorMat);
-  dash.position.set(0, 1.18, -1.82);
-  dash.rotation.x = 0.2;
-  group.add(dash);
-
-  // Dual glowing glass cockpit MFD displays
-  for (const mx of [-0.34, 0.34]) {
-    const mfd = new THREE.Mesh(track(new THREE.PlaneGeometry(0.28, 0.18)), avionicsGlowMat);
-    mfd.position.set(mx, 1.24, -1.53);
-    mfd.rotation.x = -0.22;
-    group.add(mfd);
-
-    // Pilot sculpted seats
-    const seatBack = new THREE.Mesh(track(new THREE.BoxGeometry(0.4, 0.64, 0.12)), seatTrimMat);
-    seatBack.position.set(mx, 1.32, -1.04);
-    seatBack.rotation.x = -0.14;
-    group.add(seatBack);
-
-    const headrest = new THREE.Mesh(track(new THREE.BoxGeometry(0.22, 0.18, 0.1)), seatTrimMat);
-    headrest.position.set(mx, 1.72, -1.0);
-    group.add(headrest);
-
-    const stick = new THREE.Mesh(track(new THREE.CylinderGeometry(0.02, 0.022, 0.42, 6)), darkMetalMat);
-    stick.position.set(mx, 1.05, -1.44);
-    stick.rotation.x = 0.28;
-    group.add(stick);
-  }
-
-  // Smooth sculpted wraparound bubble windshield canopy (renders over interior!)
-  const canopyGeom = track(
-    new THREE.SphereGeometry(0.95, 28, 18, 0, Math.PI * 2, 0, Math.PI * 0.56),
+  const richCanopyMat = track(
+    new THREE.MeshPhysicalMaterial({
+      color: 0x091c36,
+      roughness: 0.07,
+      metalness: 0.72,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
+      envMapIntensity: 1.5,
+    }),
   );
-  canopyGeom.scale(0.95, 0.94, 1.56);
-  canopyGeom.rotateX(Math.PI / 2 - 0.18);
-  const canopyMesh = new THREE.Mesh(canopyGeom, canopyGlassMat);
-  canopyMesh.position.set(0, 1.32, -1.24);
-  canopyMesh.renderOrder = 4;
+
+  // Sculpted wraparound panoramic front windshield dome hugging hull contour seamlessly
+  const canopyGeom = track(new THREE.SphereGeometry(0.95, 32, 20));
+  canopyGeom.scale(0.99, 0.72, 1.22);
+  const canopyMesh = new THREE.Mesh(canopyGeom, richCanopyMat);
+  canopyMesh.position.set(0, 1.62, -1.24);
+  canopyMesh.castShadow = true;
   group.add(canopyMesh);
 
-  // Sleek painted center windshield divider & A-pillar frames
-  const centerBow = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(0, 1.02, -2.52),
-    new THREE.Vector3(0, 1.62, -2.02),
-    new THREE.Vector3(0, 2.08, -1.32),
-    new THREE.Vector3(0, 2.22, -0.78),
-  ]);
-  const centerFrame = new THREE.Mesh(
-    track(new THREE.TubeGeometry(centerBow, 18, 0.036, 8, false)),
-    darkMetalMat,
+  // Subtle horizontal lower brow strip connecting canopy smoothly to blue nose fairing
+  const browMat = track(new THREE.MeshStandardMaterial({ color: 0x162235, roughness: 0.45, metalness: 0.6 }));
+  const windshieldDivider = new THREE.Mesh(
+    track(new THREE.CylinderGeometry(0.025, 0.025, 0.92, 8)),
+    browMat,
   );
-  group.add(centerFrame);
+  windshieldDivider.position.set(0, 1.68, -2.14);
+  windshieldDivider.rotation.x = 0.78;
+  group.add(windshieldDivider);
 
   for (const side of [-1, 1]) {
+    // Sleek A-pillar framing hugging the exact side of the canopy
     const aPillar = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(side * 0.72, 1.02, -2.08),
-      new THREE.Vector3(side * 0.88, 1.58, -1.56),
-      new THREE.Vector3(side * 0.8, 2.08, -0.96),
-      new THREE.Vector3(side * 0.68, 2.22, -0.68),
+      new THREE.Vector3(side * 0.78, 1.18, -1.96),
+      new THREE.Vector3(side * 0.92, 1.58, -1.48),
+      new THREE.Vector3(side * 0.85, 1.98, -0.96),
+      new THREE.Vector3(side * 0.68, 2.22, -0.66),
     ]);
     const frame = new THREE.Mesh(
-      track(new THREE.TubeGeometry(aPillar, 18, 0.042, 8, false)),
+      track(new THREE.TubeGeometry(aPillar, 18, 0.036, 8, false)),
       fuselageWhiteMat,
     );
     group.add(frame);
@@ -499,13 +435,13 @@ export function createHelicopterRig(): VehicleModelRig {
     aftWin.rotation.y = side > 0 ? Math.PI / 2 : -Math.PI / 2;
     group.add(aftWin);
 
-    // Lower chin observation window on nose side
+    // Subtle lower nose chin window seamlessly tucked along blue cheek
     const chinWinGeom = track(
-      new THREE.ShapeGeometry(buildRoundedWindowShape(0.38, 0.22, 0.08), 8),
+      new THREE.ShapeGeometry(buildRoundedWindowShape(0.36, 0.2, 0.07), 8),
     );
     const chinWin = new THREE.Mesh(chinWinGeom, sideGlassMat);
-    chinWin.position.set(side * 0.68, 0.98, -1.78);
-    chinWin.rotation.y = side > 0 ? Math.PI / 2 - 0.28 : -Math.PI / 2 + 0.28;
+    chinWin.position.set(side * 0.86, 1.04, -1.52);
+    chinWin.rotation.y = side > 0 ? Math.PI / 2 - 0.18 : -Math.PI / 2 + 0.18;
     group.add(chinWin);
 
     // Subtle door handle bar
@@ -517,64 +453,64 @@ export function createHelicopterRig(): VehicleModelRig {
     group.add(handle);
   }
 
-  // Lower nose EO/FLIR gimbal sensor turret + twin LED landing lights
+  // Tidy lower nose EO/FLIR gimbal sensor turret + recessed twin LED landing lights
   const gimbalMount = new THREE.Mesh(
     track(new THREE.CylinderGeometry(0.14, 0.16, 0.12, 12)),
     darkMetalMat,
   );
-  gimbalMount.position.set(0, 0.56, -2.04);
+  gimbalMount.position.set(0, 0.54, -1.88);
   group.add(gimbalMount);
 
   const gimbalBall = new THREE.Mesh(
-    track(new THREE.SphereGeometry(0.17, 14, 12)),
+    track(new THREE.SphereGeometry(0.16, 14, 12)),
     darkMetalMat,
   );
-  gimbalBall.position.set(0, 0.44, -2.06);
+  gimbalBall.position.set(0, 0.42, -1.9);
   group.add(gimbalBall);
 
   const lens = new THREE.Mesh(
-    track(new THREE.CylinderGeometry(0.08, 0.08, 0.05, 12)).rotateX(Math.PI / 2),
+    track(new THREE.CylinderGeometry(0.075, 0.075, 0.05, 12)).rotateX(Math.PI / 2),
     sideGlassMat,
   );
-  lens.position.set(0, 0.43, -2.22);
+  lens.position.set(0, 0.41, -2.04);
   group.add(lens);
 
-  for (const lx of [-0.34, 0.34]) {
+  for (const lx of [-0.38, 0.38]) {
     const housing = new THREE.Mesh(
-      track(new THREE.CylinderGeometry(0.11, 0.12, 0.12, 12)).rotateX(Math.PI / 2),
+      track(new THREE.CylinderGeometry(0.1, 0.11, 0.1, 12)).rotateX(Math.PI / 2),
       darkMetalMat,
     );
-    housing.position.set(lx, 0.62, -2.18);
+    housing.position.set(lx, 0.66, -2.06);
     group.add(housing);
     const bulb = new THREE.Mesh(
-      track(new THREE.CircleGeometry(0.085, 12)),
+      track(new THREE.CircleGeometry(0.078, 12)),
       searchlightMat,
     );
-    bulb.position.set(lx, 0.62, -2.245);
+    bulb.position.set(lx, 0.66, -2.115);
     bulb.rotation.y = Math.PI;
     group.add(bulb);
   }
 
-  // Top & belly wire-strike protection blades + VHF whip antennas
-  const wsTop = new THREE.Mesh(track(new THREE.BoxGeometry(0.025, 0.28, 0.18)), darkMetalMat);
+  // Top & belly wire-strike protection blades
+  const wsTop = new THREE.Mesh(track(new THREE.BoxGeometry(0.025, 0.24, 0.16)), darkMetalMat);
   wsTop.position.set(0, 2.38, -0.78);
   wsTop.rotation.x = 0.55;
   group.add(wsTop);
 
-  const wsBot = new THREE.Mesh(track(new THREE.BoxGeometry(0.025, 0.22, 0.16)), darkMetalMat);
-  wsBot.position.set(0, 0.48, -1.35);
+  const wsBot = new THREE.Mesh(track(new THREE.BoxGeometry(0.025, 0.2, 0.14)), darkMetalMat);
+  wsBot.position.set(0, 0.46, -1.28);
   wsBot.rotation.x = -0.55;
   group.add(wsBot);
 
   // =========================================================================
-  // 4. SCULPTED TWIN-TURBINE ENGINE COWLING, INTAKES & EXHAUSTS
+  // 4. SCULPTED TWIN-TURBINE ENGINE COWLING, FLUSH INTAKES & EXHAUSTS
   // =========================================================================
   const cowlShape = new THREE.Shape();
-  cowlShape.moveTo(-1.05, 2.15);
-  cowlShape.bezierCurveTo(-0.92, 2.58, -0.45, 2.74, 0.15, 2.72);
+  cowlShape.moveTo(-0.88, 2.15);
+  cowlShape.bezierCurveTo(-0.76, 2.6, -0.35, 2.74, 0.18, 2.72);
   cowlShape.bezierCurveTo(0.88, 2.7, 1.38, 2.46, 1.72, 2.1);
   cowlShape.lineTo(1.62, 1.98);
-  cowlShape.lineTo(-1.05, 2.15);
+  cowlShape.lineTo(-0.88, 2.15);
 
   const cowlGeom = track(
     new THREE.ExtrudeGeometry(cowlShape, {
@@ -593,24 +529,23 @@ export function createHelicopterRig(): VehicleModelRig {
   cowlMesh.castShadow = true;
   group.add(cowlMesh);
 
-  // Twin side air intakes + metallic turbine exhaust nozzles
+  // Flush twin side turbine air intakes + metallic exhaust nozzles
   for (const side of [-1, 1]) {
-    // Intake fairing lip
-    const intakeRim = new THREE.Mesh(
-      track(new THREE.TorusGeometry(0.18, 0.045, 10, 18)),
-      fuselageWhiteMat,
+    const intakeScoop = new THREE.Mesh(
+      track(new THREE.CylinderGeometry(0.14, 0.17, 0.42, 12)).rotateX(Math.PI / 2),
+      darkMetalMat,
     );
-    intakeRim.position.set(side * 0.42, 2.44, -0.78);
-    intakeRim.scale.set(1.0, 0.72, 1.0);
-    group.add(intakeRim);
+    intakeScoop.position.set(side * 0.42, 2.44, -0.62);
+    intakeScoop.scale.set(1.0, 0.72, 1.0);
+    group.add(intakeScoop);
 
     const intakeHole = new THREE.Mesh(
-      track(new THREE.CircleGeometry(0.16, 14)),
+      track(new THREE.CircleGeometry(0.13, 14)),
       intakeBlackMat,
     );
-    intakeHole.position.set(side * 0.42, 2.44, -0.795);
+    intakeHole.position.set(side * 0.42, 2.44, -0.835);
     intakeHole.rotation.y = Math.PI;
-    intakeHole.scale.set(1.0, 0.7, 1.0);
+    intakeHole.scale.set(1.0, 0.68, 1.0);
     group.add(intakeHole);
 
     // Swept metallic exhaust pipe exiting rear of engine pod

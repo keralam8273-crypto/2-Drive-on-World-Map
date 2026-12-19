@@ -2012,7 +2012,20 @@ export function generateProceduralStreetWorld(
     polygons,
     waterways,
     aeroways,
-    railways: [],
+    railways: [
+      {
+        points: [
+          [-halfRadius * 0.92, -145],
+          [-220, -135],
+          [0, -128],
+          [220, -138],
+          [halfRadius * 0.92, -148],
+        ],
+        kind: 'rail',
+        name: 'Regional Line',
+        isBridge: false,
+      },
+    ],
     windmills: [],
     borders: [],
     props: [],
