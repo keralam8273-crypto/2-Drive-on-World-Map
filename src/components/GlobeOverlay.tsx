@@ -147,6 +147,8 @@ interface GlobeOverlayProps {
   onStartGlobePick: () => void;
   onCancelGlobePick: () => void;
   onNavigateToGeo: (dest: GeoNavDestination) => void;
+  planeGearOverride?: boolean | null;
+  onTogglePlaneGear?: () => void;
 }
 
 function SteerSliderControl({ onSteerChange }: { onSteerChange: (val: number) => void }) {
@@ -436,6 +438,8 @@ export default function GlobeOverlay({
   onStartGlobePick,
   onCancelGlobePick,
   onNavigateToGeo,
+  planeGearOverride = null,
+  onTogglePlaneGear,
 }: GlobeOverlayProps) {
   const [activityOpen, setActivityOpen] = useState(false);
   const [phoneInitialApp, setPhoneInitialApp] = useState<PhoneAppId>('home');
@@ -535,6 +539,11 @@ export default function GlobeOverlay({
       } else if (k === 'd' || e.key === 'ArrowRight') {
         e.preventDefault();
         setDriveControl('right', true);
+      } else if (k === 'g') {
+        if (activeVehicleId === 'airplane' && onTogglePlaneGear) {
+          e.preventDefault();
+          onTogglePlaneGear();
+        }
       } else if (k === 'q' || e.key === 'Shift') {
         setDriveControl('climb', true);
       } else if (k === 'e' || e.key === 'Control') {
@@ -582,6 +591,8 @@ export default function GlobeOverlay({
     driveMode,
     telemetry.viewMode,
     telemetry.nearBoardableVehicle,
+    activeVehicleId,
+    onTogglePlaneGear,
     phoneOpen,
     onSetPhoneOpen,
     onHorn,
@@ -619,7 +630,10 @@ export default function GlobeOverlay({
   const isCleanDriveHud = driveMode && telemetry.viewMode === 'street';
   const steeringMode = getSteeringModeForVehicle(vehicleControlSettings, activeVehicleId);
   const wheelStyle = getWheelStyleForVehicle(vehicleControlSettings, activeVehicleId);
-  const isFlyingHeli = telemetry.activeVehicleCategory === 'air';
+  const isFlyingPlane = telemetry.activeVehicleCategory === 'air' && activeVehicleId === 'airplane';
+  const isFlyingHeli = telemetry.activeVehicleCategory === 'air' && !isFlyingPlane;
+  const effectivePlaneGearDown =
+    telemetry.altitudeAboveGroundM < 11 ? true : planeGearOverride === true;
 
   const activeDownloads = bgDownloads.filter((j) => j.status === 'downloading');
   const unackCompletedJobs = bgDownloads.filter((j) => j.status === 'done' && !j.acknowledged);
@@ -682,7 +696,7 @@ export default function GlobeOverlay({
           onSteerChange={onSetSteerAnalog}
           sizeScale={vehicleControlSettings.steeringScale}
           rimWidth={vehicleControlSettings.steeringRimWidth}
-          styleVariant={wheelStyle}
+          styleVariant={isFlyingPlane && wheelStyle === 'auto' ? 'yoke' : wheelStyle}
           vehicleId={activeVehicleId}
         />
       ) : steeringMode === 'slider' ? (
@@ -832,56 +846,164 @@ export default function GlobeOverlay({
         </div>
       )}
 
-      <div className="flex items-center gap-1.5 sm:gap-2">
-        <button
-          type="button"
-          onClick={onHorn}
-          title="Horn (H)"
-          aria-label="Honk vehicle horn"
-          className="touch-control-pad h-13 w-12 sm:h-14 sm:w-auto sm:px-3.5 rounded-2xl border border-sky-400/45 bg-[#0a101f]/85 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 flex items-center justify-center gap-1.5 shadow-xl"
-        >
-          <Volume2 className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
-          <span className="hidden sm:inline">Horn</span>
-        </button>
+      {isFlyingPlane ? (
+        <div className="flex flex-col items-end gap-1.5">
+          {/* Fixed-wing Airplane Elevator / Pitch Trim */}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              aria-label="Airplane nose down / descend"
+              title="Pitch nose down (E / Ctrl)"
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDriveControl('descend', true);
+              }}
+              onPointerUp={() => setDriveControl('descend', false)}
+              onPointerCancel={() => setDriveControl('descend', false)}
+              onLostPointerCapture={() => setDriveControl('descend', false)}
+              className={`touch-control-pad h-10 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1 shadow-xl ${
+                activeKeys.descend
+                  ? 'border-amber-300 bg-amber-500/45 text-white'
+                  : 'border-amber-400/45 bg-[#0a101f]/88 text-amber-200'
+              }`}
+            >
+              <ArrowDown className="h-4 w-4" aria-hidden="true" />
+              <span>Nose</span>
+            </button>
+            <button
+              type="button"
+              aria-label="Airplane nose up / climb"
+              title="Pitch nose up / takeoff rotate (Q / Shift)"
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDriveControl('climb', true);
+              }}
+              onPointerUp={() => setDriveControl('climb', false)}
+              onPointerCancel={() => setDriveControl('climb', false)}
+              onLostPointerCapture={() => setDriveControl('climb', false)}
+              className={`touch-control-pad h-10 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1 shadow-xl ${
+                activeKeys.climb
+                  ? 'border-sky-300 bg-sky-500/45 text-white'
+                  : 'border-sky-400/50 bg-[#0a101f]/88 text-sky-200'
+              }`}
+            >
+              <ArrowUp className="h-4 w-4" aria-hidden="true" />
+              <span>Nose</span>
+            </button>
+          </div>
 
-        <button
-          type="button"
-          aria-label="Reverse or brake"
-          onPointerDown={(e) => {
-            e.currentTarget.setPointerCapture(e.pointerId);
-            setDriveControl('backward', true);
-          }}
-          onPointerUp={() => setDriveControl('backward', false)}
-          onPointerCancel={() => setDriveControl('backward', false)}
-          onLostPointerCapture={() => setDriveControl('backward', false)}
-          className={`touch-control-pad h-13 w-13 sm:h-14 sm:w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
-            activeKeys.backward || activeKeys.brake
-              ? 'border-amber-300 bg-amber-500/40 text-white'
-              : 'border-amber-400/40 bg-[#0a101f]/85 text-amber-200 hover:bg-amber-500/20'
-          }`}
-        >
-          <ArrowDown className="h-6 w-6" aria-hidden="true" />
-        </button>
+          {/* Dedicated Jet Throttle, Airbrake & Retractable Landing Gear */}
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={() => onTogglePlaneGear?.()}
+              title="Toggle Landing Gear (G)"
+              aria-label="Toggle airplane landing gear"
+              className={`touch-control-pad h-13 px-2.5 sm:h-14 sm:px-3 rounded-2xl border text-[10px] font-bold flex flex-col items-center justify-center leading-tight shadow-xl ${
+                effectivePlaneGearDown
+                  ? 'border-emerald-400/60 bg-emerald-950/88 text-emerald-200'
+                  : 'border-slate-400/40 bg-[#0a101f]/88 text-slate-300'
+              }`}
+            >
+              <span>GEAR</span>
+              <span className={effectivePlaneGearDown ? 'text-emerald-300' : 'text-sky-300'}>
+                {effectivePlaneGearDown ? 'DN' : 'UP'}
+              </span>
+            </button>
 
-        <button
-          type="button"
-          aria-label="Drive forward"
-          onPointerDown={(e) => {
-            e.currentTarget.setPointerCapture(e.pointerId);
-            setDriveControl('forward', true);
-          }}
-          onPointerUp={() => setDriveControl('forward', false)}
-          onPointerCancel={() => setDriveControl('forward', false)}
-          onLostPointerCapture={() => setDriveControl('forward', false)}
-          className={`touch-control-pad h-13 w-13 sm:h-14 sm:w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
-            activeKeys.forward
-              ? 'border-emerald-300 bg-emerald-500/45 text-white'
-              : 'border-emerald-400/45 bg-[#0a101f]/85 text-emerald-200 hover:bg-emerald-500/25'
-          }`}
-        >
-          <ArrowUp className="h-6 w-6" aria-hidden="true" />
-        </button>
-      </div>
+            <button
+              type="button"
+              aria-label="Airplane airbrake / reduce throttle"
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDriveControl('backward', true);
+              }}
+              onPointerUp={() => setDriveControl('backward', false)}
+              onPointerCancel={() => setDriveControl('backward', false)}
+              onLostPointerCapture={() => setDriveControl('backward', false)}
+              className={`touch-control-pad h-13 px-3 sm:h-14 sm:px-3.5 rounded-2xl border text-[11px] font-bold flex items-center justify-center gap-1 shadow-xl transition-colors ${
+                activeKeys.backward || activeKeys.brake
+                  ? 'border-amber-300 bg-amber-500/45 text-white'
+                  : 'border-amber-400/45 bg-[#0a101f]/88 text-amber-200'
+              }`}
+            >
+              <ArrowDown className="h-4 w-4" aria-hidden="true" />
+              <span>Brake</span>
+            </button>
+
+            <button
+              type="button"
+              aria-label="Airplane jet thrust"
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDriveControl('forward', true);
+              }}
+              onPointerUp={() => setDriveControl('forward', false)}
+              onPointerCancel={() => setDriveControl('forward', false)}
+              onLostPointerCapture={() => setDriveControl('forward', false)}
+              className={`touch-control-pad h-13 px-3.5 sm:h-14 sm:px-4 rounded-2xl border text-[11px] font-bold flex items-center justify-center gap-1 shadow-xl transition-colors ${
+                activeKeys.forward
+                  ? 'border-sky-300 bg-sky-500/50 text-white'
+                  : 'border-sky-400/55 bg-[#0a101f]/88 text-sky-200'
+              }`}
+            >
+              <Plane className="h-4 w-4" aria-hidden="true" />
+              <span>Thrust</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            onClick={onHorn}
+            title="Horn (H)"
+            aria-label="Honk vehicle horn"
+            className="touch-control-pad h-13 w-12 sm:h-14 sm:w-auto sm:px-3.5 rounded-2xl border border-sky-400/45 bg-[#0a101f]/85 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 flex items-center justify-center gap-1.5 shadow-xl"
+          >
+            <Volume2 className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
+            <span className="hidden sm:inline">Horn</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label="Reverse or brake"
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              setDriveControl('backward', true);
+            }}
+            onPointerUp={() => setDriveControl('backward', false)}
+            onPointerCancel={() => setDriveControl('backward', false)}
+            onLostPointerCapture={() => setDriveControl('backward', false)}
+            className={`touch-control-pad h-13 w-13 sm:h-14 sm:w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
+              activeKeys.backward || activeKeys.brake
+                ? 'border-amber-300 bg-amber-500/40 text-white'
+                : 'border-amber-400/40 bg-[#0a101f]/85 text-amber-200 hover:bg-amber-500/20'
+            }`}
+          >
+            <ArrowDown className="h-6 w-6" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            aria-label="Drive forward"
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              setDriveControl('forward', true);
+            }}
+            onPointerUp={() => setDriveControl('forward', false)}
+            onPointerCancel={() => setDriveControl('forward', false)}
+            onLostPointerCapture={() => setDriveControl('forward', false)}
+            className={`touch-control-pad h-13 w-13 sm:h-14 sm:w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
+              activeKeys.forward
+                ? 'border-emerald-300 bg-emerald-500/45 text-white'
+                : 'border-emerald-400/45 bg-[#0a101f]/85 text-emerald-200 hover:bg-emerald-500/25'
+            }`}
+          >
+            <ArrowUp className="h-6 w-6" aria-hidden="true" />
+          </button>
+        </div>
+      )}
     </div>
   );
 
@@ -896,9 +1018,18 @@ export default function GlobeOverlay({
                 {telemetry.carSpeedKmh}
               </span>
               <span className="text-[11px] font-medium text-slate-300">km/h</span>
-              {isFlyingHeli && (
+              {(isFlyingHeli || isFlyingPlane) && (
                 <span className="font-mono-tabular text-xs font-semibold text-sky-300 ml-1">
                   Alt {telemetry.altitudeAboveGroundM}m
+                </span>
+              )}
+              {isFlyingPlane && (
+                <span
+                  className={`font-mono-tabular text-[10px] font-bold ml-1 ${
+                    effectivePlaneGearDown ? 'text-emerald-300' : 'text-sky-200/80'
+                  }`}
+                >
+                  {effectivePlaneGearDown ? 'GEAR DN' : 'GEAR UP'}
                 </span>
               )}
             </div>

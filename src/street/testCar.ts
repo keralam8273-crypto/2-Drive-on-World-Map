@@ -26,6 +26,7 @@ export interface DriveInputState {
   descend?: boolean;
   strafeLeft?: boolean;
   strafeRight?: boolean;
+  gearDownOverride?: boolean | null;
 }
 
 export interface CarKinematics {
@@ -629,6 +630,10 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
 
   let wheelSpin = 0;
   let rotorSpin = 0;
+  let fanSpin = 0;
+  let gearDeploy = 1.0; // 1 = down, 0 = fully retracted
+  let planePitch = 0;
+  let planeBank = 0;
   let stuckTimer = 0;
   let lateralSpeedMps = 0;
 
@@ -642,6 +647,12 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
     group.position.set(state.x, state.y, state.z);
     group.rotation.order = 'YXZ';
     group.rotation.y = state.heading;
+
+    if (currentSpec.id === 'airplane') {
+      group.rotation.x = THREE.MathUtils.damp(group.rotation.x, planePitch, 6.0, dt);
+      group.rotation.z = THREE.MathUtils.damp(group.rotation.z, planeBank, 6.5, dt);
+      return;
+    }
 
     if (currentSpec.category === 'air') {
       const airFactor = Math.min(1, state.altitudeAboveGround / 1.2);
@@ -753,6 +764,9 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
       state.steerAngle = 0;
       state.altitudeAboveGround = 0;
       state.verticalSpeedMps = 0;
+      planePitch = 0;
+      planeBank = 0;
+      gearDeploy = 1.0;
       syncTransform(null, []);
     },
     shiftOrigin: (dx: number, dz: number) => {
@@ -775,49 +789,170 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
       const prevY = state.y;
       const prevZ = state.z;
       const spec = currentSpec;
-      const isHeli = spec.category === 'air';
+      const isPlane = spec.id === 'airplane';
+      const isHeli = spec.category === 'air' && !isPlane;
+      const isAir = isHeli || isPlane;
 
       const throttle = input.forward ? 1 : 0;
       const reverse = input.backward ? 1 : 0;
 
-      if (input.brake) {
-        const sign = Math.sign(state.speedMps);
-        const nextMag = Math.max(0, Math.abs(state.speedMps) - spec.brakeDecel * dt);
-        state.speedMps = sign * nextMag;
-      } else if (throttle && !reverse) {
-        if (state.speedMps < 0) {
-          state.speedMps = Math.min(0, state.speedMps + spec.brakeDecel * dt);
-        } else {
-          state.speedMps = Math.min(spec.maxForwardSpeed, state.speedMps + spec.accelRate * dt);
-        }
-      } else if (reverse && !throttle) {
-        if (state.speedMps > 0.4) {
-          state.speedMps = Math.max(0, state.speedMps - spec.brakeDecel * dt);
-        } else {
-          state.speedMps = Math.max(-spec.maxReverseSpeed, state.speedMps - spec.reverseRate * dt);
-        }
-      } else {
-        state.speedMps *= Math.exp(-spec.coastDrag * dt);
-        if (Math.abs(state.speedMps) < 0.05) state.speedMps = 0;
-      }
+      const hasAnalog = typeof input.steerAnalog === 'number' && Math.abs(input.steerAnalog) > 0.02;
+      const targetSteer = hasAnalog
+        ? THREE.MathUtils.clamp(input.steerAnalog!, -1, 1)
+        : (input.left ? 1 : 0) - (input.right ? 1 : 0);
+      state.steerAngle = THREE.MathUtils.damp(state.steerAngle, targetSteer * spec.maxSteerAngle, isPlane ? 6.5 : 12.0, dt);
 
-      // Helicopter collective vertical thrust & hover stabilization
-      if (isHeli) {
-        const targetVert = input.climb ? 11.5 : input.descend ? -9.5 : 0;
-        state.verticalSpeedMps = THREE.MathUtils.damp(state.verticalSpeedMps, targetVert, 5.2, dt);
-        state.altitudeAboveGround = THREE.MathUtils.clamp(
-          state.altitudeAboveGround + state.verticalSpeedMps * dt,
-          0,
-          120,
-        );
-        if (state.altitudeAboveGround <= 0.05) {
-          state.altitudeAboveGround = 0;
-          state.verticalSpeedMps = Math.max(0, state.verticalSpeedMps);
-          // On ground skids: helicopter slides gently or stays parked unless flying
-          if (Math.abs(state.speedMps) > 3.5 && throttle) {
-            // Auto gentle liftoff assist when holding throttle on ground
-            state.altitudeAboveGround = Math.min(120, state.altitudeAboveGround + 1.8 * dt);
+      if (isPlane) {
+        const airborne = state.altitudeAboveGround > 0.25;
+        const minCruiseSpeed = 30.0; // ~108 km/h natural forward cruise when airborne
+        const minApproachSpeed = 20.0; // ~72 km/h lowest safe landing flare speed
+
+        if (airborne) {
+          // Fixed-wing jet throttle — never stops dead at 0 km/h in mid-air!
+          if (throttle && !reverse && !input.brake) {
+            state.speedMps = Math.min(spec.maxForwardSpeed, state.speedMps + spec.accelRate * 0.92 * dt);
+          } else if (reverse || input.brake) {
+            state.speedMps = Math.max(minApproachSpeed, state.speedMps - spec.brakeDecel * 0.85 * dt);
+          } else {
+            // Smoothly settle toward natural cruise airspeed
+            state.speedMps = THREE.MathUtils.damp(state.speedMps, Math.max(minCruiseSpeed, state.speedMps * 0.96), 0.75, dt);
+            if (state.speedMps < minCruiseSpeed) {
+              state.speedMps = THREE.MathUtils.damp(state.speedMps, minCruiseSpeed, 1.4, dt);
+            }
           }
+
+          // Pitch up/down (climb/dive) with slight airspeed coupling in dives/climbs
+          const pitchInput = (input.climb ? 1 : 0) - (input.descend ? 1 : 0);
+          const targetPitch = pitchInput * 0.30; // ~17° nose up / nose down
+          planePitch = THREE.MathUtils.damp(planePitch, targetPitch, 4.2, dt);
+
+          const speedLiftRatio = THREE.MathUtils.clamp(state.speedMps / 34.0, 0.55, 1.45);
+          const targetVert = Math.sin(planePitch) * state.speedMps * 0.95 * speedLiftRatio;
+          // Dive slightly accelerates, climb slightly bleeds excess boost
+          state.speedMps = THREE.MathUtils.clamp(
+            state.speedMps - Math.sin(planePitch) * 6.5 * dt,
+            minApproachSpeed,
+            spec.maxForwardSpeed,
+          );
+
+          state.verticalSpeedMps = THREE.MathUtils.damp(state.verticalSpeedMps, targetVert, 4.6, dt);
+          state.altitudeAboveGround = THREE.MathUtils.clamp(
+            state.altitudeAboveGround + state.verticalSpeedMps * dt,
+            0,
+            260,
+          );
+
+          // Touchdown when descending back to ground level
+          if (state.altitudeAboveGround <= 0.1) {
+            state.altitudeAboveGround = 0;
+            state.verticalSpeedMps = 0;
+            planePitch = THREE.MathUtils.damp(planePitch, 0, 8.0, dt);
+          }
+
+          // Coordinated banked aviation turns — rolling left/right carves sweeping turns
+          const bankTarget = THREE.MathUtils.clamp(
+            (state.steerAngle / Math.max(0.1, spec.maxSteerAngle)) * 0.64,
+            -0.66,
+            0.66,
+          );
+          planeBank = THREE.MathUtils.damp(planeBank, bankTarget, 4.5, dt);
+          const turnFromBank = Math.sin(planeBank) * (0.72 + Math.min(0.45, state.speedMps / 95));
+          state.heading += turnFromBank * dt;
+        } else {
+          // Ground runway / taxi roll physics
+          planeBank = THREE.MathUtils.damp(planeBank, 0, 8.5, dt);
+          if (input.brake) {
+            const sign = Math.sign(state.speedMps);
+            state.speedMps = sign * Math.max(0, Math.abs(state.speedMps) - spec.brakeDecel * 1.15 * dt);
+          } else if (throttle && !reverse) {
+            state.speedMps = Math.min(spec.maxForwardSpeed, state.speedMps + spec.accelRate * dt);
+          } else if (reverse && !throttle) {
+            if (state.speedMps > 0.5) {
+              state.speedMps = Math.max(0, state.speedMps - spec.brakeDecel * dt);
+            } else {
+              state.speedMps = Math.max(-spec.maxReverseSpeed, state.speedMps - spec.reverseRate * dt);
+            }
+          } else {
+            state.speedMps *= Math.exp(-spec.coastDrag * 1.5 * dt);
+            if (Math.abs(state.speedMps) < 0.08) state.speedMps = 0;
+          }
+
+          // Nose-wheel taxi steering on ground
+          if (Math.abs(state.speedMps) > 0.25) {
+            const dirSign = state.speedMps >= 0 ? 1 : -1;
+            const taxiFactor = Math.min(1, Math.abs(state.speedMps) / 5.5);
+            state.heading += state.steerAngle * 0.92 * dirSign * taxiFactor * dt;
+          }
+
+          // Takeoff rotation (Vr ≈ 24 m/s ≈ 86 km/h) when pulling Nose Up, or smooth auto-rotation at high thrust
+          const vrReady = state.speedMps >= 24.0;
+          const autoRotate = state.speedMps >= 42.0 && throttle > 0 && !input.descend;
+          if (vrReady && (input.climb || autoRotate)) {
+            planePitch = THREE.MathUtils.damp(planePitch, 0.22, 4.0, dt);
+            state.verticalSpeedMps = THREE.MathUtils.damp(state.verticalSpeedMps, 10.5, 4.5, dt);
+            state.altitudeAboveGround = Math.min(260, state.altitudeAboveGround + Math.max(1.8, state.verticalSpeedMps) * dt);
+          } else {
+            planePitch = THREE.MathUtils.damp(planePitch, 0, 7.5, dt);
+            state.verticalSpeedMps = 0;
+          }
+        }
+
+        lateralSpeedMps = 0;
+      } else {
+        if (input.brake) {
+          const sign = Math.sign(state.speedMps);
+          const nextMag = Math.max(0, Math.abs(state.speedMps) - spec.brakeDecel * dt);
+          state.speedMps = sign * nextMag;
+        } else if (throttle && !reverse) {
+          if (state.speedMps < 0) {
+            state.speedMps = Math.min(0, state.speedMps + spec.brakeDecel * dt);
+          } else {
+            state.speedMps = Math.min(spec.maxForwardSpeed, state.speedMps + spec.accelRate * dt);
+          }
+        } else if (reverse && !throttle) {
+          if (state.speedMps > 0.4) {
+            state.speedMps = Math.max(0, state.speedMps - spec.brakeDecel * dt);
+          } else {
+            state.speedMps = Math.max(-spec.maxReverseSpeed, state.speedMps - spec.reverseRate * dt);
+          }
+        } else {
+          state.speedMps *= Math.exp(-spec.coastDrag * dt);
+          if (Math.abs(state.speedMps) < 0.05) state.speedMps = 0;
+        }
+
+        // Helicopter collective vertical thrust & hover stabilization
+        if (isHeli) {
+          const targetVert = input.climb ? 11.5 : input.descend ? -9.5 : 0;
+          state.verticalSpeedMps = THREE.MathUtils.damp(state.verticalSpeedMps, targetVert, 5.2, dt);
+          state.altitudeAboveGround = THREE.MathUtils.clamp(
+            state.altitudeAboveGround + state.verticalSpeedMps * dt,
+            0,
+            120,
+          );
+          if (state.altitudeAboveGround <= 0.05) {
+            state.altitudeAboveGround = 0;
+            state.verticalSpeedMps = Math.max(0, state.verticalSpeedMps);
+            if (Math.abs(state.speedMps) > 3.5 && throttle) {
+              state.altitudeAboveGround = Math.min(120, state.altitudeAboveGround + 1.8 * dt);
+            }
+          }
+        }
+
+        if (isHeli) {
+          const yawFactor = state.altitudeAboveGround > 0.3 ? 1.0 : Math.min(1, Math.abs(state.speedMps) / 3.0);
+          state.heading += state.steerAngle * spec.turnRateScale * yawFactor * dt;
+          const strafeDir = (input.strafeRight ? 1 : 0) - (input.strafeLeft ? 1 : 0);
+          const targetLat = strafeDir * (state.altitudeAboveGround > 0.4 ? 15.5 : 8.5);
+          lateralSpeedMps = THREE.MathUtils.damp(lateralSpeedMps, targetLat, 5.2, dt);
+          if (Math.abs(lateralSpeedMps) < 0.04) lateralSpeedMps = 0;
+        } else {
+          if (Math.abs(state.speedMps) > 0.08) {
+            const dirSign = state.speedMps >= 0 ? 1 : -1;
+            const speedFactor = Math.min(1, Math.abs(state.speedMps) / 4.2);
+            const turnRate = state.steerAngle * spec.turnRateScale * dirSign * speedFactor;
+            state.heading += turnRate * dt;
+          }
+          lateralSpeedMps = 0;
         }
       }
 
@@ -828,44 +963,20 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
         state.speedMps < -0.2;
       activeRig.taillightMat.emissiveIntensity = brakingNow ? 2.4 : 0.75;
 
-      const hasAnalog = typeof input.steerAnalog === 'number' && Math.abs(input.steerAnalog) > 0.02;
-      const targetSteer = hasAnalog
-        ? THREE.MathUtils.clamp(input.steerAnalog!, -1, 1)
-        : (input.left ? 1 : 0) - (input.right ? 1 : 0);
-      state.steerAngle = THREE.MathUtils.damp(state.steerAngle, targetSteer * spec.maxSteerAngle, 12.0, dt);
-
       for (const pivot of activeRig.frontSteerPivots) {
-        pivot.rotation.y = state.steerAngle;
-      }
-
-      if (isHeli) {
-        const yawFactor = state.altitudeAboveGround > 0.3 ? 1.0 : Math.min(1, Math.abs(state.speedMps) / 3.0);
-        state.heading += state.steerAngle * spec.turnRateScale * yawFactor * dt;
-      } else if (Math.abs(state.speedMps) > 0.08) {
-        const dirSign = state.speedMps >= 0 ? 1 : -1;
-        const speedFactor = Math.min(1, Math.abs(state.speedMps) / 4.2);
-        const turnRate = state.steerAngle * spec.turnRateScale * dirSign * speedFactor;
-        state.heading += turnRate * dt;
+        pivot.rotation.y = isPlane && state.altitudeAboveGround > 0.5 ? 0 : state.steerAngle;
       }
 
       const fwdX = -Math.sin(state.heading);
       const fwdZ = -Math.cos(state.heading);
       const rightX = Math.cos(state.heading);
       const rightZ = -Math.sin(state.heading);
-      if (isHeli) {
-        const strafeDir = (input.strafeRight ? 1 : 0) - (input.strafeLeft ? 1 : 0);
-        const targetLat = strafeDir * (state.altitudeAboveGround > 0.4 ? 15.5 : 8.5);
-        lateralSpeedMps = THREE.MathUtils.damp(lateralSpeedMps, targetLat, 5.2, dt);
-        if (Math.abs(lateralSpeedMps) < 0.04) lateralSpeedMps = 0;
-      } else {
-        lateralSpeedMps = 0;
-      }
       let nextX = state.x + (fwdX * state.speedMps + rightX * lateralSpeedMps) * dt;
       let nextZ = state.z + (fwdZ * state.speedMps + rightZ * lateralSpeedMps) * dt;
 
       // Ground vehicles smoothly slide along coastal shoreline instead of freezing hard,
       // and can always reverse out cleanly if touching shallow surf.
-      if ((!isHeli || state.altitudeAboveGround < 0.8) && elevation?.isCoastal) {
+      if ((!isAir || state.altitudeAboveGround < 0.8) && elevation?.isCoastal) {
         const curRawE = elevation.sampleRawElevation(state.x - chunkOffsetX, state.z - chunkOffsetZ);
         const nextRawE = elevation.sampleRawElevation(nextX - chunkOffsetX, nextZ - chunkOffsetZ);
         if (nextRawE <= 0.16 && nextRawE <= curRawE) {
@@ -890,8 +1001,8 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
         }
       }
 
-      // Skip building/traffic collisions when helicopter clears rooftops (~8.5m+)
-      const skipGroundCollisions = isHeli && state.altitudeAboveGround > 8.5;
+      // Skip building/traffic collisions when aircraft clears rooftops (~8.5m+)
+      const skipGroundCollisions = isAir && state.altitudeAboveGround > 8.5;
       const col = skipGroundCollisions
         ? { x: nextX, z: nextZ, speedMps: state.speedMps, collided: false }
         : resolveVehicleCollision(
@@ -946,9 +1057,54 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
         stuckTimer = 0;
       }
 
-      // Smooth ground elevation + helicopter altitude tracking
+      // Smooth ground elevation + helicopter / airplane altitude & animations
       const hCenter = sampleDrivableGroundY(state.x, state.z, elevation, roads, chunkOffsetX, chunkOffsetZ);
-      if (isHeli) {
+      if (isPlane) {
+        const targetY = hCenter + state.altitudeAboveGround;
+        state.y = THREE.MathUtils.damp(state.y, targetY, 8.5, dt);
+
+        // Spinning turbofan blades proportional to airspeed / thrust
+        const fanSpeed = 12 + Math.abs(state.speedMps) * 0.85 + (throttle ? 14 : 0);
+        fanSpin += dt * fanSpeed;
+        if (activeRig.fanMeshes) {
+          for (const fm of activeRig.fanMeshes) fm.rotation.z = fanSpin;
+        }
+
+        // Subtle jet exhaust shimmer glow at higher throttle/airspeed
+        if (activeRig.jetGlowMeshes) {
+          const glowActive = state.speedMps > 20 || throttle > 0;
+          const glowScaleZ = 0.65 + (Math.abs(state.speedMps) / spec.maxForwardSpeed) * 0.85 + (throttle ? 0.35 : 0);
+          for (const jm of activeRig.jetGlowMeshes) {
+            jm.visible = glowActive;
+            jm.scale.set(1, 1, glowScaleZ);
+          }
+        }
+
+        // Smooth retractable tricycle landing gear (folds up above 10m; deploys below 14m or via manual Gear button)
+        const wantGearDown =
+          state.altitudeAboveGround < 11.0
+            ? true
+            : typeof input.gearDownOverride === 'boolean'
+              ? input.gearDownOverride
+              : false;
+        gearDeploy = THREE.MathUtils.damp(gearDeploy, wantGearDown ? 1 : 0, 2.8, dt);
+        if (activeRig.retractableGear) {
+          const retract = 1 - gearDeploy;
+          // Nose gear folds forward/up into nose bay; main gear folds inward/up into belly bay
+          activeRig.retractableGear.nose.rotation.x = retract * -1.52;
+          activeRig.retractableGear.left.rotation.z = retract * 1.48;
+          activeRig.retractableGear.right.rotation.z = retract * -1.48;
+          const hideGear = gearDeploy < 0.04;
+          activeRig.retractableGear.nose.visible = !hideGear;
+          activeRig.retractableGear.left.visible = !hideGear;
+          activeRig.retractableGear.right.visible = !hideGear;
+        }
+
+        if (state.altitudeAboveGround <= 0.3) {
+          wheelSpin -= (state.speedMps * dt) / Math.max(0.2, activeRig.wheelRadius);
+          for (const wheel of activeRig.rollingMeshes) wheel.rotation.x = wheelSpin;
+        }
+      } else if (isHeli) {
         const targetY = hCenter + state.altitudeAboveGround;
         state.y = THREE.MathUtils.damp(state.y, targetY, 8.5, dt);
         const rotorRate = state.altitudeAboveGround > 0.25 || throttle || input.climb ? 26.0 : 9.5;

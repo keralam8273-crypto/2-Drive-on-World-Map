@@ -193,6 +193,13 @@ export interface VehicleModelRig {
   frontSteerPivots: THREE.Group[];
   rotorMeshes?: THREE.Object3D[];
   tailRotorMeshes?: THREE.Object3D[];
+  fanMeshes?: THREE.Object3D[];
+  jetGlowMeshes?: THREE.Mesh[];
+  retractableGear?: {
+    nose: THREE.Group;
+    left: THREE.Group;
+    right: THREE.Group;
+  };
   wheelRadius: number;
   taillightMat: THREE.MeshStandardMaterial;
   dispose: () => void;

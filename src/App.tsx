@@ -104,6 +104,7 @@ export default function App() {
   const [geoNavDestination, setGeoNavDestination] = useState<GeoNavDestination | null>(null);
   const [worldNavOpen, setWorldNavOpen] = useState(false);
   const [globePickMode, setGlobePickMode] = useState(false);
+  const [planeGearOverride, setPlaneGearOverride] = useState<boolean | null>(null);
   const radarRef = useRef<RadarSnapshot>(createEmptyRadarSnapshot());
   const driveInputRef = useRef<DriveInputState>({
     forward: false,
@@ -116,6 +117,7 @@ export default function App() {
     descend: false,
     strafeLeft: false,
     strafeRight: false,
+    gearDownOverride: null,
   });
 
   const [flyTo, setFlyTo] = useState<FlyToTarget | null>(null);
@@ -316,8 +318,17 @@ export default function App() {
     setZoomCommand((prev) => ({ delta: 4.2, nonce: (prev?.nonce ?? 0) + 1 }));
   }, [resetDriveInputs]);
 
+  const handleTogglePlaneGear = useCallback(() => {
+    setPlaneGearOverride((prev) => {
+      const next = prev === null ? true : !prev;
+      driveInputRef.current.gearDownOverride = next;
+      setDriveWakeNonce((n) => n + 1);
+      return next;
+    });
+  }, []);
+
   const handleSetDriveInput = useCallback((key: keyof DriveInputState, active: boolean) => {
-    if (key === 'steerAnalog') return;
+    if (key === 'steerAnalog' || key === 'gearDownOverride') return;
     if (driveInputRef.current[key] !== active) {
       driveInputRef.current[key] = active;
       if (active) {
@@ -346,6 +357,8 @@ export default function App() {
   const handleSelectVehicleDirect = useCallback(
     (vehicleId: VehicleId) => {
       resetDriveInputs();
+      setPlaneGearOverride(null);
+      driveInputRef.current.gearDownOverride = null;
       setActiveVehicleId(vehicleId);
       setDriveMode(true);
       if (vehicleId === 'helicopter' || vehicleId === 'airplane') {
@@ -790,6 +803,8 @@ export default function App() {
         onStartGlobePick={handleStartGlobePick}
         onCancelGlobePick={handleCancelGlobePick}
         onNavigateToGeo={handleNavigateToGeo}
+        planeGearOverride={planeGearOverride}
+        onTogglePlaneGear={handleTogglePlaneGear}
       />
     </main>
   );
