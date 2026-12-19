@@ -258,6 +258,45 @@ export function addWheelPairOrSingle(
   return { rollingMeshes, frontSteerPivots };
 }
 
+function createHeadlightBeamTexture(): THREE.CanvasTexture {
+  const w = 128;
+  const h = 192;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, w, h);
+
+  // Twin soft tapered beams flaring smoothly from lamp edge (y = h) to far fade (y = 0)
+  for (const cx of [w * 0.34, w * 0.66]) {
+    const grad = ctx.createRadialGradient(cx, h * 0.96, 2, cx, h * 0.38, h * 0.66);
+    grad.addColorStop(0, 'rgba(255, 251, 224, 0.56)');
+    grad.addColorStop(0.28, 'rgba(254, 240, 168, 0.30)');
+    grad.addColorStop(0.68, 'rgba(253, 230, 138, 0.10)');
+    grad.addColorStop(1, 'rgba(253, 230, 138, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(cx - 8, h);
+    ctx.lineTo(cx - 42, 0);
+    ctx.lineTo(cx + 42, 0);
+    ctx.lineTo(cx + 8, h);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Soft center ambient wash
+  const fade = ctx.createLinearGradient(0, h, 0, 0);
+  fade.addColorStop(0, 'rgba(255, 252, 235, 0.20)');
+  fade.addColorStop(0.55, 'rgba(254, 243, 199, 0.07)');
+  fade.addColorStop(1, 'rgba(254, 243, 199, 0.0)');
+  ctx.fillStyle = fade;
+  ctx.fillRect(0, 0, w, h);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 export function addHeadlightGlowPlane(
   parent: THREE.Group,
   track: <T extends THREE.BufferGeometry | THREE.Material | THREE.Texture>(item: T) => T,
@@ -265,18 +304,46 @@ export function addHeadlightGlowPlane(
   length: number,
   frontZ: number,
 ): void {
-  const beamGeom = track(new THREE.PlaneGeometry(width, length));
-  beamGeom.rotateX(-Math.PI / 2);
+  const nearHalfW = Math.max(0.58, width * 0.34);
+  const farHalfW = Math.max(nearHalfW + 0.9, width * 0.88);
+  const zNear = frontZ - 0.08;
+  const zFar = frontZ - length;
+  const y = 0.08;
+
+  // Trapezoid flaring wider forward with UV aligned so texture base sits at lamps
+  const geom = track(new THREE.BufferGeometry());
+  const verts = new Float32Array([
+    -nearHalfW, y, zNear, // 0: near left
+     nearHalfW, y, zNear, // 1: near right
+    -farHalfW,  y, zFar,  // 2: far left
+     farHalfW,  y, zFar,  // 3: far right
+  ]);
+  const uvs = new Float32Array([
+    0, 0,
+    1, 0,
+    0, 1,
+    1, 1,
+  ]);
+  geom.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+  geom.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geom.setIndex([0, 2, 1, 1, 2, 3]);
+  geom.computeVertexNormals();
+
+  const beamTex = track(createHeadlightBeamTexture());
   const beamMat = track(
     new THREE.MeshBasicMaterial({
-      color: 0xfef3c7,
+      map: beamTex,
       transparent: true,
-      opacity: 0.14,
+      opacity: 0.72,
       depthWrite: false,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -10,
+      polygonOffsetUnits: -10,
     }),
   );
-  const beamMesh = new THREE.Mesh(beamGeom, beamMat);
-  beamMesh.position.set(0, 0.07, frontZ - length * 0.5 - 0.15);
+  const beamMesh = new THREE.Mesh(geom, beamMat);
+  beamMesh.renderOrder = 9;
   parent.add(beamMesh);
 }
 

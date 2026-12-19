@@ -10,23 +10,23 @@ import {
 export const SUV_JEEP_SPEC: VehicleSpec = {
   id: 'suv-jeep',
   category: 'car',
-  name: 'SUV / Thar Jeep',
-  shortName: 'Thar Jeep',
-  tagline: 'High ground clearance & strong off-road grip',
+  name: 'Thar Trail 4x4',
+  shortName: 'Thar 4x4',
+  tagline: 'Sculpted off-road SUV with high clearance & rugged stance',
   badgeColor: '#15803d',
-  maxForwardSpeed: 26.0, // ~94 km/h
+  maxForwardSpeed: 26.5, // ~95 km/h
   maxReverseSpeed: 9.8,
-  accelRate: 16.5,
+  accelRate: 16.8,
   reverseRate: 12.0,
-  brakeDecel: 26.0,
-  coastDrag: 2.35,
+  brakeDecel: 26.5,
+  coastDrag: 2.3,
   maxSteerAngle: 0.46,
-  turnRateScale: 2.35,
-  wheelRadius: 0.42,
-  halfWidth: 1.04,
-  halfLength: 2.25,
-  cameraDist: 22,
-  cameraHeight: 9.4,
+  turnRateScale: 2.38,
+  wheelRadius: 0.43,
+  halfWidth: 1.05,
+  halfLength: 2.26,
+  cameraDist: 19.5,
+  cameraHeight: 8.0,
   hornKind: 'car',
   engineBaseHz: 50,
 };
@@ -37,129 +37,150 @@ export function createSuvJeepRig(): VehicleModelRig {
   const { track, disposeAll } = createResourceTracker();
 
   const paintMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x166534, roughness: 0.34, metalness: 0.42 }),
+    new THREE.MeshPhysicalMaterial({
+      color: 0x166534,
+      roughness: 0.24,
+      metalness: 0.46,
+      clearcoat: 0.92,
+      clearcoatRoughness: 0.08,
+    }),
   );
-  const roofHardtopMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.68, metalness: 0.16 }),
+  const hardtopMat = track(
+    new THREE.MeshStandardMaterial({ color: 0x1b2432, roughness: 0.68, metalness: 0.16 }),
   );
   const bumperMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.82, metalness: 0.25 }),
+    new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.82, metalness: 0.26 }),
   );
   const glassMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x090f1d, roughness: 0.1, metalness: 0.8 }),
-  );
-  const tireMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.92, metalness: 0.05 }),
-  );
-  const rimMat = track(
-    new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.25, metalness: 0.85 }),
+    new THREE.MeshPhysicalMaterial({
+      color: 0x091628,
+      roughness: 0.06,
+      metalness: 0.78,
+      clearcoat: 1.0,
+    }),
   );
   const chromeMat = track(
-    new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.18, metalness: 0.92 }),
+    new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.18, metalness: 0.92 }),
   );
+  const tireMat = track(new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.92 }));
+  const rimMat = track(new THREE.MeshStandardMaterial({ color: 0xd1d5db, roughness: 0.22, metalness: 0.88 }));
   const headlightMat = track(
-    new THREE.MeshStandardMaterial({ color: 0xfffbeb, emissive: 0xfef08a, emissiveIntensity: 1.6, roughness: 0.14 }),
+    new THREE.MeshStandardMaterial({ color: 0xfefce8, emissive: 0xfef08a, emissiveIntensity: 1.75 }),
   );
   const taillightMat = track(
-    new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xdc2626, emissiveIntensity: 0.78, roughness: 0.2 }),
+    new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xdc2626, emissiveIntensity: 0.95 }),
   );
 
-  // Elevated chassis frame & rugged side steps
-  const frameMesh = new THREE.Mesh(track(new THREE.BoxGeometry(1.94, 0.28, 4.35)), bumperMat);
-  frameMesh.position.set(0, 0.48, 0);
-  frameMesh.castShadow = true;
-  group.add(frameMesh);
+  // Beveled rugged 4x4 body profile
+  const bodyShape = new THREE.Shape();
+  bodyShape.moveTo(-2.06, 0.56);
+  bodyShape.lineTo(2.12, 0.56);
+  bodyShape.lineTo(2.12, 1.32);
+  bodyShape.lineTo(1.78, 1.38);
+  bodyShape.lineTo(-0.56, 1.38);
+  bodyShape.lineTo(-0.82, 1.36);
+  bodyShape.lineTo(-2.02, 1.3);
+  bodyShape.quadraticCurveTo(-2.14, 1.24, -2.14, 0.9);
+  bodyShape.lineTo(-2.06, 0.56);
 
-  const stepGeom = track(new THREE.BoxGeometry(2.14, 0.08, 1.85));
-  const steps = new THREE.Mesh(stepGeom, bumperMat);
-  steps.position.set(0, 0.44, 0.05);
-  group.add(steps);
-
-  // Main boxy Jeep body
-  const bodyMesh = new THREE.Mesh(track(new THREE.BoxGeometry(1.92, 0.66, 4.24)), paintMat);
-  bodyMesh.position.set(0, 0.95, 0.06);
+  const bodyGeom = track(
+    new THREE.ExtrudeGeometry(bodyShape, {
+      depth: 1.72,
+      bevelEnabled: true,
+      bevelThickness: 0.12,
+      bevelSize: 0.06,
+      bevelSegments: 4,
+    }),
+  );
+  bodyGeom.translate(0, 0, -0.86);
+  bodyGeom.rotateY(-Math.PI / 2);
+  bodyGeom.computeVertexNormals();
+  const bodyMesh = new THREE.Mesh(bodyGeom, paintMat);
   bodyMesh.castShadow = true;
   bodyMesh.receiveShadow = true;
   group.add(bodyMesh);
 
-  // Prominent flat Jeep hood & vertical 7-slot grille block
-  const hoodMesh = new THREE.Mesh(track(new THREE.BoxGeometry(1.78, 0.2, 1.48)), paintMat);
-  hoodMesh.position.set(0, 1.32, -1.32);
-  hoodMesh.castShadow = true;
-  group.add(hoodMesh);
+  // Rugged side step rails
+  const stepGeom = track(new THREE.BoxGeometry(2.16, 0.08, 1.85));
+  group.add(Object.assign(new THREE.Mesh(stepGeom, bumperMat), { position: new THREE.Vector3(0, 0.44, 0.06) }));
 
-  const grilleMesh = new THREE.Mesh(track(new THREE.BoxGeometry(1.36, 0.46, 0.12)), chromeMat);
-  grilleMesh.position.set(0, 1.06, -2.08);
-  group.add(grilleMesh);
+  // Hardtop cabin greenhouse + roof expedition rack
+  const cabGlass = new THREE.Mesh(track(new THREE.BoxGeometry(1.72, 0.56, 2.38)), glassMat);
+  cabGlass.position.set(0, 1.66, 0.55);
+  cabGlass.castShadow = true;
+  group.add(cabGlass);
 
-  // Boxy upright cab + tinted windows + removable hardtop roof + roof rack
-  const glassMesh = new THREE.Mesh(track(new THREE.BoxGeometry(1.76, 0.58, 2.26)), glassMat);
-  glassMesh.position.set(0, 1.56, 0.45);
-  glassMesh.castShadow = true;
-  group.add(glassMesh);
+  const roof = new THREE.Mesh(track(new THREE.BoxGeometry(1.82, 0.16, 2.48)), hardtopMat);
+  roof.position.set(0, 1.98, 0.56);
+  roof.castShadow = true;
+  group.add(roof);
 
-  const hardtopMesh = new THREE.Mesh(track(new THREE.BoxGeometry(1.82, 0.14, 2.34)), roofHardtopMat);
-  hardtopMesh.position.set(0, 1.89, 0.46);
-  hardtopMesh.castShadow = true;
-  group.add(hardtopMesh);
+  // Iconic 7-slot vertical chrome grille
+  for (let i = -3; i <= 3; i++) {
+    const slot = new THREE.Mesh(track(new THREE.BoxGeometry(0.09, 0.36, 0.08)), bumperMat);
+    slot.position.set(i * 0.16, 1.02, -2.18);
+    group.add(slot);
+  }
+  const grilleFrame = new THREE.Mesh(track(new THREE.BoxGeometry(1.24, 0.44, 0.06)), chromeMat);
+  grilleFrame.position.set(0, 1.02, -2.16);
+  group.add(grilleFrame);
 
-  const rackGeom = track(new THREE.BoxGeometry(1.62, 0.08, 1.85));
-  const rackMesh = new THREE.Mesh(rackGeom, bumperMat);
-  rackMesh.position.set(0, 2.0, 0.5);
-  group.add(rackMesh);
-
-  // Heavy front bullbar & rear bumper
-  const bullbar = new THREE.Mesh(track(new THREE.BoxGeometry(1.96, 0.28, 0.2)), bumperMat);
-  bullbar.position.set(0, 0.68, -2.2);
+  // Front steel bullbar & rear bumper
+  const bullbar = new THREE.Mesh(track(new THREE.BoxGeometry(2.02, 0.28, 0.22)), bumperMat);
+  bullbar.position.set(0, 0.66, -2.26);
   group.add(bullbar);
-  const rearBumper = new THREE.Mesh(track(new THREE.BoxGeometry(1.96, 0.24, 0.18)), bumperMat);
-  rearBumper.position.set(0, 0.56, 2.22);
-  group.add(rearBumper);
+  const rBumper = new THREE.Mesh(track(new THREE.BoxGeometry(2.0, 0.24, 0.18)), bumperMat);
+  rBumper.position.set(0, 0.56, 2.24);
+  group.add(rBumper);
 
-  // Tailgate-mounted spare wheel
+  // Sculpted wheel-arch eyebrow flares
+  for (const side of [-1, 1]) {
+    for (const wz of [-1.36, 1.36]) {
+      const arch = new THREE.Mesh(
+        track(new THREE.TorusGeometry(0.49, 0.075, 8, 16, Math.PI)).rotateY(Math.PI / 2),
+        bumperMat,
+      );
+      arch.position.set(side * 0.96, 0.44, wz);
+      group.add(arch);
+    }
+    const mirror = new THREE.Mesh(track(new THREE.BoxGeometry(0.22, 0.14, 0.14)), paintMat);
+    mirror.position.set(side * 1.02, 1.44, -0.45);
+    group.add(mirror);
+  }
+
+  // Tailgate-mounted spare tire + alloy rim
   const spareTire = new THREE.Mesh(
-    track(new THREE.CylinderGeometry(0.39, 0.39, 0.24, 14)).rotateX(Math.PI / 2),
+    track(new THREE.CylinderGeometry(0.4, 0.4, 0.24, 16)).rotateX(Math.PI / 2),
     tireMat,
   );
-  spareTire.position.set(0, 1.08, 2.28);
+  spareTire.position.set(0, 1.12, 2.3);
   spareTire.castShadow = true;
   group.add(spareTire);
   const spareRim = new THREE.Mesh(
-    track(new THREE.CylinderGeometry(0.22, 0.22, 0.26, 10)).rotateX(Math.PI / 2),
+    track(new THREE.CylinderGeometry(0.22, 0.22, 0.26, 12)).rotateX(Math.PI / 2),
     rimMat,
   );
-  spareRim.position.set(0, 1.08, 2.28);
+  spareRim.position.set(0, 1.12, 2.3);
   group.add(spareRim);
 
-  // Wheel arch flares
-  const flareGeom = track(new THREE.BoxGeometry(0.22, 0.22, 0.96));
-  for (const fx of [-0.98, 0.98]) {
-    for (const fz of [-1.36, 1.36]) {
-      const fl = new THREE.Mesh(flareGeom, bumperMat);
-      fl.position.set(fx, 0.92, fz);
-      group.add(fl);
-    }
-  }
-
-  // Round Jeep headlights & square taillights
-  const hlGeom = track(new THREE.CylinderGeometry(0.14, 0.14, 0.08, 12)).rotateX(Math.PI / 2);
-  const tlGeom = track(new THREE.BoxGeometry(0.26, 0.18, 0.08));
-  for (const sx of [-0.66, 0.66]) {
+  // Classic round LED headlights + square taillights
+  const hlGeom = track(new THREE.CylinderGeometry(0.15, 0.15, 0.09, 14)).rotateX(Math.PI / 2);
+  for (const sx of [-0.72, 0.72]) {
     const hl = new THREE.Mesh(hlGeom, headlightMat);
-    hl.position.set(sx, 1.06, -2.14);
+    hl.position.set(sx, 1.02, -2.18);
     group.add(hl);
-    const tl = new THREE.Mesh(tlGeom, taillightMat);
-    tl.position.set(sx, 0.96, 2.2);
+    const tl = new THREE.Mesh(track(new THREE.BoxGeometry(0.26, 0.22, 0.08)), taillightMat);
+    tl.position.set(sx, 1.02, 2.22);
     group.add(tl);
   }
 
-  addHeadlightGlowPlane(group, track, 2.7, 5.8, -2.2);
+  addHeadlightGlowPlane(group, track, 2.75, 6.2, -2.24);
 
-  const wheels = addWheelPairOrSingle(group, track, tireMat, rimMat, SUV_JEEP_SPEC.wheelRadius, 0.3, [
-    { x: -0.96, z: -1.36, front: true },
-    { x: 0.96, z: -1.36, front: true },
-    { x: -0.96, z: 1.36, front: false },
-    { x: 0.96, z: 1.36, front: false },
+  const wheels = addWheelPairOrSingle(group, track, tireMat, rimMat, SUV_JEEP_SPEC.wheelRadius, 0.31, [
+    { x: -0.97, z: -1.36, front: true },
+    { x: 0.97, z: -1.36, front: true },
+    { x: -0.97, z: 1.36, front: false },
+    { x: 0.97, z: 1.36, front: false },
   ]);
 
   return {

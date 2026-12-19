@@ -2,7 +2,9 @@ import { HornKind, HornToneProfile } from './vehicles/vehicleTypes';
 
 export interface VehicleAudioController {
   setMuted: (muted: boolean) => void;
+  setPaused: (paused: boolean) => void;
   setDriveActive: (active: boolean) => void;
+  suspendNow: () => void;
   updateEngine: (speedMps: number, maxSpeedMps: number, baseHz: number, throttling: boolean) => void;
   playHorn: (kind: HornKind, toneProfile?: HornToneProfile) => void;
   dispose: () => void;
@@ -16,6 +18,8 @@ export function createVehicleAudioController(): VehicleAudioController {
   let engineGain: GainNode | null = null;
 
   let muted = false;
+  let paused = false;
+  let tabHidden = typeof document !== 'undefined' ? document.visibilityState === 'hidden' : false;
   let driveActive = false;
   let lastHornAt = 0;
 
@@ -57,7 +61,7 @@ export function createVehicleAudioController(): VehicleAudioController {
       }
     }
 
-    if (ctx && ctx.state === 'suspended') {
+    if (ctx && ctx.state === 'suspended' && !muted && !paused && !tabHidden) {
       ctx.resume().catch(() => {});
     }
     return ctx;
@@ -65,21 +69,65 @@ export function createVehicleAudioController(): VehicleAudioController {
 
   const silenceEngine = () => {
     if (ctx && engineGain) {
-      engineGain.gain.setTargetAtTime(0, ctx.currentTime, 0.06);
+      try {
+        engineGain.gain.cancelScheduledValues(ctx.currentTime);
+        engineGain.gain.setValueAtTime(0, ctx.currentTime);
+      } catch {
+        engineGain.gain.setTargetAtTime(0, ctx.currentTime, 0.02);
+      }
     }
   };
+
+  const suspendNow = () => {
+    silenceEngine();
+    if (ctx && ctx.state === 'running') {
+      ctx.suspend().catch(() => {});
+    }
+  };
+
+  const handleVisibilityOrHide = () => {
+    tabHidden = typeof document !== 'undefined' ? document.visibilityState === 'hidden' : false;
+    if (tabHidden) {
+      suspendNow();
+    } else if (!muted && !paused && driveActive && ctx && ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+  };
+
+  const handlePageHideOrBlur = () => {
+    suspendNow();
+  };
+
+  const handleFocus = () => {
+    tabHidden = typeof document !== 'undefined' ? document.visibilityState === 'hidden' : false;
+    if (!tabHidden && !muted && !paused && driveActive && ctx && ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+  };
+
+  if (typeof window !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityOrHide);
+    window.addEventListener('pagehide', handlePageHideOrBlur);
+    window.addEventListener('blur', handlePageHideOrBlur);
+    window.addEventListener('focus', handleFocus);
+  }
 
   return {
     setMuted: (nextMuted) => {
       muted = nextMuted;
-      if (muted) silenceEngine();
+      if (muted) suspendNow();
+    },
+    setPaused: (nextPaused) => {
+      paused = nextPaused;
+      if (paused) suspendNow();
     },
     setDriveActive: (active) => {
       driveActive = active;
-      if (!active) silenceEngine();
+      if (!active) suspendNow();
     },
+    suspendNow,
     updateEngine: (speedMps, maxSpeedMps, baseHz, throttling) => {
-      if (muted || !driveActive) {
+      if (muted || paused || tabHidden || !driveActive) {
         silenceEngine();
         return;
       }
@@ -100,7 +148,7 @@ export function createVehicleAudioController(): VehicleAudioController {
       engineGain.gain.setTargetAtTime(targetVol, now, 0.07);
     },
     playHorn: (kind, toneProfile = 'auto') => {
-      if (muted) return;
+      if (muted || paused || tabHidden) return;
       const nowMs = performance.now();
       if (nowMs - lastHornAt < 180) return;
       lastHornAt = nowMs;
@@ -184,6 +232,12 @@ export function createVehicleAudioController(): VehicleAudioController {
       osc2.stop(now + duration + 0.02);
     },
     dispose: () => {
+      if (typeof window !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityOrHide);
+        window.removeEventListener('pagehide', handlePageHideOrBlur);
+        window.removeEventListener('blur', handlePageHideOrBlur);
+        window.removeEventListener('focus', handleFocus);
+      }
       if (ctx) {
         try {
           engineOscA?.stop();

@@ -21,10 +21,19 @@ import {
 } from '../globe/sceneParts';
 import { OsmTileManager, TileStats } from '../globe/tileManager';
 import { installGlobalErrorCapture, pushAppLog } from '../street/appLog';
-import { localMetersToLatLon } from '../street/elevationProvider';
+import { latLonToLocalMeters, localMetersToLatLon } from '../street/elevationProvider';
 import { LiveMapOverlays } from '../street/liveMapOverlays';
 import { LiveMapSurface } from '../street/liveMapSurface';
 import { KNOWN_MAP_PLACES } from '../street/mapDirectBuilder';
+import {
+  ActiveMissionSnapshot,
+  BUS_VEHICLE_IDS,
+  BusServiceType,
+  GeoNavDestination,
+  PhoneSmsKind,
+  RadarSnapshot,
+  TAXI_VEHICLE_IDS,
+} from '../street/missionTypes';
 import { registerCachedPlace } from '../street/offlineCache';
 import { GraphicsQuality } from '../street/streetWorldBuilder';
 import { createTestCar, DriveInputState } from '../street/testCar';
@@ -130,6 +139,16 @@ interface GlobeCanvasProps {
   resetNonce: number;
   cacheClearNonce: number;
   refreshSpotNonce?: number;
+  gamePaused?: boolean;
+  busServiceType?: BusServiceType;
+  radarRef?: MutableRefObject<RadarSnapshot>;
+  pinCommand?: { action: 'pin'; wx: number; wz: number; nonce: number } | { action: 'clear'; nonce: number } | null;
+  geoNavDestination?: GeoNavDestination | null;
+  onArriveGeoNav?: () => void;
+  globePickMode?: boolean;
+  onGlobePickLocation?: (lat: number, lon: number) => void;
+  onPhoneMessage?: (msg: { sender: string; title: string; body: string; kind: PhoneSmsKind }) => void;
+  onMissionUpdate?: (mission: ActiveMissionSnapshot | null) => void;
   onTelemetry: (telemetry: TelemetryState) => void;
 }
 
@@ -249,6 +268,16 @@ export default function GlobeCanvas({
   resetNonce,
   cacheClearNonce,
   refreshSpotNonce = 0,
+  gamePaused = false,
+  busServiceType = 'ordinary',
+  radarRef,
+  pinCommand = null,
+  geoNavDestination = null,
+  onArriveGeoNav,
+  globePickMode = false,
+  onGlobePickLocation,
+  onPhoneMessage,
+  onMissionUpdate,
   onTelemetry,
 }: GlobeCanvasProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -274,6 +303,14 @@ export default function GlobeCanvas({
   const onVehicleBoardedRef = useRef(onVehicleBoarded);
   const onExitDriveModeRef = useRef(onExitDriveMode);
   const onTelemetryRef = useRef(onTelemetry);
+  const busServiceTypeRef = useRef(busServiceType);
+  const onPhoneMessageRef = useRef(onPhoneMessage);
+  const onMissionUpdateRef = useRef(onMissionUpdate);
+  const gamePausedRef = useRef(gamePaused);
+  const geoNavDestinationRef = useRef(geoNavDestination);
+  const onArriveGeoNavRef = useRef(onArriveGeoNav);
+  const globePickModeRef = useRef(globePickMode);
+  const onGlobePickLocationRef = useRef(onGlobePickLocation);
 
   layerRef.current = layer;
   showGraticuleRef.current = showGraticule;
@@ -294,6 +331,14 @@ export default function GlobeCanvas({
   onVehicleBoardedRef.current = onVehicleBoarded;
   onExitDriveModeRef.current = onExitDriveMode;
   onTelemetryRef.current = onTelemetry;
+  busServiceTypeRef.current = busServiceType;
+  onPhoneMessageRef.current = onPhoneMessage;
+  onMissionUpdateRef.current = onMissionUpdate;
+  gamePausedRef.current = gamePaused;
+  geoNavDestinationRef.current = geoNavDestination;
+  onArriveGeoNavRef.current = onArriveGeoNav;
+  globePickModeRef.current = globePickMode;
+  onGlobePickLocationRef.current = onGlobePickLocation;
 
   const engineRef = useRef<{
     setLayer: (next: OsmLayerConfig) => void;
@@ -309,6 +354,7 @@ export default function GlobeCanvas({
     setDrivingSide: (side: DrivingSide) => void;
     setQuality: (q: GraphicsQuality) => void;
     setAudioMuted: (m: boolean) => void;
+    setGamePaused: (p: boolean) => void;
     honkHorn: () => void;
     recenterCar: () => void;
     craneRelocate: () => void;
@@ -316,6 +362,8 @@ export default function GlobeCanvas({
     requestDispatchVehicle: (id: VehicleId) => void;
     wakeLoop: () => void;
     refreshCurrentSpot: () => void;
+    setPinnedDestination: (wx: number, wz: number) => void;
+    clearPinnedDestination: () => void;
     startFlyTo: (target: FlyToTarget) => void;
     nudgeZoom: (factor: number) => void;
     resetView: () => void;
@@ -697,14 +745,17 @@ export default function GlobeCanvas({
       }
 
       controls.minDistance = STREET_MIN_DIST;
-      const targetY = y + 1.45;
+      const isLandscape = camera.aspect > 1.25;
+      const targetY = y + (isLandscape ? 0.55 : 1.35);
       const lookAhead = camMode === 'wide' ? 3.2 : 0;
       controls.target.set(x + fwdX * lookAhead, targetY, z + fwdZ * lookAhead);
 
       if (smoothResetDist) {
-        const distMult = camMode === 'wide' ? 1.85 : 1.15;
-        const heightVal = camMode === 'wide' ? Math.max(14, spec.cameraHeight * 2.2) : Math.max(7.2, spec.cameraHeight * 1.15);
-        const camDistVal = Math.max(15, spec.cameraDist * distMult);
+        const distMult = (camMode === 'wide' ? 1.85 : 1.15) * (isLandscape ? 1.24 : 1.0);
+        const heightVal =
+          (camMode === 'wide' ? Math.max(14, spec.cameraHeight * 2.2) : Math.max(7.2, spec.cameraHeight * 1.15)) *
+          (isLandscape ? 1.18 : 1.0);
+        const camDistVal = Math.max(16, spec.cameraDist * distMult);
         camera.position.set(x + rearX * camDistVal, y + heightVal, z + rearZ * camDistVal);
         cleanChaseOffset.subVectors(camera.position, controls.target);
         hasCleanChaseOffset = true;
@@ -723,6 +774,116 @@ export default function GlobeCanvas({
      * Atomically shifts floating-origin coordinates back near (0,0) when the user travels >3.5km,
      * keeping float32 razor-sharp across the entire Earth with ZERO visual jump.
      */
+    // Live mission, speed camera, red-light SMS & radar pin state
+    let pinnedTarget: { x: number; z: number; label: string } | null = null;
+    const redLightCooldowns = new Map<string, number>();
+    const speedCamCooldowns = new Map<string, number>();
+    const busApproachedStops = new Set<string>();
+    const busMissedStops = new Set<string>();
+    let lastBusService: BusServiceType = busServiceTypeRef.current;
+    let activeBusStopId: string | null = null;
+    let busCompletedStops = 0;
+    let taxiPhase: 'pickup' | 'dropoff' = 'pickup';
+    let taxiTarget: { x: number; z: number; label: string } | null = null;
+    let taxiCompletedTrips = 0;
+    let lastMissionEmitMs = 0;
+    let lastMissionKey = '';
+    let lastMissionCheckMs = 0;
+    let cachedBusStopsWorld: ReturnType<typeof mapOverlays.getBusStopsWorld> = [];
+    let cachedSpeedCamsWorld: ReturnType<typeof mapOverlays.getSpeedCamerasWorld> = [];
+    let cachedRadarBusStops: RadarSnapshot['busStops'] = [];
+    let cachedRadarSpeedCams: RadarSnapshot['speedCameras'] = [];
+    let cachedRoadCountForLists = -1;
+    let cachedPlaceLabel = 'Main Road';
+    let lastActiveRadarTarget: RadarSnapshot['activeTarget'] = null;
+    let osrmRouteLatLon: [number, number][] = [];
+    let osrmRouteWorldPts: [number, number][] = [];
+    let osrmRouteAnchorLat = NaN;
+    let osrmRouteAnchorLon = NaN;
+    let osrmRouteDestKey = '';
+    let osrmFetchInFlight = false;
+    let osrmLastFetchMs = 0;
+    let osrmOffRouteSince: number | null = null;
+    let osrmAbortCtrl: AbortController | null = null;
+    let lastGeoNavMarkerKey = '';
+
+    const fetchOsrmRouteAsync = (
+      fromLat: number,
+      fromLon: number,
+      dest: GeoNavDestination,
+      destKey: string,
+      nowMs: number,
+    ) => {
+      if (osrmFetchInFlight || forceOfflineRef.current) return;
+      osrmFetchInFlight = true;
+      osrmLastFetchMs = nowMs;
+      osrmAbortCtrl?.abort();
+      const ctrl = new AbortController();
+      osrmAbortCtrl = ctrl;
+      const url = `https://router.project-osrm.org/route/v1/driving/${fromLon},${fromLat};${dest.lon},${dest.lat}?overview=simplified&geometries=geojson`;
+      void fetch(url, { signal: ctrl.signal })
+        .then((res) => {
+          if (!res.ok) throw new Error('osrm');
+          return res.json() as Promise<{
+            routes?: { geometry?: { coordinates?: [number, number][] } }[];
+          }>;
+        })
+        .then((data) => {
+          if (ctrl.signal.aborted || osrmRouteDestKey !== destKey) return;
+          const coords = data.routes?.[0]?.geometry?.coordinates;
+          if (coords && coords.length >= 2) {
+            osrmRouteLatLon = coords.map(([lo, la]) => [la, lo]);
+            osrmRouteAnchorLat = NaN;
+            osrmRouteAnchorLon = NaN;
+          }
+        })
+        .catch(() => {
+          // Offline / timeout — radar falls back gracefully to local A* or straight line
+        })
+        .finally(() => {
+          if (osrmAbortCtrl === ctrl) {
+            osrmFetchInFlight = false;
+          }
+        });
+    };
+
+    const pickRoadAnchorTarget = (fromX: number, fromZ: number, minDist: number, maxDist: number, label: string) => {
+      const roads = mapOverlays.getRoads();
+      const off = mapOverlays.getChunkOffset();
+      let best: { x: number; z: number; d: number } | null = null;
+      const startIdx = Math.floor(Math.random() * Math.max(1, roads.length));
+      for (let k = 0; k < roads.length; k++) {
+        const r = roads[(startIdx + k) % roads.length];
+        if (r.tier === 'footpath' || r.points.length === 0) continue;
+        const p = r.points[Math.floor(r.points.length * 0.5)];
+        const wx = p[0] + off.x;
+        const wz = p[1] + off.z;
+        const d = Math.hypot(wx - fromX, wz - fromZ);
+        if (d >= minDist && d <= maxDist) {
+          return { x: wx, z: wz, label };
+        }
+        if (d >= 60 && (!best || Math.abs(d - (minDist + maxDist) * 0.5) < Math.abs(best.d - (minDist + maxDist) * 0.5))) {
+          best = { x: wx, z: wz, d };
+        }
+      }
+      if (best) return { x: best.x, z: best.z, label };
+      const ang = Math.random() * Math.PI * 2;
+      const dist = 160 + Math.random() * 120;
+      return { x: fromX + Math.cos(ang) * dist, z: fromZ + Math.sin(ang) * dist, label };
+    };
+
+    const emitMissionIfChanged = (next: ActiveMissionSnapshot | null, force = false) => {
+      const now = performance.now();
+      const key = next
+        ? `${next.kind}:${next.serviceType ?? ''}:${next.phase}:${next.targetName}:${Math.round(next.distanceM / 5)}:${next.completedStops}`
+        : 'none';
+      if (!force && key === lastMissionKey && now - lastMissionEmitMs < 400) return;
+      if (!force && now - lastMissionEmitMs < 180) return;
+      lastMissionKey = key;
+      lastMissionEmitMs = now;
+      onMissionUpdateRef.current?.(next);
+    };
+
     const recenterFloatingOriginIfNeeded = (focusX: number, focusZ: number) => {
       if (Math.hypot(focusX, focusZ) < ORIGIN_REBASE_METERS) return;
       const newGeo = localMetersToLatLon(focusX, focusZ, streetAnchorLat, streetAnchorLon);
@@ -732,6 +893,14 @@ export default function GlobeCanvas({
       testCar.shiftOrigin(focusX, focusZ);
       vehicleDispatch.shiftOrigin(focusX, focusZ);
       mapOverlays.shiftOrigin(focusX, focusZ);
+      if (pinnedTarget) {
+        pinnedTarget.x -= focusX;
+        pinnedTarget.z -= focusZ;
+      }
+      if (taxiTarget) {
+        taxiTarget.x -= focusX;
+        taxiTarget.z -= focusZ;
+      }
       controls.target.x -= focusX;
       controls.target.z -= focusZ;
       camera.position.x -= focusX;
@@ -1136,14 +1305,15 @@ export default function GlobeCanvas({
           const curPlayerX = driveModeRef.current ? testCar.state.x : controls.target.x;
           const curPlayerZ = driveModeRef.current ? testCar.state.z : controls.target.z;
 
+          const simDelta = gamePausedRef.current ? 0 : delta;
           // Update live 3D overlays: traffic, signals, windmills, lighthouses, airports, sky aircraft
-          mapOverlays.update(delta, curPlayerX, curPlayerZ);
+          mapOverlays.update(simDelta, curPlayerX, curPlayerZ);
           const trafficColliders = mapOverlays.getTrafficColliders();
           const overlayRoads = mapOverlays.getRoads();
           const overlayOff = mapOverlays.getChunkOffset();
 
           const dispSnap = vehicleDispatch.update(
-            delta,
+            simDelta,
             null,
             overlayRoads,
             overlayOff.x,
@@ -1272,9 +1442,12 @@ export default function GlobeCanvas({
             }
 
             // Keep elevation = null so road driving physics stay strictly flat & level (zero tilt!)
+            const stepInp: DriveInputState = gamePausedRef.current
+              ? { forward: false, backward: false, left: false, right: false, brake: false, steerAnalog: 0 }
+              : effectiveInp;
             const move = testCar.step(
-              delta,
-              effectiveInp,
+              gamePausedRef.current ? 0 : delta,
+              stepInp,
               null,
               overlayRoads,
               overlayOff.x,
@@ -1283,11 +1456,404 @@ export default function GlobeCanvas({
               trafficColliders,
             );
             carSpeedKmh = move.speedKmh;
-            const throttling = effectiveInp.forward || effectiveInp.backward || Boolean(effectiveInp.climb);
+            const nowMs = performance.now();
+
+            // Throttle mission / camera / red-light checks to ~8 Hz instead of 60fps allocations (fixes lag!)
+            if (nowMs - lastMissionCheckMs >= 120) {
+              lastMissionCheckMs = nowMs;
+              const activeVehId = activeVehicleIdRef.current;
+              const isBus = BUS_VEHICLE_IDS.has(activeVehId);
+              const isTaxi = TAXI_VEHICLE_IDS.has(activeVehId);
+
+              if (cachedRoadCountForLists !== overlayRoads.length) {
+                cachedRoadCountForLists = overlayRoads.length;
+                cachedBusStopsWorld = mapOverlays.getBusStopsWorld();
+                cachedSpeedCamsWorld = mapOverlays.getSpeedCamerasWorld();
+                cachedRadarBusStops = cachedBusStopsWorld.map((b) => ({
+                  id: b.id,
+                  name: b.name,
+                  wx: b.x,
+                  wz: b.z,
+                  isMajor: b.isMajor,
+                }));
+                cachedRadarSpeedCams = cachedSpeedCamsWorld.map((c) => ({
+                  id: c.id,
+                  wx: c.x,
+                  wz: c.z,
+                  limitKmh: c.limitKmh,
+                }));
+              }
+              cachedPlaceLabel =
+                mapOverlays.findNearestRoadName(testCar.state.x, testCar.state.z) ||
+                activeLocalityName ||
+                'Main Road';
+
+              // 1. Red-Light Crossing SMS Alert (friendly info SMS — NO fine!)
+              if (spec.category !== 'air' && carSpeedKmh > 6) {
+                const signalStopsWorld = mapOverlays.getSignalStopsWorld();
+                const fwdX = -Math.sin(testCar.state.heading);
+                const fwdZ = -Math.cos(testCar.state.heading);
+                for (let i = 0; i < signalStopsWorld.length; i++) {
+                  const sig = signalStopsWorld[i];
+                  if (sig.color !== 'red') continue;
+                  const d = Math.hypot(testCar.state.x - sig.wx, testCar.state.z - sig.wz);
+                  if (d < 8.5) {
+                    const sigKey = `${Math.round(sig.wx / 10)}_${Math.round(sig.wz / 10)}`;
+                    const lastT = redLightCooldowns.get(sigKey) ?? 0;
+                    if (nowMs - lastT > 18000) {
+                      const dot = sig.approachX * fwdX + sig.approachZ * fwdZ;
+                      if (dot > 0.25) {
+                        redLightCooldowns.set(sigKey, nowMs);
+                        onPhoneMessageRef.current?.({
+                          sender: 'Traffic Info',
+                          title: 'Red Light Passed',
+                          body: `You crossed a red signal at ${sig.roadName || cachedPlaceLabel} (${Math.round(carSpeedKmh)} km/h). Drive safely — no fine applied.`,
+                          kind: 'signal',
+                        });
+                      }
+                    }
+                  }
+                }
+              }
+
+              // 2. Speed Camera SMS Alert (NO fine, NO speed limiter!)
+              if (spec.category !== 'air') {
+                for (let i = 0; i < cachedSpeedCamsWorld.length; i++) {
+                  const cam = cachedSpeedCamsWorld[i];
+                  const d = Math.hypot(testCar.state.x - cam.x, testCar.state.z - cam.z);
+                  if (d < 14 && carSpeedKmh > cam.limitKmh + 2) {
+                    const lastT = speedCamCooldowns.get(cam.id) ?? 0;
+                    if (nowMs - lastT > 20000) {
+                      speedCamCooldowns.set(cam.id, nowMs);
+                      onPhoneMessageRef.current?.({
+                        sender: 'Speed Camera',
+                        title: `${cam.limitKmh} km/h Camera Alert`,
+                        body: `Camera near ${cam.roadName || cachedPlaceLabel} recorded ${Math.round(carSpeedKmh)} km/h (limit ${cam.limitKmh} km/h). No fine / no speed limiter.`,
+                        kind: 'camera',
+                      });
+                    }
+                  }
+                }
+              }
+
+              // 3. Determine active mission target (Pin > Bus > Taxi)
+              let activeRadarTarget: RadarSnapshot['activeTarget'] = null;
+
+              const geoDest = geoNavDestinationRef.current;
+              if (geoDest) {
+                const isAirNav = spec.category === 'air';
+                const curGeoNow = localMetersToLatLon(
+                  testCar.state.x,
+                  testCar.state.z,
+                  streetAnchorLat,
+                  streetAnchorLon,
+                );
+                const [gx, gz] = latLonToLocalMeters(geoDest.lat, geoDest.lon, streetAnchorLat, streetAnchorLon);
+                const dGeo = Math.hypot(testCar.state.x - gx, testCar.state.z - gz);
+                const destKey = `${geoDest.lat.toFixed(5)},${geoDest.lon.toFixed(5)}`;
+
+                if (destKey !== lastGeoNavMarkerKey) {
+                  lastGeoNavMarkerKey = destKey;
+                  locationPin.setLatLon(geoDest.lat, geoDest.lon);
+                }
+
+                if (dGeo < (isAirNav ? 35 : 18)) {
+                  onPhoneMessageRef.current?.({
+                    sender: 'GPS Navigator',
+                    title: 'Destination Reached',
+                    body: `You arrived at ${geoDest.label}.`,
+                    kind: 'info',
+                  });
+                  osrmAbortCtrl?.abort();
+                  osrmRouteLatLon = [];
+                  osrmRouteWorldPts = [];
+                  osrmRouteDestKey = '';
+                  lastGeoNavMarkerKey = '';
+                  onArriveGeoNavRef.current?.();
+                  emitMissionIfChanged(null, true);
+                } else {
+                  if (isAirNav) {
+                    // Air vehicles always get a clean straight direct flight line
+                    osrmRouteWorldPts = [];
+                    osrmOffRouteSince = null;
+                  } else {
+                    if (osrmRouteDestKey !== destKey) {
+                      osrmRouteDestKey = destKey;
+                      osrmRouteLatLon = [];
+                      osrmRouteWorldPts = [];
+                      osrmOffRouteSince = null;
+                      fetchOsrmRouteAsync(curGeoNow.lat, curGeoNow.lon, geoDest, destKey, nowMs);
+                    } else if (osrmRouteLatLon.length >= 2) {
+                      // Recompute cached local-meter polyline only when floating origin shifts
+                      if (
+                        osrmRouteAnchorLat !== streetAnchorLat ||
+                        osrmRouteAnchorLon !== streetAnchorLon ||
+                        osrmRouteWorldPts.length !== osrmRouteLatLon.length
+                      ) {
+                        osrmRouteWorldPts = osrmRouteLatLon.map(([la, lo]) =>
+                          latLonToLocalMeters(la, lo, streetAnchorLat, streetAnchorLon),
+                        );
+                        osrmRouteAnchorLat = streetAnchorLat;
+                        osrmRouteAnchorLon = streetAnchorLon;
+                      }
+                      // Anti-jitter off-route detection (>85m sustained for >2.6s)
+                      let minOff = Infinity;
+                      for (let k = 0; k < osrmRouteWorldPts.length; k += Math.max(1, Math.floor(osrmRouteWorldPts.length / 80))) {
+                        const dd = Math.hypot(testCar.state.x - osrmRouteWorldPts[k][0], testCar.state.z - osrmRouteWorldPts[k][1]);
+                        if (dd < minOff) minOff = dd;
+                      }
+                      if (minOff > 85) {
+                        if (osrmOffRouteSince === null) {
+                          osrmOffRouteSince = nowMs;
+                        } else if (nowMs - osrmOffRouteSince > 2600 && nowMs - osrmLastFetchMs > 6000) {
+                          osrmOffRouteSince = null;
+                          fetchOsrmRouteAsync(curGeoNow.lat, curGeoNow.lon, geoDest, destKey, nowMs);
+                        }
+                      } else {
+                        osrmOffRouteSince = null;
+                      }
+                    } else if (nowMs - osrmLastFetchMs > 8000) {
+                      fetchOsrmRouteAsync(curGeoNow.lat, curGeoNow.lon, geoDest, destKey, nowMs);
+                    }
+                  }
+
+                  activeRadarTarget = {
+                    x: gx,
+                    z: gz,
+                    label: geoDest.label,
+                    kind: 'pin',
+                  };
+                  emitMissionIfChanged({
+                    kind: 'pin',
+                    targetName: geoDest.label,
+                    distanceM: Math.round(dGeo),
+                    phase: 'pinned',
+                    completedStops: 0,
+                    totalStops: 1,
+                  });
+                }
+              } else if (pinnedTarget) {
+                osrmRouteWorldPts = [];
+                if (osrmRouteDestKey) {
+                  osrmAbortCtrl?.abort();
+                  osrmRouteDestKey = '';
+                  osrmRouteLatLon = [];
+                  lastGeoNavMarkerKey = '';
+                }
+                const dPin = Math.hypot(testCar.state.x - pinnedTarget.x, testCar.state.z - pinnedTarget.z);
+                if (dPin < (spec.category === 'air' ? 28 : 16)) {
+                  onPhoneMessageRef.current?.({
+                    sender: 'GPS Navigator',
+                    title: 'Destination Reached',
+                    body: `You arrived at ${pinnedTarget.label}.`,
+                    kind: 'info',
+                  });
+                  pinnedTarget = null;
+                  emitMissionIfChanged(null, true);
+                } else {
+                  activeRadarTarget = {
+                    x: pinnedTarget.x,
+                    z: pinnedTarget.z,
+                    label: pinnedTarget.label,
+                    kind: 'pin',
+                  };
+                  emitMissionIfChanged({
+                    kind: 'pin',
+                    targetName: pinnedTarget.label,
+                    distanceM: Math.round(dPin),
+                    phase: 'pinned',
+                    completedStops: 0,
+                    totalStops: 1,
+                  });
+                }
+              } else if (isBus && cachedBusStopsWorld.length > 0) {
+                osrmRouteWorldPts = [];
+                if (osrmRouteDestKey) {
+                  osrmAbortCtrl?.abort();
+                  osrmRouteDestKey = '';
+                  osrmRouteLatLon = [];
+                  lastGeoNavMarkerKey = '';
+                }
+                if (lastBusService !== busServiceTypeRef.current) {
+                  lastBusService = busServiceTypeRef.current;
+                  activeBusStopId = null;
+                  busApproachedStops.clear();
+                  busMissedStops.clear();
+                }
+                const eligible = cachedBusStopsWorld.filter((st, idx) => {
+                  if (lastBusService === 'ordinary') return true;
+                  if (lastBusService === 'limited') return st.isMajor || idx % 2 === 0;
+                  return idx % 3 === 0 || idx === cachedBusStopsWorld.length - 1;
+                });
+                const stops = eligible.length > 0 ? eligible : cachedBusStopsWorld;
+                let targetStop = stops.find((st) => st.id === activeBusStopId) ?? null;
+                if (!targetStop) {
+                  let bestD = Infinity;
+                  for (const st of stops) {
+                    if (busMissedStops.has(st.id)) continue;
+                    const d = Math.hypot(testCar.state.x - st.x, testCar.state.z - st.z);
+                    if (d > 24 && d < bestD) {
+                      bestD = d;
+                      targetStop = st;
+                    }
+                  }
+                  if (!targetStop) {
+                    busMissedStops.clear();
+                    targetStop = stops[0];
+                  }
+                  activeBusStopId = targetStop.id;
+                }
+
+                const dStop = Math.hypot(testCar.state.x - targetStop.x, testCar.state.z - targetStop.z);
+                if (dStop < 26) busApproachedStops.add(targetStop.id);
+                if (dStop < 16 && carSpeedKmh < 4.5) {
+                  busCompletedStops += 1;
+                  busApproachedStops.delete(targetStop.id);
+                  const curIdx = stops.findIndex((st) => st.id === targetStop!.id);
+                  const nextStop = stops[(curIdx + 1) % stops.length];
+                  onPhoneMessageRef.current?.({
+                    sender: 'Bus Service',
+                    title: 'Stop Completed',
+                    body: `Stopped at ${targetStop.name} (${lastBusService.toUpperCase()}). Next stop: ${nextStop.name}.`,
+                    kind: 'bus',
+                  });
+                  activeBusStopId = nextStop.id;
+                  targetStop = nextStop;
+                } else if (busApproachedStops.has(targetStop.id) && dStop > 40) {
+                  busApproachedStops.delete(targetStop.id);
+                  busMissedStops.add(targetStop.id);
+                  const curIdx = stops.findIndex((st) => st.id === targetStop!.id);
+                  const nextStop = stops[(curIdx + 1) % stops.length];
+                  onPhoneMessageRef.current?.({
+                    sender: 'Bus Control',
+                    title: 'Stop Missed',
+                    body: `You passed ${targetStop.name} without stopping! Next stop: ${nextStop.name}.`,
+                    kind: 'bus',
+                  });
+                  activeBusStopId = nextStop.id;
+                  targetStop = nextStop;
+                }
+
+                activeRadarTarget = {
+                  x: targetStop.x,
+                  z: targetStop.z,
+                  label: targetStop.name,
+                  kind: 'bus',
+                };
+                emitMissionIfChanged({
+                  kind: 'bus',
+                  serviceType: lastBusService,
+                  targetName: targetStop.name,
+                  distanceM: Math.round(Math.hypot(testCar.state.x - targetStop.x, testCar.state.z - targetStop.z)),
+                  phase: 'stop',
+                  completedStops: busCompletedStops,
+                  totalStops: stops.length,
+                });
+              } else if (isTaxi) {
+                if (!taxiTarget) {
+                  taxiPhase = 'pickup';
+                  taxiTarget = pickRoadAnchorTarget(
+                    testCar.state.x,
+                    testCar.state.z,
+                    110,
+                    290,
+                    'Pickup Point',
+                  );
+                }
+                const dTaxi = Math.hypot(testCar.state.x - taxiTarget.x, testCar.state.z - taxiTarget.z);
+                if (dTaxi < 16 && carSpeedKmh < 4.5) {
+                  if (taxiPhase === 'pickup') {
+                    taxiPhase = 'dropoff';
+                    taxiTarget = pickRoadAnchorTarget(
+                      testCar.state.x,
+                      testCar.state.z,
+                      140,
+                      340,
+                      'Drop-off Point',
+                    );
+                    onPhoneMessageRef.current?.({
+                      sender: 'Taxi Dispatch',
+                      title: 'Pickup Confirmed',
+                      body: `Proceed to the marked Drop-off Point (${Math.round(Math.hypot(taxiTarget.x - testCar.state.x, taxiTarget.z - testCar.state.z))}m).`,
+                      kind: 'taxi',
+                    });
+                  } else {
+                    taxiCompletedTrips += 1;
+                    taxiPhase = 'pickup';
+                    taxiTarget = pickRoadAnchorTarget(
+                      testCar.state.x,
+                      testCar.state.z,
+                      110,
+                      290,
+                      'Pickup Point',
+                    );
+                    onPhoneMessageRef.current?.({
+                      sender: 'Taxi Dispatch',
+                      title: 'Trip Complete',
+                      body: `Trip #${taxiCompletedTrips} done! Next Pickup Point marked on radar.`,
+                      kind: 'taxi',
+                    });
+                  }
+                }
+                activeRadarTarget = {
+                  x: taxiTarget.x,
+                  z: taxiTarget.z,
+                  label: taxiTarget.label,
+                  kind: 'taxi',
+                };
+                emitMissionIfChanged({
+                  kind: 'taxi',
+                  targetName: taxiTarget.label,
+                  distanceM: Math.round(Math.hypot(testCar.state.x - taxiTarget.x, testCar.state.z - taxiTarget.z)),
+                  phase: taxiPhase,
+                  completedStops: taxiCompletedTrips,
+                  totalStops: 0,
+                });
+              } else {
+                emitMissionIfChanged(null);
+              }
+
+              lastActiveRadarTarget = activeRadarTarget;
+              if (activeRadarTarget) {
+                mapOverlays.setPinkArrowTarget({
+                  x: activeRadarTarget.x,
+                  z: activeRadarTarget.z,
+                  label: activeRadarTarget.label,
+                });
+              } else {
+                mapOverlays.setPinkArrowTarget(null);
+              }
+            }
+
+            // Lightweight live circular radar snapshot update (zero per-frame array allocations!)
+            if (radarRef) {
+              const snap = radarRef.current;
+              snap.active = true;
+              snap.playerX = testCar.state.x;
+              snap.playerZ = testCar.state.z;
+              snap.heading = testCar.state.heading;
+              snap.speedMps = testCar.state.speedMps;
+              snap.speedKmh = carSpeedKmh;
+              snap.isAir = spec.category === 'air';
+              snap.altitudeM = Math.round(testCar.state.altitudeAboveGround);
+              snap.roads = overlayRoads;
+              snap.offsetX = overlayOff.x;
+              snap.offsetZ = overlayOff.z;
+              snap.busStops = cachedRadarBusStops;
+              snap.speedCameras = cachedRadarSpeedCams;
+              snap.activeTarget = lastActiveRadarTarget;
+              snap.routeWorldPts = osrmRouteWorldPts.length >= 2 && !snap.isAir ? osrmRouteWorldPts : undefined;
+            }
+
+            const throttling =
+              !gamePausedRef.current &&
+              (effectiveInp.forward || effectiveInp.backward || Boolean(effectiveInp.climb));
             vehicleAudio.updateEngine(
-              spec.category === 'air'
-                ? Math.max(Math.abs(testCar.state.speedMps), testCar.state.altitudeAboveGround > 0.5 ? 12 : 0)
-                : testCar.state.speedMps,
+              gamePausedRef.current
+                ? 0
+                : spec.category === 'air'
+                  ? Math.max(Math.abs(testCar.state.speedMps), testCar.state.altitudeAboveGround > 0.5 ? 12 : 0)
+                  : testCar.state.speedMps,
               spec.maxForwardSpeed,
               spec.engineBaseHz,
               throttling,
@@ -1328,8 +1894,9 @@ export default function GlobeCanvas({
               } else {
                 controls.minDistance = STREET_MIN_DIST;
                 const lookAhead = camMode === 'wide' ? 3.2 : 0;
+                const targetLift = camera.aspect > 1.25 ? 0.55 : 1.35;
                 nextTargetX = testCar.state.x + fwdX * lookAhead;
-                nextTargetY = testCar.state.y + 1.45;
+                nextTargetY = testCar.state.y + targetLift;
                 nextTargetZ = testCar.state.z + fwdZ * lookAhead;
               }
 
@@ -1728,8 +2295,45 @@ export default function GlobeCanvas({
       }
     };
 
+    let pickDownX = 0;
+    let pickDownY = 0;
+    let pickDownActive = false;
+    const onPickPointerDown = (e: PointerEvent) => {
+      if (!globePickModeRef.current) return;
+      pickDownActive = true;
+      pickDownX = e.clientX;
+      pickDownY = e.clientY;
+    };
+    const onPickPointerUp = (e: PointerEvent) => {
+      if (!pickDownActive || !globePickModeRef.current) {
+        pickDownActive = false;
+        return;
+      }
+      pickDownActive = false;
+      if (Math.hypot(e.clientX - pickDownX, e.clientY - pickDownY) > 10) return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      _ndc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      _ndc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      _raycaster.setFromCamera(_ndc, camera);
+      if (viewMode === 'street') {
+        const hit = _raycaster.ray.intersectPlane(_groundPlane, _hitPoint);
+        if (hit) {
+          const geo = localMetersToLatLon(hit.x, hit.z, streetAnchorLat, streetAnchorLon);
+          onGlobePickLocationRef.current?.(geo.lat, geo.lon);
+        }
+        return;
+      }
+      const hit = _raycaster.ray.intersectSphere(_globeSphere, _hitPoint);
+      if (hit) {
+        const geo = vector3ToLatLon(hit);
+        onGlobePickLocationRef.current?.(geo.lat, geo.lon);
+      }
+    };
+
     renderer.domElement.addEventListener('pointermove', onPointerMove);
     renderer.domElement.addEventListener('pointerleave', onPointerLeave);
+    renderer.domElement.addEventListener('pointerdown', onPickPointerDown);
+    renderer.domElement.addEventListener('pointerup', onPickPointerUp);
     renderer.domElement.addEventListener('dblclick', onDoubleClick);
 
     const onContextLost = (e: Event) => {
@@ -1745,16 +2349,38 @@ export default function GlobeCanvas({
     renderer.domElement.addEventListener('webglcontextlost', onContextLost);
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
 
+    let lastWasLandscape = (container.clientWidth || window.innerWidth) > (container.clientHeight || window.innerHeight);
+    let orientationTimer = 0;
     const onResize = () => {
       if (!container) return;
       const w = container.clientWidth || window.innerWidth;
       const h = container.clientHeight || window.innerHeight;
-      camera.aspect = w / h;
+      if (w < 10 || h < 10) return;
+      const aspect = w / h;
+      const isLandscape = aspect > 1.2;
+      camera.aspect = aspect;
+      // Slightly wider/balanced vertical framing in short landscape viewports so vehicle is NEVER cut off!
+      camera.fov = isLandscape ? 54 : 46;
       camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
+      renderer.setSize(w, h, false);
+      renderer.domElement.style.width = '100%';
+      renderer.domElement.style.height = '100%';
+      if (isLandscape !== lastWasLandscape) {
+        lastWasLandscape = isLandscape;
+        if (viewMode === 'street' && driveModeRef.current && followCarRef.current) {
+          focusChaseCameraOnCar(true);
+        }
+      }
       requestRender();
     };
+    const onOrientationChange = () => {
+      window.clearTimeout(orientationTimer);
+      onResize();
+      orientationTimer = window.setTimeout(onResize, 180);
+    };
     window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onOrientationChange);
+    window.visualViewport?.addEventListener('resize', onResize);
 
     engineRef.current = {
       setLayer: (next: OsmLayerConfig) => {
@@ -1852,6 +2478,14 @@ export default function GlobeCanvas({
       setAudioMuted: (m: boolean) => {
         vehicleAudio.setMuted(m);
       },
+      setGamePaused: (p: boolean) => {
+        vehicleAudio.setPaused(p);
+        if (p) {
+          vehicleAudio.suspendNow();
+        } else {
+          requestRender();
+        }
+      },
       honkHorn: () => {
         if (viewMode === 'street' && driveModeRef.current) {
           vehicleAudio.playHorn(testCar.getVehicleSpec().hornKind, hornToneRef.current);
@@ -1926,6 +2560,31 @@ export default function GlobeCanvas({
           mapOverlays.clearAndReload(geo.lat, geo.lon, forceOfflineRef.current, focusX, focusZ);
         }
         pushAppLog('info', 'system', 'Refreshed map tiles view');
+        requestRender();
+      },
+      setPinnedDestination: (wx: number, wz: number) => {
+        const roadName = mapOverlays.findNearestRoadName(wx, wz);
+        pinnedTarget = { x: wx, z: wz, label: roadName || 'Pinned Destination' };
+        mapOverlays.setPinkArrowTarget({ x: wx, z: wz, label: pinnedTarget.label });
+        emitMissionIfChanged(
+          {
+            kind: 'pin',
+            targetName: pinnedTarget.label,
+            distanceM: Math.round(Math.hypot(testCar.state.x - wx, testCar.state.z - wz)),
+            phase: 'pinned',
+            completedStops: 0,
+            totalStops: 1,
+          },
+          true,
+        );
+        requestRender();
+      },
+      clearPinnedDestination: () => {
+        pinnedTarget = null;
+        if (!BUS_VEHICLE_IDS.has(activeVehicleIdRef.current) && !TAXI_VEHICLE_IDS.has(activeVehicleIdRef.current)) {
+          mapOverlays.setPinkArrowTarget(null);
+          emitMissionIfChanged(null, true);
+        }
         requestRender();
       },
       startFlyTo: (target: FlyToTarget) => {
@@ -2033,14 +2692,20 @@ export default function GlobeCanvas({
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
 
+      window.clearTimeout(orientationTimer);
       window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onOrientationChange);
+      window.visualViewport?.removeEventListener('resize', onResize);
       controls.removeEventListener('start', onControlStart);
       controls.removeEventListener('end', onControlEnd);
       controls.removeEventListener('change', onControlChange);
       renderer.domElement.removeEventListener('wheel', onWheel, { capture: true });
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerleave', onPointerLeave);
+      renderer.domElement.removeEventListener('pointerdown', onPickPointerDown);
+      renderer.domElement.removeEventListener('pointerup', onPickPointerUp);
       renderer.domElement.removeEventListener('dblclick', onDoubleClick);
+      osrmAbortCtrl?.abort();
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
 
@@ -2128,6 +2793,10 @@ export default function GlobeCanvas({
   }, [audioMuted]);
 
   useEffect(() => {
+    engineRef.current?.setGamePaused(gamePaused);
+  }, [gamePaused]);
+
+  useEffect(() => {
     if (hornNonce > 0) engineRef.current?.honkHorn();
   }, [hornNonce]);
 
@@ -2180,6 +2849,15 @@ export default function GlobeCanvas({
   useEffect(() => {
     if (refreshSpotNonce > 0) engineRef.current?.refreshCurrentSpot();
   }, [refreshSpotNonce]);
+
+  useEffect(() => {
+    if (!pinCommand) return;
+    if (pinCommand.action === 'pin') {
+      engineRef.current?.setPinnedDestination(pinCommand.wx, pinCommand.wz);
+    } else {
+      engineRef.current?.clearPinnedDestination();
+    }
+  }, [pinCommand]);
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#060913]">

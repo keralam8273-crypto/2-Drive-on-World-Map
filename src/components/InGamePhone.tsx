@@ -76,6 +76,7 @@ import {
   SubdivisionSearchResult,
 } from '../street/regionHierarchy';
 import { COUNTRY_ZONE_LABELS } from '../street/regionProfile';
+import type { GeoNavDestination, PhoneSmsMessage } from '../street/missionTypes';
 import { GraphicsQuality } from '../street/streetWorldBuilder';
 import { VehicleDispatchSnapshot } from '../street/vehicleDispatch';
 import {
@@ -182,6 +183,12 @@ interface InGamePhoneProps {
   sensorAlert?: string | null;
   isCurrentStreetLoaded: boolean;
   viewMode: 'orbital' | 'street';
+  phoneMessages?: PhoneSmsMessage[];
+  onClearPhoneMessages?: () => void;
+  gamePaused?: boolean;
+  onTogglePause?: () => void;
+  onQuitGame?: () => void;
+  onNavigateToGeo?: (dest: GeoNavDestination) => void;
 }
 
 interface LiveWeatherState {
@@ -753,6 +760,12 @@ export default function InGamePhone({
   sensorAlert,
   isCurrentStreetLoaded,
   viewMode,
+  phoneMessages = [],
+  onClearPhoneMessages,
+  gamePaused = false,
+  onTogglePause,
+  onQuitGame,
+  onNavigateToGeo,
 }: InGamePhoneProps) {
   const [activeApp, setActiveApp] = useState<PhoneAppId>(initialApp);
   const [nowTime, setNowTime] = useState<Date>(() => new Date());
@@ -1669,6 +1682,57 @@ export default function InGamePhone({
                 </div>
               )}
 
+              {/* Live Alerts Inbox: Speed Cameras, Red Lights, Bus Stop Missed, Taxi Trips (NO fines!) */}
+              {phoneMessages.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400 px-0.5">
+                    <span>Alerts &amp; Trips ({phoneMessages.length})</span>
+                    {onClearPhoneMessages && (
+                      <button
+                        type="button"
+                        onClick={onClearPhoneMessages}
+                        className="text-sky-300 hover:underline flex items-center gap-1"
+                      >
+                        <Trash2 className="h-3 w-3" aria-hidden="true" />
+                        <span>Clear</span>
+                      </button>
+                    )}
+                  </div>
+                  {phoneMessages.map((msg) => {
+                    const accent =
+                      msg.kind === 'camera'
+                        ? 'border-amber-400/50 bg-amber-950/40'
+                        : msg.kind === 'signal'
+                          ? 'border-red-400/50 bg-red-950/40'
+                          : msg.kind === 'bus'
+                            ? 'border-sky-400/45 bg-[#0c1a2e]'
+                            : msg.kind === 'taxi'
+                              ? 'border-yellow-400/45 bg-[#201b0a]'
+                              : 'border-emerald-400/40 bg-[#0b1f1c]';
+                    const senderCls =
+                      msg.kind === 'camera'
+                        ? 'text-amber-300'
+                        : msg.kind === 'signal'
+                          ? 'text-red-300'
+                          : msg.kind === 'bus'
+                            ? 'text-sky-300'
+                            : msg.kind === 'taxi'
+                              ? 'text-yellow-300'
+                              : 'text-emerald-300';
+                    return (
+                      <div key={msg.id} className={`rounded-2xl border p-3 space-y-1 ${accent}`}>
+                        <div className={`flex items-center justify-between text-[10px] font-semibold ${senderCls}`}>
+                          <span>{msg.sender}</span>
+                          <span className="font-mono-tabular text-slate-400">{msg.timeLabel}</span>
+                        </div>
+                        <div className="text-xs font-bold text-white">{msg.title}</div>
+                        <div className="text-[11px] text-slate-200 leading-snug">{msg.body}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
               <div className="rounded-2xl border border-white/10 bg-[#0d1527] p-3 text-[11px] text-slate-300 space-y-1">
                 <div className="font-semibold text-white">Auto-Drive Control</div>
                 <p>
@@ -2389,6 +2453,24 @@ export default function InGamePhone({
                               Save
                             </button>
                           )}
+                          {onNavigateToGeo && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onNavigateToGeo({
+                                  lat: item.lat,
+                                  lon: item.lon,
+                                  label: item.localLabel ? `${item.name} · ${item.localLabel}` : item.name,
+                                });
+                                onClose();
+                              }}
+                              title="Set as active GPS navigation destination"
+                              className="h-8 px-2 rounded-lg bg-[#ff2ea6] text-[10px] font-bold text-white hover:bg-pink-500 flex items-center gap-1"
+                            >
+                              <Navigation className="h-3 w-3" aria-hidden="true" />
+                              <span>Navigate</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => jumpImmediately(item)}
@@ -2856,6 +2938,46 @@ export default function InGamePhone({
           {/* SETTINGS & DIAGNOSTIC LOGS APP */}
           {activeApp === 'settings' && (
             <div className="space-y-3">
+              {/* Game Session Control: Pause / Resume / Continue / Quit Game */}
+              {driveMode && (onTogglePause || onQuitGame) && (
+                <div className="rounded-xl border border-sky-400/35 bg-[#0c1a2e] p-3 space-y-2">
+                  <div className="text-xs font-semibold text-white">Game Menu</div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {onTogglePause && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onTogglePause();
+                          if (gamePaused) onClose();
+                        }}
+                        className="h-9 rounded-lg bg-emerald-500 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+                      >
+                        {gamePaused ? 'Resume' : 'Pause'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (gamePaused && onTogglePause) onTogglePause();
+                        onClose();
+                      }}
+                      className="h-9 rounded-lg border border-sky-400/45 bg-sky-500/20 text-xs font-semibold text-sky-200 hover:bg-sky-500/30"
+                    >
+                      Continue
+                    </button>
+                  </div>
+                  {onQuitGame && (
+                    <button
+                      type="button"
+                      onClick={onQuitGame}
+                      className="w-full h-9 rounded-lg border border-red-400/50 bg-red-950/60 text-xs font-semibold text-red-200 hover:bg-red-900/70"
+                    >
+                      Quit Game (Stop Sound &amp; Exit)
+                    </button>
+                  )}
+                </div>
+              )}
+
               {/* Quality */}
               <div className="rounded-xl border border-white/10 bg-[#0d1527] p-3 space-y-2">
                 <div className="text-xs font-medium text-slate-200 flex items-center gap-1.5">

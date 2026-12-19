@@ -23,6 +23,15 @@ import {
 } from './street/offlineCache';
 import { estimateRegionDownload, RegionScopeLevel } from './street/regionHierarchy';
 import { classifyRegion } from './street/regionProfile';
+import {
+  ActiveMissionSnapshot,
+  BusServiceType,
+  createEmptyRadarSnapshot,
+  GeoNavDestination,
+  PhoneSmsKind,
+  PhoneSmsMessage,
+  RadarSnapshot,
+} from './street/missionTypes';
 import { GraphicsQuality } from './street/streetWorldBuilder';
 import { DriveInputState } from './street/testCar';
 import {
@@ -84,6 +93,18 @@ export default function App() {
   const [craneNonce, setCraneNonce] = useState(0);
   const [enterVehicleNonce, setEnterVehicleNonce] = useState(0);
   const [dispatchRequest, setDispatchRequest] = useState<{ vehicleId: VehicleId; nonce: number } | null>(null);
+  const [gamePaused, setGamePaused] = useState(false);
+  const [busServiceType, setBusServiceType] = useState<BusServiceType>('ordinary');
+  const [activeMission, setActiveMission] = useState<ActiveMissionSnapshot | null>(null);
+  const [phoneMessages, setPhoneMessages] = useState<PhoneSmsMessage[]>([]);
+  const [unreadSmsCount, setUnreadSmsCount] = useState(0);
+  const [pinCommand, setPinCommand] = useState<
+    { action: 'pin'; wx: number; wz: number; nonce: number } | { action: 'clear'; nonce: number } | null
+  >(null);
+  const [geoNavDestination, setGeoNavDestination] = useState<GeoNavDestination | null>(null);
+  const [worldNavOpen, setWorldNavOpen] = useState(false);
+  const [globePickMode, setGlobePickMode] = useState(false);
+  const radarRef = useRef<RadarSnapshot>(createEmptyRadarSnapshot());
   const driveInputRef = useRef<DriveInputState>({
     forward: false,
     backward: false,
@@ -93,6 +114,8 @@ export default function App() {
     steerAnalog: 0,
     climb: false,
     descend: false,
+    strafeLeft: false,
+    strafeRight: false,
   });
 
   const [flyTo, setFlyTo] = useState<FlyToTarget | null>(null);
@@ -188,7 +211,110 @@ export default function App() {
     driveInputRef.current.steerAnalog = 0;
     driveInputRef.current.climb = false;
     driveInputRef.current.descend = false;
+    driveInputRef.current.strafeLeft = false;
+    driveInputRef.current.strafeRight = false;
   }, []);
+
+  const handlePhoneMessage = useCallback(
+    (msg: { sender: string; title: string; body: string; kind: PhoneSmsKind }) => {
+      const now = new Date();
+      const timeLabel = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const entry: PhoneSmsMessage = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        sender: msg.sender,
+        title: msg.title,
+        body: msg.body,
+        kind: msg.kind,
+        timeLabel,
+      };
+      setPhoneMessages((prev) => [entry, ...prev].slice(0, 28));
+      setUnreadSmsCount((c) => Math.min(99, c + 1));
+    },
+    [],
+  );
+
+  const handleClearPhoneMessages = useCallback(() => {
+    setPhoneMessages([]);
+    setUnreadSmsCount(0);
+  }, []);
+
+  const handleMarkMessagesRead = useCallback(() => {
+    setUnreadSmsCount(0);
+  }, []);
+
+  const handlePinDestination = useCallback((wx: number, wz: number) => {
+    setGeoNavDestination(null);
+    setPinCommand((prev) => ({ action: 'pin', wx, wz, nonce: (prev?.nonce ?? 0) + 1 }));
+    setDriveWakeNonce((n) => n + 1);
+  }, []);
+
+  const handleClearDestination = useCallback(() => {
+    setGeoNavDestination(null);
+    setPinCommand((prev) => ({ action: 'clear', nonce: (prev?.nonce ?? 0) + 1 }));
+    setDriveWakeNonce((n) => n + 1);
+  }, []);
+
+  const handleNavigateToGeo = useCallback(
+    (dest: GeoNavDestination) => {
+      setGeoNavDestination(dest);
+      setGlobePickMode(false);
+      setWorldNavOpen(false);
+      setPhoneOpen(false);
+      setPinnedLabel(dest.label);
+      setDriveMode(true);
+      setDriveWakeNonce((n) => n + 1);
+    },
+    [],
+  );
+
+  const handleArriveGeoNav = useCallback(() => {
+    setGeoNavDestination(null);
+    setPinnedLabel(null);
+  }, []);
+
+  const handleStartGlobePick = useCallback(() => {
+    resetDriveInputs();
+    setWorldNavOpen(false);
+    setPhoneOpen(false);
+    setGlobePickMode(true);
+    setDriveMode(false);
+    setZoomCommand((prev) => ({ delta: 3.6, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, [resetDriveInputs]);
+
+  const handleCancelGlobePick = useCallback(() => {
+    setGlobePickMode(false);
+  }, []);
+
+  const handleGlobePickLocation = useCallback(
+    (lat: number, lon: number) => {
+      const label = `Pin ${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+      setGeoNavDestination({ lat, lon, label });
+      setPinnedLabel(label);
+      setGlobePickMode(false);
+      setDriveMode(true);
+      setDriveWakeNonce((n) => n + 1);
+    },
+    [],
+  );
+
+  const handleTogglePause = useCallback(() => {
+    resetDriveInputs();
+    setGamePaused((p) => !p);
+  }, [resetDriveInputs]);
+
+  const handleQuitGame = useCallback(() => {
+    resetDriveInputs();
+    setAutoDriveEnabled(false);
+    setGamePaused(false);
+    setPhoneOpen(false);
+    setWorldNavOpen(false);
+    setGlobePickMode(false);
+    setGeoNavDestination(null);
+    setActiveMission(null);
+    setPinCommand((prev) => ({ action: 'clear', nonce: (prev?.nonce ?? 0) + 1 }));
+    setDriveMode(false);
+    setZoomCommand((prev) => ({ delta: 4.2, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, [resetDriveInputs]);
 
   const handleSetDriveInput = useCallback((key: keyof DriveInputState, active: boolean) => {
     if (key === 'steerAnalog') return;
@@ -265,6 +391,7 @@ export default function App() {
   const handleExitDriveMode = useCallback(() => {
     resetDriveInputs();
     setAutoDriveEnabled(false);
+    setGamePaused(false);
     setPhoneOpen(false);
     setDriveMode(false);
   }, [resetDriveInputs]);
@@ -539,7 +666,7 @@ export default function App() {
     bgDownloads.find((j) => j.status === 'downloading') ?? bgDownloads[0] ?? null;
 
   return (
-    <main className="relative w-full h-[100dvh] overflow-hidden bg-[#060913]">
+    <main className="fixed inset-0 w-full h-[100dvh] overflow-hidden bg-[#060913]">
       <GlobeCanvas
         layer={activeLayer}
         showGraticule={showGraticule}
@@ -571,6 +698,16 @@ export default function App() {
         resetNonce={resetNonce}
         cacheClearNonce={cacheClearNonce}
         refreshSpotNonce={refreshSpotNonce}
+        gamePaused={gamePaused}
+        busServiceType={busServiceType}
+        radarRef={radarRef}
+        pinCommand={pinCommand}
+        geoNavDestination={geoNavDestination}
+        onArriveGeoNav={handleArriveGeoNav}
+        globePickMode={globePickMode}
+        onGlobePickLocation={handleGlobePickLocation}
+        onPhoneMessage={handlePhoneMessage}
+        onMissionUpdate={setActiveMission}
         onTelemetry={setTelemetry}
       />
 
@@ -633,6 +770,26 @@ export default function App() {
         onExportRegionBundle={handleExportRegionBundle}
         telemetry={telemetry}
         pinnedLabel={pinnedLabel}
+        radarRef={radarRef}
+        busServiceType={busServiceType}
+        onChangeBusServiceType={setBusServiceType}
+        activeMission={activeMission}
+        onPinDestination={handlePinDestination}
+        onClearDestination={handleClearDestination}
+        phoneMessages={phoneMessages}
+        unreadSmsCount={unreadSmsCount}
+        onClearPhoneMessages={handleClearPhoneMessages}
+        onMarkMessagesRead={handleMarkMessagesRead}
+        gamePaused={gamePaused}
+        onTogglePause={handleTogglePause}
+        onQuitGame={handleQuitGame}
+        geoNavDestination={geoNavDestination}
+        worldNavOpen={worldNavOpen}
+        onSetWorldNavOpen={setWorldNavOpen}
+        globePickMode={globePickMode}
+        onStartGlobePick={handleStartGlobePick}
+        onCancelGlobePick={handleCancelGlobePick}
+        onNavigateToGeo={handleNavigateToGeo}
       />
     </main>
   );

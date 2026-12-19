@@ -29,6 +29,30 @@ export interface PlaceBoardInfo {
   lon: number;
 }
 
+export interface SpeedCameraDef {
+  id: string;
+  x: number;
+  z: number;
+  limitKmh: number;
+  roadName: string;
+}
+
+export interface BusStopDef {
+  id: string;
+  name: string;
+  x: number;
+  z: number;
+  roadName: string;
+  isMajor: boolean;
+  yaw: number;
+}
+
+export interface PinkArrowTarget {
+  x: number;
+  z: number;
+  label?: string;
+}
+
 interface TrafficLightVisual {
   phase: 'A' | 'B';
   redMat: THREE.MeshStandardMaterial;
@@ -65,6 +89,8 @@ interface AmbientVehicle {
   halfWidth: number;
   halfLength: number;
   wheels: THREE.Object3D[];
+  busPauseTimer?: number;
+  lastStopId?: string;
 }
 
 interface SkyCraft {
@@ -172,6 +198,9 @@ export class LiveMapOverlays {
   private skyGroup = new THREE.Group();
   private landmarkAnimGroup = new THREE.Group();
   private terrainGroup = new THREE.Group();
+  private pinkArrowGroup = new THREE.Group();
+  private pinkArrowMesh: THREE.Group | null = null;
+  private pinkArrowTarget: PinkArrowTarget | null = null;
 
   private anchorLat = 10.5424;
   private anchorLon = 76.0278;
@@ -184,6 +213,8 @@ export class LiveMapOverlays {
   private activeCellKey = '';
   private activeData: StreetWorldData | null = null;
   private activeRoads: StreetRoad[] = [];
+  private speedCameras: SpeedCameraDef[] = [];
+  private busStops: BusStopDef[] = [];
   private stageLabel = 'Idle';
   private elevationSource: 'terrarium' | 'procedural' | null = null;
   private drivingSideOverride: 'auto' | 'left' | 'right' = 'auto';
@@ -207,6 +238,7 @@ export class LiveMapOverlays {
   constructor(onDataUpdated: () => void) {
     this.onDataUpdated = onDataUpdated;
     this.group.name = 'LiveMapOverlaysRoot';
+    this.initPinkArrowBeacon();
     this.group.add(
       this.terrainGroup,
       this.contentGroup,
@@ -216,8 +248,90 @@ export class LiveMapOverlays {
       this.trafficGroup,
       this.landmarkAnimGroup,
       this.skyGroup,
+      this.pinkArrowGroup,
     );
     this.buildAmbientSkyTraffic(0, 0);
+  }
+
+  private initPinkArrowBeacon(): void {
+    const root = new THREE.Group();
+    const pinkMat = new THREE.MeshStandardMaterial({
+      color: 0xff2e97,
+      emissive: 0xec4899,
+      emissiveIntensity: 1.45,
+      roughness: 0.25,
+      metalness: 0.15,
+    });
+    // Inverted GTA Vice City-style floating chevron arrow pointing straight down
+    const cone = new THREE.Mesh(new THREE.ConeGeometry(2.1, 4.2, 4), pinkMat);
+    cone.rotation.x = Math.PI;
+    cone.position.y = 7.5;
+    root.add(cone);
+
+    const shaft = new THREE.Mesh(new THREE.BoxGeometry(1.15, 3.4, 1.15), pinkMat);
+    shaft.position.y = 11.1;
+    root.add(shaft);
+
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(2.6, 3.8, 32).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({
+        color: 0xff2e97,
+        transparent: true,
+        opacity: 0.72,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    ring.position.y = 0.25;
+    root.add(ring);
+
+    root.visible = false;
+    this.pinkArrowMesh = root;
+    this.pinkArrowGroup.add(root);
+  }
+
+  public setPinkArrowTarget(target: PinkArrowTarget | null): void {
+    this.pinkArrowTarget = target;
+    if (!this.pinkArrowMesh) return;
+    if (!target) {
+      this.pinkArrowMesh.visible = false;
+      return;
+    }
+    this.pinkArrowMesh.visible = true;
+    this.pinkArrowMesh.position.set(target.x, 0, target.z);
+  }
+
+  public getPinkArrowTarget(): PinkArrowTarget | null {
+    return this.pinkArrowTarget;
+  }
+
+  public getSpeedCamerasWorld(): SpeedCameraDef[] {
+    return this.speedCameras.map((c) => ({
+      ...c,
+      x: c.x + this.chunkOffsetX,
+      z: c.z + this.chunkOffsetZ,
+    }));
+  }
+
+  public getBusStopsWorld(): BusStopDef[] {
+    return this.busStops.map((b) => ({
+      ...b,
+      x: b.x + this.chunkOffsetX,
+      z: b.z + this.chunkOffsetZ,
+    }));
+  }
+
+  public getSignalStopsWorld(): (TrafficSignalStop & { wx: number; wz: number; color: SignalLightColor })[] {
+    return this.signalStops.map((s) => ({
+      ...s,
+      wx: s.x + this.chunkOffsetX,
+      wz: s.z + this.chunkOffsetZ,
+      color: getSignalStateForPhase(this.elapsedSec, s.phase),
+    }));
+  }
+
+  public getElapsedSec(): number {
+    return this.elapsedSec;
   }
 
   public setDrivingSide(side: 'auto' | 'left' | 'right'): void {
@@ -518,40 +632,40 @@ export class LiveMapOverlays {
       return;
     }
 
-    // 2. STAGE 0 (INSTANT, 0ms!): Show Grass, Trees & Fallback calculated world immediately
-    // so the player ALWAYS sees lush greenery, roads & moving cars right from Frame 0!
-    const fallbackWorld = generateProceduralStreetWorld(lat, lon, WORLD_DATA_RADIUS_M, region, syncElev);
+    // 2. STAGE 0 (INSTANT, 0ms!): Show Grass & Trees immediately over the REAL map tile —
+    // NEVER plaster fake square procedural grid roads across real curved highways!
     this.dataCenterLat = lat;
     this.dataCenterLon = lon;
     this.hasLoadedData = true;
     this.recomputeChunkOffset();
-    this.stageLabel = 'Trees, grass & local traffic';
-    this.applyRoadsStage(fallbackWorld.roads, region, [], playerX, playerZ, fallbackWorld.railways);
-    this.buildTreesAndGrass(lat, lon, fallbackWorld.roads, [], region);
+    this.stageLabel = 'Trees & real map tiles';
+    this.applyRoadsStage([], region, [], playerX, playerZ, []);
+    this.buildTreesAndGrass(lat, lon, [], [], region);
     this.onDataUpdated();
 
     if (forceOffline || typeof navigator === 'undefined' || !navigator.onLine) {
       this.activeCellKey = cellKey;
       this.loadingCellKey = '';
-      this.stageLabel = 'Offline calculated world';
-      this.applyStreetData(lat, lon, fallbackWorld, syncElev, region, playerX, playerZ);
+      this.stageLabel = 'Offline map ready';
       return;
     }
 
     let gotFastRoads = false;
     let gotFullOsm = false;
+    let fastRoadsRef: StreetRoad[] = [];
 
-    // 3. STAGE 1 (FAST ROAD-ONLY RACE, zero wait for elevation or buildings!)
+    // 3. STAGE 1 (FAST ROAD-ONLY RACE, real curved OSM roads straight over the map tile!)
     void fetchFastOsmRoads(lat, lon, WORLD_DATA_RADIUS_M, region, forceOffline).then((fast) => {
       if (this.disposed || myGen !== this.loadGen || !fast || fast.roads.length === 0 || gotFullOsm) return;
       gotFastRoads = true;
-      this.stageLabel = `Fast roads (${fast.mirrorName})`;
+      fastRoadsRef = fast.roads;
+      this.stageLabel = `Live roads (${fast.mirrorName})`;
       this.applyRoadsStage(fast.roads, region, [], playerX, playerZ);
       this.buildTreesAndGrass(lat, lon, fast.roads, [], region);
       this.onDataUpdated();
     });
 
-    // 4. STAGE 2 (FULL OSM: buildings, POIs, symbols, airports, lighthouses, windmills + non-blocking Terrarium DEM)
+    // 4. STAGE 2 (FULL OSM: exact real roads, buildings, POIs, highway shields, symbols, airports/lighthouses/windmills)
     void (async () => {
       try {
         const data = await fetchOsmStreetData(
@@ -566,29 +680,40 @@ export class LiveMapOverlays {
         gotFullOsm = true;
         this.activeCellKey = cellKey;
         this.loadingCellKey = '';
-        this.stageLabel = data.source === 'overpass' ? 'Live OSM + buildings' : 'Calculated world ready';
-        this.applyStreetData(lat, lon, data, syncElev, region, playerX, playerZ);
 
-        // Fetch real NASA/Terrarium DEM hills strictly in the background after roads/buildings are live!
+        // Strictly avoid replacing real curved OSM roads with fake procedural square grid roads!
+        const isLiveOsm = data.source === 'map-direct';
+        const safeData: StreetWorldData = isLiveOsm
+          ? data
+          : {
+              ...data,
+              roads: gotFastRoads ? fastRoadsRef : [],
+              railways: [],
+              buildings: [],
+            };
+
+        this.stageLabel = isLiveOsm
+          ? 'Live OSM + symbols'
+          : gotFastRoads
+            ? 'Live roads active'
+            : 'Map tiles ready';
+        this.applyStreetData(lat, lon, safeData, syncElev, region, playerX, playerZ);
+
+        // Record real elevation source metadata without rendering any murky green mesh over the car
         void sampleLocalElevationGrid(lat, lon, WORLD_DATA_RADIUS_M, 42, forceOffline)
           .then((realElev) => {
             if (this.disposed || myGen !== this.loadGen) return;
             this.elevationSource = realElev.source;
-            this.clearGroup(this.terrainGroup);
-            this.buildFlatSafeTerrainRelief(realElev, this.activeRoads);
             this.onDataUpdated();
           })
           .catch(() => {
-            // keep flat safe map on elevation failure
+            // ignore elevation failure
           });
       } catch {
         if (this.disposed || myGen !== this.loadGen) return;
         this.loadingCellKey = '';
-        if (!gotFastRoads) {
-          this.activeCellKey = cellKey;
-          this.stageLabel = 'Calculated world ready';
-          this.applyStreetData(lat, lon, fallbackWorld, syncElev, region, playerX, playerZ);
-        }
+        this.activeCellKey = cellKey;
+        this.stageLabel = gotFastRoads ? 'Live roads active' : 'Map tiles ready';
       }
     })();
   }
@@ -630,8 +755,17 @@ export class LiveMapOverlays {
       this.buildRailwaysAndCrossingsOverlay(railways, roads);
     }
 
-    // Real Road Junctions: Zebra Crossings + Working 3D Traffic Lights
+    // Highway Shield Signboards (SH1, SH85, NH66, MDR, etc.) directly along matching roads
+    this.buildHighwayShieldBoards(roads);
+
+    // Real Road Junctions ONLY: Zebra Crossings + Working 3D Traffic Lights
     this.buildJunctionSignals(roads, playerX - this.chunkOffsetX, playerZ - this.chunkOffsetZ);
+
+    // Roadside Speed Cameras (for SMS speed notifications — NOT limiters!)
+    this.buildSpeedCameras(roads);
+
+    // Roadside Bus Stop Shelters (zero humans!)
+    this.buildBusStops(roads);
 
     // Busy multi-color regional traffic spawned RIGHT NEAR THE PLAYER
     this.buildAmbientRoadTraffic(roads, playerX, playerZ);
@@ -677,8 +811,17 @@ export class LiveMapOverlays {
     // 2b. Railway Lines + Ballast + Sleepers + Steel Rails + Level Crossings
     this.buildRailwaysAndCrossingsOverlay(data.railways, data.roads);
 
-    // 3. Real Road Junctions: Zebra Crossings + Working 3D Traffic Lights
+    // 2c. Highway Shield Signboards (SH1, SH85, NH66, MDR, etc.) right along real roads
+    this.buildHighwayShieldBoards(data.roads);
+
+    // 3. Real Road Junctions ONLY: Zebra Crossings + Working 3D Traffic Lights
     this.buildJunctionSignals(data.roads, playerX - this.chunkOffsetX, playerZ - this.chunkOffsetZ);
+
+    // 3b. Roadside Speed Cameras (SMS alerts only, NO fines, NO limiter)
+    this.buildSpeedCameras(data.roads);
+
+    // 3c. Roadside Bus Stop Shelters (zero people!)
+    this.buildBusStops(data.roads);
 
     // 4. Instant Lush Grass Clumps & Regional Trees/Palms (strictly clear of roads & buildings)
     this.buildTreesAndGrass(lat, lon, data.roads, data.buildings, region);
@@ -686,7 +829,7 @@ export class LiveMapOverlays {
     // 5. Progressive 3D Buildings (pushed strictly clear of roads so no road is ever blocked!)
     this.buildBuildingsOverlay(data.buildings, data.roads, region);
 
-    // 6. Copied Map Symbol Signboards & Place Name Boards
+    // 6. Copied Map Symbol Signboards & Place Name Boards (police, hospital, fuel, school, etc.)
     this.buildPoiSignboards(data);
 
     // 7. Airports (control tower, hangar, runway, live plane loop), Lighthouses & Windmills
@@ -998,53 +1141,12 @@ export class LiveMapOverlays {
   }
 
   /**
-   * Renders NASA/Terrarium elevation hills smoothly around the map while clamping height strictly to 0
-   * inside 16m of any road so roads are ALWAYS completely straight, flat, and never tilted!
+   * Intentionally keeps the live tile driving world strictly crisp and flat at y = 0.
+   * Rendering an elevated semi-transparent green relief mesh above y = 0 caused cars
+   * to appear submerged in green water and obscured the real OSM map lines underneath.
    */
-  private buildFlatSafeTerrainRelief(elevation: ElevationField, roads: StreetRoad[]): void {
-    const span = WORLD_DATA_RADIUS_M * 1.9;
-    const segs = 38;
-    const geom = new THREE.PlaneGeometry(span, span, segs, segs);
-    geom.rotateX(-Math.PI / 2);
-    const pos = geom.attributes.position as THREE.BufferAttribute;
-
-    let maxHill = 0;
-    for (let i = 0; i < pos.count; i++) {
-      const vx = pos.getX(i);
-      const vz = pos.getZ(i);
-      const rawH = Math.max(0, elevation.sampleHeight(vx, vz));
-      // Fade down cleanly near roads so ZERO road tilt or burial ever happens
-      const roadD = minDistToRoads(vx, vz, roads);
-      const flatBlend = THREE.MathUtils.smoothstep(roadD, 14, 42);
-      const edgeFade = 1 - THREE.MathUtils.smoothstep(Math.hypot(vx, vz), span * 0.36, span * 0.5);
-      const y = Math.min(28, rawH * 0.42) * flatBlend * edgeFade;
-      if (y > maxHill) maxHill = y;
-      // Sit slightly beneath the road surface everywhere so flat tiles & roads shine through cleanly
-      pos.setY(i, y > 1.2 ? y - 0.65 : -0.45);
-    }
-
-    // Only attach if the area actually has noticeable hills/terrain relief
-    if (maxHill < 1.8) {
-      geom.dispose();
-      return;
-    }
-
-    geom.computeVertexNormals();
-    const mat = new THREE.MeshStandardMaterial({
-      color: 0x7ea37a,
-      roughness: 0.92,
-      metalness: 0.02,
-      transparent: true,
-      opacity: 0.52,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: 2,
-    });
-    const mesh = new THREE.Mesh(geom, mat);
-    mesh.name = 'NasaTerrariumRelief';
-    mesh.receiveShadow = true;
-    mesh.renderOrder = 2;
-    this.terrainGroup.add(mesh);
+  private buildFlatSafeTerrainRelief(_elevation: ElevationField, _roads: StreetRoad[]): void {
+    return;
   }
 
   private buildRoadsOverlay(roads: StreetRoad[]): void {
@@ -1748,23 +1850,238 @@ export class LiveMapOverlays {
       });
     };
 
+    // ONLY place traffic lights at genuine multi-way junctions (at least 3 distinct road directions >= 35 deg apart!)
+    const countDistinctDirections = (arms: { dx: number; dz: number }[]): number => {
+      const angles: number[] = [];
+      for (const a of arms) {
+        const ang = Math.atan2(a.dz, a.dx);
+        const dup = angles.some((old) => {
+          let d = Math.abs(ang - old);
+          if (d > Math.PI) d = Math.PI * 2 - d;
+          return d < 0.62; // ~35 deg
+        });
+        if (!dup) angles.push(ang);
+      }
+      return angles.length;
+    };
+
     const sortedNodes = Array.from(nodeHits.values())
-      .filter((n) => n.roads.length >= 3)
+      .filter((n) => n.roads.length >= 3 && countDistinctDirections(n.roads) >= 3)
       .sort((a, b) => Math.hypot(a.x - focusLocalX, a.z - focusLocalZ) - Math.hypot(b.x - focusLocalX, b.z - focusLocalZ));
 
     for (const node of sortedNodes) {
-      if (signalCount >= 10) break;
+      if (signalCount >= 8) break;
       placeSignalNode(node);
     }
+  }
 
-    // Ensure sparse road layouts still get at least 2 nearby zebra crossing + working traffic light stops
-    if (signalCount < 2) {
-      const spareNodes = Array.from(nodeHits.values())
-        .filter((n) => n.roads.length >= 2)
-        .sort((a, b) => Math.hypot(a.x - focusLocalX, a.z - focusLocalZ) - Math.hypot(b.x - focusLocalX, b.z - focusLocalZ));
-      for (const node of spareNodes) {
-        if (signalCount >= 2) break;
-        placeSignalNode(node);
+  /**
+   * Builds subtle roadside Speed Cameras (radar pole + camera box + limit sign) along main roads.
+   * Triggers SMS notifications in Messages ONLY (NO fines, NO artificial speed limiter).
+   */
+  private buildSpeedCameras(roads: StreetRoad[]): void {
+    this.speedCameras = [];
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.45, metalness: 0.72 });
+    const camMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.35, metalness: 0.65 });
+    const lensMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.6 });
+
+    let idx = 0;
+    for (const r of roads) {
+      if ((r.tier !== 'highway' && r.tier !== 'secondary') || r.points.length < 2) continue;
+      if (this.speedCameras.length >= 6) break;
+      for (let i = 1; i < r.points.length; i++) {
+        const [x0, z0] = r.points[i - 1];
+        const [x1, z1] = r.points[i];
+        const dx = x1 - x0;
+        const dz = z1 - z0;
+        const len = Math.hypot(dx, dz);
+        if (len < 65) continue;
+
+        const mx = (x0 + x1) * 0.5;
+        const mz = (z0 + z1) * 0.5;
+        if (this.speedCameras.some((c) => Math.hypot(c.x - mx, c.z - mz) < 220)) continue;
+
+        const perpX = -dz / len;
+        const perpZ = dx / len;
+        const side = idx % 2 === 0 ? 1 : -1;
+        const off = Math.max(4.5, r.width * 0.58) + 2.2;
+        const cx = mx + perpX * side * off;
+        const cz = mz + perpZ * side * off;
+        const limitKmh = r.tier === 'highway' ? 80 : 60;
+        const yaw = Math.atan2(dx, dz);
+
+        const grp = new THREE.Group();
+        grp.position.set(cx, 0, cz);
+        grp.rotation.y = yaw;
+
+        const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.1, 4.4, 8), poleMat);
+        pole.position.y = 2.2;
+        pole.castShadow = true;
+        grp.add(pole);
+
+        const box = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.34, 0.56), camMat);
+        box.position.set(0, 4.4, 0);
+        grp.add(box);
+
+        const lens = new THREE.Mesh(new THREE.CircleGeometry(0.11, 10), lensMat);
+        lens.position.set(0, 4.4, -0.29);
+        lens.rotation.y = Math.PI;
+        grp.add(lens);
+
+        // Clean circular speed-limit plate
+        const cv = document.createElement('canvas');
+        cv.width = 128;
+        cv.height = 128;
+        const ctx = cv.getContext('2d');
+        if (ctx) {
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(64, 64, 58, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#dc2626';
+          ctx.lineWidth = 12;
+          ctx.stroke();
+          ctx.fillStyle = '#0f172a';
+          ctx.font = '800 46px "Plus Jakarta Sans", sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(String(limitKmh), 64, 67);
+        }
+        const tex = new THREE.CanvasTexture(cv);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        const sign = new THREE.Mesh(
+          new THREE.CircleGeometry(0.52, 20),
+          new THREE.MeshStandardMaterial({ map: tex, roughness: 0.4, side: THREE.DoubleSide }),
+        );
+        sign.position.set(0, 3.25, -0.1);
+        grp.add(sign);
+
+        this.contentGroup.add(grp);
+        this.speedCameras.push({
+          id: `cam-${idx}`,
+          x: mx,
+          z: mz,
+          limitKmh,
+          roadName: r.name || (r.tier === 'highway' ? 'Highway Corridor' : 'Main Street'),
+        });
+        idx += 1;
+        break;
+      }
+    }
+  }
+
+  /**
+   * Builds roadside Bus Stop shelters (zero people/passengers!) spaced cleanly along main roads
+   * so buses pause briefly and players can run Ordinary / Limited Stop / Private Express bus routes.
+   */
+  private buildBusStops(roads: StreetRoad[]): void {
+    this.busStops = [];
+    const frameMat = new THREE.MeshStandardMaterial({ color: 0x1e3a8a, roughness: 0.38, metalness: 0.55 });
+    const roofMat = new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.32, metalness: 0.45 });
+    const benchMat = new THREE.MeshStandardMaterial({ color: 0x92400e, roughness: 0.78 });
+    const glassMat = new THREE.MeshStandardMaterial({
+      color: 0xbae6fd,
+      transparent: true,
+      opacity: 0.36,
+      roughness: 0.12,
+      side: THREE.DoubleSide,
+    });
+
+    const boardCanvas = document.createElement('canvas');
+    boardCanvas.width = 256;
+    boardCanvas.height = 80;
+    const bctx = boardCanvas.getContext('2d');
+    if (bctx) {
+      bctx.fillStyle = '#0f172a';
+      bctx.fillRect(0, 0, 256, 80);
+      bctx.strokeStyle = '#38bdf8';
+      bctx.lineWidth = 6;
+      bctx.strokeRect(4, 4, 248, 72);
+      bctx.fillStyle = '#f8fafc';
+      bctx.font = '800 28px "Plus Jakarta Sans", sans-serif';
+      bctx.textAlign = 'center';
+      bctx.textBaseline = 'middle';
+      bctx.fillText('BUS STOP', 128, 42);
+    }
+    const boardTex = new THREE.CanvasTexture(boardCanvas);
+    boardTex.colorSpace = THREE.SRGBColorSpace;
+    const boardMat = new THREE.MeshStandardMaterial({ map: boardTex, roughness: 0.4 });
+
+    const stopSuffixes = ['Junction', 'Market', 'Hospital', 'College', 'Beach Road', 'Central', 'Bypass', 'Depot'];
+    let count = 0;
+
+    const addStopAt = (r: StreetRoad, x0: number, z0: number, x1: number, z1: number, t: number) => {
+      const dx = x1 - x0;
+      const dz = z1 - z0;
+      const len = Math.hypot(dx, dz) || 1;
+      const rx = x0 + dx * t;
+      const rz = z0 + dz * t;
+      if (this.busStops.some((b) => Math.hypot(b.x - rx, b.z - rz) < 165)) return;
+
+      const perpX = -dz / len;
+      const perpZ = dx / len;
+      const side = count % 2 === 0 ? 1 : -1;
+      const offset = Math.max(4.4, r.width * 0.58) + 2.6;
+      const sx = rx + perpX * side * offset;
+      const sz = rz + perpZ * side * offset;
+      const yaw = Math.atan2(dx, dz) + (side > 0 ? Math.PI / 2 : -Math.PI / 2);
+
+      const grp = new THREE.Group();
+      grp.position.set(sx, 0, sz);
+      grp.rotation.y = yaw;
+
+      // Platform slab
+      const base = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.16, 2.2), new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.9 }));
+      base.position.y = 0.08;
+      grp.add(base);
+
+      // Shelter columns + blue canopy roof
+      for (const px of [-2.2, 2.2]) {
+        const col = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 2.6, 8), frameMat);
+        col.position.set(px, 1.38, -0.78);
+        col.castShadow = true;
+        grp.add(col);
+      }
+      const canopy = new THREE.Mesh(new THREE.BoxGeometry(5.0, 0.16, 2.0), roofMat);
+      canopy.position.set(0, 2.7, 0);
+      canopy.castShadow = true;
+      grp.add(canopy);
+
+      const backGlass = new THREE.Mesh(new THREE.PlaneGeometry(4.4, 2.1), glassMat);
+      backGlass.position.set(0, 1.38, -0.78);
+      grp.add(backGlass);
+
+      const bench = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.12, 0.48), benchMat);
+      bench.position.set(0, 0.62, -0.35);
+      grp.add(bench);
+
+      const sign = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.65, 0.12), boardMat);
+      sign.position.set(0, 3.12, 0.72);
+      grp.add(sign);
+
+      this.contentGroup.add(grp);
+      const baseName = r.name || stopSuffixes[count % stopSuffixes.length];
+      this.busStops.push({
+        id: `stop-${count}`,
+        name: `${baseName.slice(0, 16)} ${stopSuffixes[count % stopSuffixes.length]}`,
+        x: rx,
+        z: rz,
+        roadName: r.name || 'Main Road',
+        isMajor: r.tier === 'highway' || count % 2 === 0,
+        yaw,
+      });
+      count += 1;
+    };
+
+    for (const r of roads) {
+      if (r.tier === 'footpath' || r.points.length < 2) continue;
+      if (count >= 8) break;
+      for (let i = 1; i < r.points.length; i++) {
+        const [x0, z0] = r.points[i - 1];
+        const [x1, z1] = r.points[i];
+        if (Math.hypot(x1 - x0, z1 - z0) < 28) continue;
+        addStopAt(r, x0, z0, x1, z1, 0.5);
+        if (count >= 8) break;
       }
     }
   }
@@ -1816,13 +2133,102 @@ export class LiveMapOverlays {
     return grp;
   }
 
+  /**
+   * Places crisp yellow/green/blue Highway Shield signboards (SH1, SH85, NH66, MDR, etc.)
+   * along real OSM roads that carry a `ref` code tag or highway code name.
+   */
+  private buildHighwayShieldBoards(roads: StreetRoad[]): void {
+    const placed: [number, number][] = [];
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.45, metalness: 0.72 });
+    const sideMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.6, metalness: 0.35 });
+    const codeRegex = /\b(NH|SH|MDR|AH|E|M|I|US|SR|A|B)[-\s]?\d{1,4}\b|\bMDR\b/i;
+
+    let count = 0;
+    for (const r of roads) {
+      if (count >= 18) break;
+      if (r.tier === 'footpath' || r.points.length < 2) continue;
+      const rawRef = r.ref?.trim() || (r.name && codeRegex.test(r.name) ? r.name.match(codeRegex)?.[0] : undefined);
+      if (!rawRef) continue;
+      const cleanCode = rawRef.split(/[;,/]/)[0].trim().toUpperCase().slice(0, 10);
+      if (!cleanCode) continue;
+
+      const midIdx = Math.floor(r.points.length * 0.5);
+      const pA = r.points[Math.max(0, midIdx - 1)];
+      const pB = r.points[Math.min(r.points.length - 1, midIdx)];
+      const dx = pB[0] - pA[0];
+      const dz = pB[1] - pA[1];
+      const segLen = Math.hypot(dx, dz) || 1;
+      const tx = dx / segLen;
+      const tz = dz / segLen;
+      const rx = -tz;
+      const rz = tx;
+      const sx = pB[0] + rx * (r.width * 0.5 + 2.4);
+      const sz = pB[1] + rz * (r.width * 0.5 + 2.4);
+      if (placed.some(([ox, oz]) => Math.hypot(ox - sx, oz - sz) < 88)) continue;
+      placed.push([sx, sz]);
+
+      const isNH = /^NH|^E\d/i.test(cleanCode);
+      const isSH = /^SH/i.test(cleanCode);
+      const bgColor = isNH ? '#15803d' : isSH ? '#facc15' : '#1d4ed8';
+      const fgColor = isSH ? '#0f172a' : '#ffffff';
+      const borderColor = isSH ? '#0f172a' : '#f8fafc';
+
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = 128;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = bgColor;
+        ctx.fillRect(0, 0, 256, 128);
+        ctx.strokeStyle = borderColor;
+        ctx.lineWidth = 10;
+        ctx.strokeRect(8, 8, 240, 112);
+
+        ctx.fillStyle = fgColor;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = '900 54px "Plus Jakarta Sans", system-ui, sans-serif';
+        const subName = r.name && r.name.toUpperCase() !== cleanCode ? r.name.slice(0, 18) : '';
+        ctx.fillText(cleanCode, 128, subName ? 50 : 66, 214);
+        if (subName) {
+          ctx.font = '700 18px "Plus Jakarta Sans", system-ui, sans-serif';
+          ctx.fillText(subName, 128, 95, 216);
+        }
+      }
+
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = 4;
+      const frontMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.36, metalness: 0.12 });
+
+      const grp = new THREE.Group();
+      const postL = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 3.6, 6), poleMat);
+      postL.position.set(-0.95, 1.8, 0);
+      const postR = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 3.6, 6), poleMat);
+      postR.position.set(0.95, 1.8, 0);
+      grp.add(postL, postR);
+
+      const board = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.3, 0.12), [
+        sideMat, sideMat, sideMat, sideMat, frontMat, frontMat,
+      ]);
+      board.position.y = 3.65;
+      board.castShadow = true;
+      grp.add(board);
+
+      grp.position.set(sx, 0, sz);
+      grp.rotation.y = Math.atan2(tx, tz);
+      this.contentGroup.add(grp);
+      count += 1;
+    }
+  }
+
   private buildPoiSignboards(data: StreetWorldData): void {
     const placed: [number, number][] = [];
     let count = 0;
 
     for (const p of data.places) {
-      if (count >= 10) break;
-      if (placed.some(([ox, oz]) => Math.hypot(ox - p.x, oz - p.z) < 42)) continue;
+      if (count >= 12) break;
+      if (placed.some(([ox, oz]) => Math.hypot(ox - p.x, oz - p.z) < 38)) continue;
       placed.push([p.x, p.z]);
       const board = this.createSymbolSignboardMesh('place', p.name, p.localName);
       board.position.set(p.x, 0, p.z);
@@ -1830,19 +2236,22 @@ export class LiveMapOverlays {
       count += 1;
     }
 
+    // Place crisp standing symbol boards for ALL real map POIs (police, hospital, fuel, school, bank, post, worship, station, etc.)
     for (const b of data.buildings) {
-      if (count >= 28) break;
+      if (count >= 48) break;
       if (!b.symbolKind || b.symbolKind === 'house' || b.symbolKind === 'apartments') continue;
-      if (!b.name && !b.osmTypeLabel) continue;
+      if (!b.name && !b.osmTypeLabel && b.symbolKind !== 'police' && b.symbolKind !== 'hospital' && b.symbolKind !== 'fuel') {
+        continue;
+      }
       const cx = b.points.reduce((acc, pt) => acc + pt[0], 0) / b.points.length;
       const cz = b.points.reduce((acc, pt) => acc + pt[1], 0) / b.points.length;
-      if (placed.some(([ox, oz]) => Math.hypot(ox - cx, oz - cz) < 28)) continue;
+      if (placed.some(([ox, oz]) => Math.hypot(ox - cx, oz - cz) < 22)) continue;
       placed.push([cx, cz]);
 
       const board = this.createSymbolSignboardMesh(
         b.symbolKind,
-        b.name || b.osmTypeLabel || b.symbolKind,
-        b.name ? b.osmTypeLabel : undefined,
+        b.name || b.osmTypeLabel || b.symbolKind.toUpperCase(),
+        b.name ? b.osmTypeLabel : b.symbolKind.toUpperCase(),
       );
       board.position.set(cx, 0, cz);
       this.contentGroup.add(board);
@@ -1984,8 +2393,31 @@ export class LiveMapOverlays {
       hangar.castShadow = true;
       this.landmarkAnimGroup.add(hangar);
 
-      // Animated Plane taking off & landing on the runway
-      const planeGrp = this.buildSimpleAircraftMesh('plane', 0x0284c7).group;
+      // Apron slab + 3 Parked Airplanes beside the terminal hangar
+      const apronMesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(118, 66).rotateX(-Math.PI / 2),
+        new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.9, side: THREE.DoubleSide }),
+      );
+      apronMesh.position.set(midX - uz * 56, 0.14, midZ + ux * 56);
+      apronMesh.rotation.y = yaw;
+      this.landmarkAnimGroup.add(apronMesh);
+
+      const parkedColors = [0x0284c7, 0xdc2626, 0x059669];
+      for (let p = 0; p < 3; p++) {
+        const parked = this.buildSimpleAircraftMesh('plane', parkedColors[p]).group;
+        parked.scale.setScalar(1.22);
+        const alongOff = -28 + p * 26;
+        parked.position.set(
+          midX - uz * 58 + ux * alongOff,
+          0.18,
+          midZ + ux * 58 + uz * alongOff,
+        );
+        parked.rotation.y = Math.atan2(uz, -ux); // nose facing toward taxiway/runway
+        this.landmarkAnimGroup.add(parked);
+      }
+
+      // Live Aircraft: Gate -> Taxi -> Line up -> Takeoff -> Cruise -> Touchdown -> Taxi Back!
+      const planeGrp = this.buildSimpleAircraftMesh('plane', 0xea580c).group;
       planeGrp.scale.setScalar(1.3);
       this.landmarkAnimGroup.add(planeGrp);
       this.airportLoops.push({
@@ -2344,40 +2776,74 @@ export class LiveMapOverlays {
       beacon.rotation.y += dt * 1.25;
     }
 
-    // 3. Airport live takeoff & landing plane loop
+    // 3. Realistic Airport Lifecycle: Taxi out from apron -> Line up -> Takeoff -> Cruise -> Land -> Taxi back!
     for (const ap of this.airportLoops) {
-      ap.phase = (ap.phase + dt * 0.055) % 1;
+      ap.phase = (ap.phase + dt * 0.028) % 1;
       const t = ap.phase;
-      let along = 0;
+      let along = -ap.runwayLen * 0.45;
+      let lateral = 0; // perpendicular offset toward apron (-uz, +ux)
       let alt = 0;
       let pitch = 0;
-      if (t < 0.35) {
-        // Accelerate down runway & liftoff
-        const u = t / 0.35;
-        along = (u - 0.5) * ap.runwayLen;
-        alt = u > 0.55 ? Math.pow((u - 0.55) / 0.45, 1.5) * 42 : 0;
-        pitch = u > 0.5 ? -0.18 : 0;
-      } else if (t < 0.72) {
-        // High scenic climb/loop back
-        const u = (t - 0.35) / 0.37;
-        along = (0.5 - u) * ap.runwayLen * 2.2;
-        alt = 42 + Math.sin(u * Math.PI) * 58;
-        pitch = 0;
+      let yaw = ap.heading;
+      const gateAlong = -ap.runwayLen * 0.34;
+      const gateLat = 48;
+
+      if (t < 0.16) {
+        // Slowly taxi out from gate toward runway threshold
+        const u = t / 0.16;
+        along = THREE.MathUtils.lerp(gateAlong, -ap.runwayLen * 0.46, u);
+        lateral = THREE.MathUtils.lerp(gateLat, 0, u);
+        yaw = Math.atan2(-(ap.dirX * (-ap.runwayLen * 0.46 - gateAlong) - ap.dirZ * (-gateLat)), -(ap.dirZ * (-ap.runwayLen * 0.46 - gateAlong) + ap.dirX * (-gateLat)));
+      } else if (t < 0.24) {
+        // Smoothly turn & hold lined up on runway centerline
+        const u = (t - 0.16) / 0.08;
+        along = -ap.runwayLen * 0.46;
+        lateral = 0;
+        yaw = ap.heading;
+        void u;
+      } else if (t < 0.44) {
+        // Accelerate down runway & smooth rotation liftoff
+        const u = (t - 0.24) / 0.2;
+        const ease = u * u;
+        along = THREE.MathUtils.lerp(-ap.runwayLen * 0.46, ap.runwayLen * 0.56, ease);
+        alt = u > 0.58 ? Math.pow((u - 0.58) / 0.42, 1.5) * 44 : 0;
+        pitch = u > 0.5 ? -0.17 : 0;
+        yaw = ap.heading;
+      } else if (t < 0.74) {
+        // High scenic banked loop back
+        const u = (t - 0.44) / 0.3;
+        along = THREE.MathUtils.lerp(ap.runwayLen * 0.56, -ap.runwayLen * 0.65, u);
+        lateral = -Math.sin(u * Math.PI) * 185;
+        alt = 44 + Math.sin(u * Math.PI) * 56;
+        yaw = ap.heading + Math.PI;
+      } else if (t < 0.9) {
+        // Final approach & gentle touchdown rollout
+        const u = (t - 0.74) / 0.16;
+        along = THREE.MathUtils.lerp(-ap.runwayLen * 0.65, ap.runwayLen * 0.22, u);
+        alt = u < 0.62 ? Math.pow(1 - u / 0.62, 1.4) * 44 : 0;
+        pitch = u < 0.62 ? 0.08 * (1 - u / 0.62) : 0;
+        yaw = ap.heading;
       } else {
-        // Final approach & touchdown
-        const u = (t - 0.72) / 0.28;
-        along = (-0.5 + u * 0.65) * ap.runwayLen;
-        alt = Math.pow(1 - u, 1.4) * 42;
-        pitch = 0.09 * (1 - u);
+        // Decelerate and taxi back to apron gate
+        const u = (t - 0.9) / 0.1;
+        along = THREE.MathUtils.lerp(ap.runwayLen * 0.22, gateAlong, u);
+        lateral = THREE.MathUtils.lerp(0, gateLat, u);
+        yaw = ap.heading + Math.PI * 0.85;
       }
-      const lateralOffset = t >= 0.35 && t < 0.72 ? Math.sin(((t - 0.35) / 0.37) * Math.PI) * 180 : 0;
+
       ap.group.position.set(
-        ap.originX + ap.dirX * along - ap.dirZ * lateralOffset,
-        alt + 0.15,
-        ap.originZ + ap.dirZ * along + ap.dirX * lateralOffset,
+        ap.originX + ap.dirX * along - ap.dirZ * lateral,
+        alt + 0.18,
+        ap.originZ + ap.dirZ * along + ap.dirX * lateral,
       );
-      ap.group.rotation.y = t >= 0.35 && t < 0.72 ? ap.heading + Math.PI : ap.heading;
+      ap.group.rotation.y = yaw;
       ap.group.rotation.x = pitch;
+    }
+
+    // 3b. Animate bobbing pink GTA Vice City target arrow beacon
+    if (this.pinkArrowMesh && this.pinkArrowMesh.visible) {
+      this.pinkArrowMesh.position.y = Math.sin(this.elapsedSec * 4.2) * 1.45;
+      this.pinkArrowMesh.rotation.y = this.elapsedSec * 1.6;
     }
 
     // 4. Ambient Sky Aircraft orbiting gracefully above the map
@@ -2441,6 +2907,26 @@ export class LiveMapOverlays {
           if (along > 0 && along < 9.5 + v.halfLength + o.halfLength && lat < 2.6) {
             blocked = true;
             break;
+          }
+        }
+      }
+
+      // Ambient buses pause cleanly at roadside Bus Stops then continue forward!
+      if (!blocked && (v.kind === 'bus' || v.kind === 'double-decker') && this.busStops.length > 0) {
+        if (v.busPauseTimer && v.busPauseTimer > 0) {
+          v.busPauseTimer -= dt;
+          blocked = true;
+        } else {
+          for (let b = 0; b < this.busStops.length; b++) {
+            const st = this.busStops[b];
+            if (v.lastStopId === st.id) continue;
+            const d = Math.hypot(st.x + this.chunkOffsetX - v.x, st.z + this.chunkOffsetZ - v.z);
+            if (d < 11.5) {
+              v.busPauseTimer = 3.2;
+              v.lastStopId = st.id;
+              blocked = true;
+              break;
+            }
           }
         }
       }

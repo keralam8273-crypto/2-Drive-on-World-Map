@@ -13,22 +13,22 @@ export const LOCAL_BUS_SPEC: VehicleSpec = {
   category: 'heavy',
   name: 'City Commuter Bus',
   shortName: 'Local Bus',
-  tagline: 'Blue stage-carriage commuter bus with crisp cornering',
+  tagline: 'Sleek blue stage-carriage bus with crisp cornering',
   badgeColor: '#0284c7',
   regions: ['india', 'global'],
-  maxForwardSpeed: 22.8, // ~82 km/h
+  maxForwardSpeed: 23.0, // ~83 km/h
   maxReverseSpeed: 7.4,
-  accelRate: 10.6,
+  accelRate: 11.0,
   reverseRate: 7.4,
-  brakeDecel: 22.0,
+  brakeDecel: 22.5,
   coastDrag: 2.0,
   maxSteerAngle: 0.43,
-  turnRateScale: 2.05,
+  turnRateScale: 2.08,
   wheelRadius: 0.45,
-  halfWidth: 1.2,
-  halfLength: 4.3,
-  cameraDist: 27,
-  cameraHeight: 10.8,
+  halfWidth: 1.22,
+  halfLength: 4.35,
+  cameraDist: 26,
+  cameraHeight: 10.2,
   hornKind: 'heavy',
   engineBaseHz: 43,
 };
@@ -38,119 +38,138 @@ export function createLocalBusRig(): VehicleModelRig {
   group.name = 'VehicleLocalBus';
   const { track, disposeAll } = createResourceTracker();
 
-  // Authentic Kerala blue private bus livery with crisp white & cyan striping
   const blueMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.3, metalness: 0.42 }),
+    new THREE.MeshPhysicalMaterial({
+      color: 0x0284c7,
+      roughness: 0.24,
+      metalness: 0.42,
+      clearcoat: 0.92,
+      clearcoatRoughness: 0.08,
+    }),
   );
   const deepBlueMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x1e3a8a, roughness: 0.35, metalness: 0.35 }),
+    new THREE.MeshPhysicalMaterial({ color: 0x1e3a8a, roughness: 0.28, metalness: 0.35, clearcoat: 0.8 }),
   );
   const whiteMat = track(
-    new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.4, metalness: 0.18 }),
+    new THREE.MeshPhysicalMaterial({ color: 0xf8fafc, roughness: 0.28, metalness: 0.16, clearcoat: 0.75 }),
   );
   const darkTrimMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.8, metalness: 0.2 }),
+    new THREE.MeshStandardMaterial({ color: 0x18212f, roughness: 0.78, metalness: 0.22 }),
   );
   const glassMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.12, metalness: 0.82 }),
+    new THREE.MeshPhysicalMaterial({
+      color: 0x0b1c30,
+      roughness: 0.06,
+      metalness: 0.78,
+      clearcoat: 1.0,
+    }),
   );
-  const tireMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.92, metalness: 0.04 }),
-  );
-  const rimMat = track(
-    new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.28, metalness: 0.84 }),
-  );
+  const tireMat = track(new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.92 }));
+  const rimMat = track(new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.24, metalness: 0.88 }));
   const headlightMat = track(
-    new THREE.MeshStandardMaterial({ color: 0xfffbeb, emissive: 0xfef08a, emissiveIntensity: 1.45, roughness: 0.14 }),
+    new THREE.MeshStandardMaterial({ color: 0xfefce8, emissive: 0xfef08a, emissiveIntensity: 1.6 }),
   );
   const taillightMat = track(
-    new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xdc2626, emissiveIntensity: 0.8, roughness: 0.2 }),
+    new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xdc2626, emissiveIntensity: 1.0 }),
   );
 
-  // Underframe
-  const chassis = new THREE.Mesh(track(new THREE.BoxGeometry(2.26, 0.36, 8.4)), darkTrimMat);
-  chassis.position.set(0, 0.54, 0);
-  chassis.castShadow = true;
-  group.add(chassis);
+  // Beveled modern transit bus body profile
+  const busShape = new THREE.Shape();
+  busShape.moveTo(-4.18, 0.54);
+  busShape.lineTo(4.24, 0.54);
+  busShape.quadraticCurveTo(4.36, 0.68, 4.32, 2.86);
+  busShape.quadraticCurveTo(4.28, 3.04, 3.98, 3.06);
+  busShape.lineTo(-3.76, 3.06);
+  busShape.bezierCurveTo(-4.16, 3.06, -4.3, 2.84, -4.32, 2.38);
+  busShape.lineTo(-4.32, 0.76);
+  busShape.quadraticCurveTo(-4.32, 0.54, -4.18, 0.54);
 
-  // Main blue body lower + white waist stripe
-  const lowerBody = new THREE.Mesh(track(new THREE.BoxGeometry(2.34, 0.92, 8.46)), blueMat);
-  lowerBody.position.set(0, 1.18, 0);
-  lowerBody.castShadow = true;
-  lowerBody.receiveShadow = true;
-  group.add(lowerBody);
+  const busGeom = track(
+    new THREE.ExtrudeGeometry(busShape, {
+      depth: 2.1,
+      bevelEnabled: true,
+      bevelThickness: 0.14,
+      bevelSize: 0.07,
+      bevelSegments: 4,
+      curveSegments: 16,
+    }),
+  );
+  busGeom.translate(0, 0, -1.05);
+  busGeom.rotateY(-Math.PI / 2);
+  busGeom.computeVertexNormals();
+  const busMesh = new THREE.Mesh(busGeom, blueMat);
+  busMesh.castShadow = true;
+  busMesh.receiveShadow = true;
+  group.add(busMesh);
 
-  const whiteStripe = new THREE.Mesh(track(new THREE.BoxGeometry(2.37, 0.26, 8.5)), whiteMat);
-  whiteStripe.position.set(0, 1.56, 0);
+  // Crisp white & navy livery ribbons
+  const whiteStripe = new THREE.Mesh(track(new THREE.BoxGeometry(2.42, 0.28, 8.66)), whiteMat);
+  whiteStripe.position.set(0, 1.54, 0);
   group.add(whiteStripe);
 
-  const accentStripe = new THREE.Mesh(track(new THREE.BoxGeometry(2.38, 0.1, 8.5)), deepBlueMat);
-  accentStripe.position.set(0, 1.38, 0);
-  group.add(accentStripe);
+  const navyStripe = new THREE.Mesh(track(new THREE.BoxGeometry(2.43, 0.11, 8.68)), deepBlueMat);
+  navyStripe.position.set(0, 1.34, 0);
+  group.add(navyStripe);
 
-  // Panoramic window band & pillars
-  const windowBand = new THREE.Mesh(track(new THREE.BoxGeometry(2.3, 0.94, 8.32)), glassMat);
-  windowBand.position.set(0, 2.2, 0);
-  windowBand.castShadow = true;
-  group.add(windowBand);
+  const roofPod = new THREE.Mesh(track(new THREE.BoxGeometry(1.42, 0.24, 2.35)), whiteMat);
+  roofPod.position.set(0, 3.22, -0.2);
+  group.add(roofPod);
 
-  const pillarGeom = track(new THREE.BoxGeometry(2.36, 0.95, 0.16));
-  for (let z = -3.3; z <= 3.4; z += 1.34) {
-    const p = new THREE.Mesh(pillarGeom, blueMat);
-    p.position.set(0, 2.2, z);
-    group.add(p);
+  // Panoramic windshield + side windows
+  const windshield = new THREE.Mesh(track(new THREE.BoxGeometry(2.14, 1.18, 0.14)), glassMat);
+  windshield.position.set(0, 2.24, -4.34);
+  windshield.rotation.x = 0.08;
+  group.add(windshield);
+
+  const rearGlass = new THREE.Mesh(track(new THREE.BoxGeometry(1.98, 0.88, 0.1)), glassMat);
+  rearGlass.position.set(0, 2.26, 4.34);
+  group.add(rearGlass);
+
+  for (const side of [-1, 1]) {
+    const sg = new THREE.Mesh(track(new THREE.BoxGeometry(0.08, 0.94, 7.2)), glassMat);
+    sg.position.set(side * 1.19, 2.24, 0.12);
+    group.add(sg);
+
+    for (let z = -2.6; z <= 2.9; z += 1.38) {
+      const m = new THREE.Mesh(track(new THREE.BoxGeometry(0.095, 0.96, 0.11)), darkTrimMat);
+      m.position.set(side * 1.19, 2.24, z);
+      group.add(m);
+    }
+
+    const mirror = new THREE.Mesh(track(new THREE.BoxGeometry(0.14, 0.36, 0.16)), whiteMat);
+    mirror.position.set(side * 1.34, 2.1, -4.24);
+    group.add(mirror);
   }
 
-  // Roof & ventilators
-  const roofTrim = new THREE.Mesh(track(new THREE.BoxGeometry(2.32, 0.2, 8.38)), blueMat);
-  roofTrim.position.set(0, 2.77, 0);
-  group.add(roofTrim);
-
-  const roof = new THREE.Mesh(track(new THREE.BoxGeometry(2.14, 0.14, 8.1)), whiteMat);
-  roof.position.set(0, 2.92, 0);
-  roof.castShadow = true;
-  group.add(roof);
-
-  // Destination board (Kadappuram - Chavakkad)
   const boardTex = track(
-    createVehicleSignTexture('#f8fafc', '#1e3a8a', 'CHAVAKKAD', 'KADAPPURAM · LOCAL', '#0284c7'),
+    createVehicleSignTexture('#f8fafc', '#1e3a8a', 'EXPRESS', 'CITY SERVICE', '#0284c7'),
   );
-  const boardMat = track(new THREE.MeshStandardMaterial({ map: boardTex, roughness: 0.4 }));
-  const frontBoard = new THREE.Mesh(track(new THREE.BoxGeometry(1.74, 0.26, 0.05)), boardMat);
-  frontBoard.position.set(0, 2.78, -4.22);
+  const boardMat = track(new THREE.MeshStandardMaterial({ map: boardTex, roughness: 0.35 }));
+  const frontBoard = new THREE.Mesh(track(new THREE.PlaneGeometry(1.7, 0.26)), boardMat);
+  frontBoard.position.set(0, 2.92, -4.38);
+  frontBoard.rotation.y = Math.PI;
   group.add(frontBoard);
 
-  // Front bumper & grille
-  const grille = new THREE.Mesh(track(new THREE.BoxGeometry(1.14, 0.36, 0.08)), whiteMat);
-  grille.position.set(0, 0.96, -4.25);
-  group.add(grille);
+  const bumper = new THREE.Mesh(track(new THREE.BoxGeometry(2.34, 0.26, 0.2)), darkTrimMat);
+  bumper.position.set(0, 0.64, -4.34);
+  group.add(bumper);
 
-  const mirrorGeom = track(new THREE.BoxGeometry(0.22, 0.24, 0.1));
-  for (const sx of [-1.26, 1.26]) {
-    const m = new THREE.Mesh(mirrorGeom, whiteMat);
-    m.position.set(sx, 2.02, -4.02);
-    group.add(m);
-  }
-
-  // Headlights & Taillights
-  const hlGeom = track(new THREE.BoxGeometry(0.36, 0.16, 0.08));
-  for (const sx of [-0.8, 0.8]) {
-    const hl = new THREE.Mesh(hlGeom, headlightMat);
-    hl.position.set(sx, 0.96, -4.25);
+  for (const sx of [-0.82, 0.82]) {
+    const hl = new THREE.Mesh(track(new THREE.BoxGeometry(0.38, 0.16, 0.08)), headlightMat);
+    hl.position.set(sx, 0.98, -4.38);
     group.add(hl);
-
-    const tl = new THREE.Mesh(hlGeom, taillightMat);
-    tl.position.set(sx, 1.02, 4.25);
+    const tl = new THREE.Mesh(track(new THREE.BoxGeometry(0.28, 0.44, 0.08)), taillightMat);
+    tl.position.set(sx, 1.14, 4.38);
     group.add(tl);
   }
 
-  addHeadlightGlowPlane(group, track, 2.8, 5.8, -4.26);
+  addHeadlightGlowPlane(group, track, 2.8, 6.2, -4.38);
 
   const wheels = addWheelPairOrSingle(group, track, tireMat, rimMat, LOCAL_BUS_SPEC.wheelRadius, 0.32, [
-    { x: -1.02, z: -2.55, front: true },
-    { x: 1.02, z: -2.55, front: true },
-    { x: -1.0, z: 2.35, front: false },
-    { x: 1.0, z: 2.35, front: false },
+    { x: -1.04, z: -2.55, front: true },
+    { x: 1.04, z: -2.55, front: true },
+    { x: -1.02, z: 2.38, front: false },
+    { x: 1.02, z: 2.38, front: false },
   ]);
 
   return {

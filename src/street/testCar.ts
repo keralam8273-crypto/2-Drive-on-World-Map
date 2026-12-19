@@ -24,6 +24,8 @@ export interface DriveInputState {
   steerAnalog?: number; // -1 (right) .. +1 (left)
   climb?: boolean;
   descend?: boolean;
+  strafeLeft?: boolean;
+  strafeRight?: boolean;
 }
 
 export interface CarKinematics {
@@ -628,6 +630,7 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
   let wheelSpin = 0;
   let rotorSpin = 0;
   let stuckTimer = 0;
+  let lateralSpeedMps = 0;
 
   const syncTransform = (
     elevation: ElevationField | null,
@@ -641,11 +644,13 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
     group.rotation.y = state.heading;
 
     if (currentSpec.category === 'air') {
-      const airFactor = Math.min(1, state.altitudeAboveGround / 1.5);
+      const airFactor = Math.min(1, state.altitudeAboveGround / 1.2);
       const targetPitch = airFactor * THREE.MathUtils.clamp(-(state.speedMps / currentSpec.maxForwardSpeed) * 0.22, -0.24, 0.16);
-      const targetRoll = airFactor * THREE.MathUtils.clamp((state.steerAngle / Math.max(0.1, currentSpec.maxSteerAngle)) * 0.26, -0.28, 0.28);
+      const yawRoll = THREE.MathUtils.clamp((state.steerAngle / Math.max(0.1, currentSpec.maxSteerAngle)) * 0.22, -0.24, 0.24);
+      const bankRoll = THREE.MathUtils.clamp((-lateralSpeedMps / 14) * 0.36, -0.38, 0.38);
+      const targetRoll = THREE.MathUtils.clamp(airFactor * yawRoll + (Math.abs(lateralSpeedMps) > 0.2 ? bankRoll : 0), -0.44, 0.44);
       group.rotation.x = THREE.MathUtils.damp(group.rotation.x, targetPitch, 6.5, dt);
-      group.rotation.z = THREE.MathUtils.damp(group.rotation.z, targetRoll, 6.5, dt);
+      group.rotation.z = THREE.MathUtils.damp(group.rotation.z, targetRoll, 7.2, dt);
       return;
     }
 
@@ -845,8 +850,18 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
 
       const fwdX = -Math.sin(state.heading);
       const fwdZ = -Math.cos(state.heading);
-      let nextX = state.x + fwdX * state.speedMps * dt;
-      let nextZ = state.z + fwdZ * state.speedMps * dt;
+      const rightX = Math.cos(state.heading);
+      const rightZ = -Math.sin(state.heading);
+      if (isHeli) {
+        const strafeDir = (input.strafeRight ? 1 : 0) - (input.strafeLeft ? 1 : 0);
+        const targetLat = strafeDir * (state.altitudeAboveGround > 0.4 ? 15.5 : 8.5);
+        lateralSpeedMps = THREE.MathUtils.damp(lateralSpeedMps, targetLat, 5.2, dt);
+        if (Math.abs(lateralSpeedMps) < 0.04) lateralSpeedMps = 0;
+      } else {
+        lateralSpeedMps = 0;
+      }
+      let nextX = state.x + (fwdX * state.speedMps + rightX * lateralSpeedMps) * dt;
+      let nextZ = state.z + (fwdZ * state.speedMps + rightZ * lateralSpeedMps) * dt;
 
       // Ground vehicles smoothly slide along coastal shoreline instead of freezing hard,
       // and can always reverse out cleanly if touching shallow surf.

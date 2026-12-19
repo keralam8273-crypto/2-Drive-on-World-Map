@@ -65,6 +65,7 @@ export interface StreetRoad {
   width: number;
   isBridge: boolean;
   name?: string;
+  ref?: string;
 }
 
 export type BuildingSubKind =
@@ -1173,8 +1174,9 @@ function pushWayFeatures(
       width = hw === 'service' ? 3.2 : 2.1;
     }
     const isBridge = !!tags.bridge && tags.bridge !== 'no';
-    const roadName = pickDisplayName(tags, false) || tags.ref?.trim() || undefined;
-    roads.push({ points: pts, tier, width, isBridge, name: roadName });
+    const roadRef = tags.ref?.trim() || undefined;
+    const roadName = pickDisplayName(tags, false) || roadRef || undefined;
+    roads.push({ points: pts, tier, width, isBridge, name: roadName, ref: roadRef });
     return;
   }
 
@@ -3099,7 +3101,7 @@ export async function fetchFastOsmRoads(
     return { roads: memCached.roads, mirrorName: memCached.sourceMirror || 'cache' };
   }
 
-  const queryRadius = Math.min(radiusMeters, 520);
+  const queryRadius = Math.min(radiusMeters, 780);
   const sw = localMetersToLatLon(-queryRadius, queryRadius, centerLat, centerLon);
   const ne = localMetersToLatLon(queryRadius, -queryRadius, centerLat, centerLon);
   const query = `[out:json][timeout:6][bbox:${sw.lat.toFixed(6)},${sw.lon.toFixed(6)},${ne.lat.toFixed(6)},${ne.lon.toFixed(6)}];way["highway"]["highway"!~"footway|path|steps|cycleway|bridleway|pedestrian"];out body;>;out skel qt;`;

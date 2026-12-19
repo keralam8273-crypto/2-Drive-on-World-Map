@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { type MutableRefObject, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -11,8 +11,11 @@ import {
   Info,
   LocateFixed,
   Minus,
+  Pause,
   Plane,
+  Play,
   Plus,
+  Power,
   ShieldAlert,
   Smartphone,
   Volume2,
@@ -29,6 +32,14 @@ import {
   subscribeActivityTracker,
 } from '../street/activityTracker';
 import { getAppErrorCount, subscribeAppLogs } from '../street/appLog';
+import {
+  ActiveMissionSnapshot,
+  BUS_VEHICLE_IDS,
+  BusServiceType,
+  GeoNavDestination,
+  PhoneSmsMessage,
+  RadarSnapshot,
+} from '../street/missionTypes';
 import { CacheStats, RegionPackOption } from '../street/offlineCache';
 import { RegionScopeLevel } from '../street/regionHierarchy';
 import { GraphicsQuality } from '../street/streetWorldBuilder';
@@ -41,7 +52,9 @@ import {
 } from '../street/vehicles/vehicleRegistry';
 import { DriveCameraMode, TelemetryState } from './GlobeCanvas';
 import InGamePhone, { PhoneAppId } from './InGamePhone';
+import MiniMapRadar from './MiniMapRadar';
 import SteeringWheel from './SteeringWheel';
+import WorldNavModal from './WorldNavModal';
 
 interface GlobeOverlayProps {
   activeLayer: OsmLayerConfig;
@@ -114,6 +127,26 @@ interface GlobeOverlayProps {
   onExportRegionBundle: (regionName: string, lat?: number, lon?: number) => Promise<{ exportedChunks: number; bytes: number }>;
   telemetry: TelemetryState;
   pinnedLabel: string | null;
+  radarRef: MutableRefObject<RadarSnapshot>;
+  busServiceType: BusServiceType;
+  onChangeBusServiceType: (t: BusServiceType) => void;
+  activeMission: ActiveMissionSnapshot | null;
+  onPinDestination: (wx: number, wz: number) => void;
+  onClearDestination: () => void;
+  phoneMessages: PhoneSmsMessage[];
+  unreadSmsCount: number;
+  onClearPhoneMessages: () => void;
+  onMarkMessagesRead: () => void;
+  gamePaused: boolean;
+  onTogglePause: () => void;
+  onQuitGame: () => void;
+  geoNavDestination: GeoNavDestination | null;
+  worldNavOpen: boolean;
+  onSetWorldNavOpen: (open: boolean) => void;
+  globePickMode: boolean;
+  onStartGlobePick: () => void;
+  onCancelGlobePick: () => void;
+  onNavigateToGeo: (dest: GeoNavDestination) => void;
 }
 
 function SteerSliderControl({ onSteerChange }: { onSteerChange: (val: number) => void }) {
@@ -383,6 +416,26 @@ export default function GlobeOverlay({
   onExportRegionBundle,
   telemetry,
   pinnedLabel,
+  radarRef,
+  busServiceType,
+  onChangeBusServiceType,
+  activeMission,
+  onPinDestination,
+  onClearDestination,
+  phoneMessages,
+  unreadSmsCount,
+  onClearPhoneMessages,
+  onMarkMessagesRead,
+  gamePaused,
+  onTogglePause,
+  onQuitGame,
+  geoNavDestination,
+  worldNavOpen,
+  onSetWorldNavOpen,
+  globePickMode,
+  onStartGlobePick,
+  onCancelGlobePick,
+  onNavigateToGeo,
 }: GlobeOverlayProps) {
   const [activityOpen, setActivityOpen] = useState(false);
   const [phoneInitialApp, setPhoneInitialApp] = useState<PhoneAppId>('home');
@@ -398,6 +451,8 @@ export default function GlobeOverlay({
     brake: false,
     climb: false,
     descend: false,
+    strafeLeft: false,
+    strafeRight: false,
   });
 
   useEffect(() => {
@@ -616,6 +671,7 @@ export default function GlobeOverlay({
   const openPhoneAt = (app: PhoneAppId) => {
     setActivityOpen(false);
     setPhoneInitialApp(app);
+    if (app === 'messages') onMarkMessagesRead();
     onSetPhoneOpen(true);
   };
 
@@ -688,45 +744,91 @@ export default function GlobeOverlay({
       }`}
     >
       {isFlyingHeli && (
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            aria-label="Helicopter descend"
-            onPointerDown={(e) => {
-              e.currentTarget.setPointerCapture(e.pointerId);
-              setDriveControl('descend', true);
-            }}
-            onPointerUp={() => setDriveControl('descend', false)}
-            onPointerCancel={() => setDriveControl('descend', false)}
-            onLostPointerCapture={() => setDriveControl('descend', false)}
-            className={`touch-control-pad h-11 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1 shadow-xl ${
-              activeKeys.descend
-                ? 'border-amber-300 bg-amber-500/45 text-white'
-                : 'border-amber-400/45 bg-[#0a101f]/88 text-amber-200'
-            }`}
-          >
-            <ArrowDown className="h-4 w-4" aria-hidden="true" />
-            <span>Land</span>
-          </button>
-          <button
-            type="button"
-            aria-label="Helicopter climb"
-            onPointerDown={(e) => {
-              e.currentTarget.setPointerCapture(e.pointerId);
-              setDriveControl('climb', true);
-            }}
-            onPointerUp={() => setDriveControl('climb', false)}
-            onPointerCancel={() => setDriveControl('climb', false)}
-            onLostPointerCapture={() => setDriveControl('climb', false)}
-            className={`touch-control-pad h-11 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1 shadow-xl ${
-              activeKeys.climb
-                ? 'border-sky-300 bg-sky-500/45 text-white'
-                : 'border-sky-400/50 bg-[#0a101f]/88 text-sky-200'
-            }`}
-          >
-            <ArrowUp className="h-4 w-4" aria-hidden="true" />
-            <span>Climb</span>
-          </button>
+        <div className="flex flex-col items-end gap-1.5">
+          {/* Helicopter Side Bank / Tilt Left & Right */}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              aria-label="Helicopter bank left"
+              title="Tilt / glide left"
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDriveControl('strafeLeft', true);
+              }}
+              onPointerUp={() => setDriveControl('strafeLeft', false)}
+              onPointerCancel={() => setDriveControl('strafeLeft', false)}
+              onLostPointerCapture={() => setDriveControl('strafeLeft', false)}
+              className={`touch-control-pad h-10 px-2.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 shadow-xl ${
+                activeKeys.strafeLeft
+                  ? 'border-cyan-300 bg-cyan-500/45 text-white'
+                  : 'border-cyan-400/45 bg-[#0a101f]/88 text-cyan-200'
+              }`}
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Tilt L</span>
+            </button>
+            <button
+              type="button"
+              aria-label="Helicopter bank right"
+              title="Tilt / glide right"
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDriveControl('strafeRight', true);
+              }}
+              onPointerUp={() => setDriveControl('strafeRight', false)}
+              onPointerCancel={() => setDriveControl('strafeRight', false)}
+              onLostPointerCapture={() => setDriveControl('strafeRight', false)}
+              className={`touch-control-pad h-10 px-2.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 shadow-xl ${
+                activeKeys.strafeRight
+                  ? 'border-cyan-300 bg-cyan-500/45 text-white'
+                  : 'border-cyan-400/45 bg-[#0a101f]/88 text-cyan-200'
+              }`}
+            >
+              <span className="hidden sm:inline">Tilt R</span>
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              aria-label="Helicopter descend"
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDriveControl('descend', true);
+              }}
+              onPointerUp={() => setDriveControl('descend', false)}
+              onPointerCancel={() => setDriveControl('descend', false)}
+              onLostPointerCapture={() => setDriveControl('descend', false)}
+              className={`touch-control-pad h-10 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1 shadow-xl ${
+                activeKeys.descend
+                  ? 'border-amber-300 bg-amber-500/45 text-white'
+                  : 'border-amber-400/45 bg-[#0a101f]/88 text-amber-200'
+              }`}
+            >
+              <ArrowDown className="h-4 w-4" aria-hidden="true" />
+              <span>Land</span>
+            </button>
+            <button
+              type="button"
+              aria-label="Helicopter climb"
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDriveControl('climb', true);
+              }}
+              onPointerUp={() => setDriveControl('climb', false)}
+              onPointerCancel={() => setDriveControl('climb', false)}
+              onLostPointerCapture={() => setDriveControl('climb', false)}
+              className={`touch-control-pad h-10 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1 shadow-xl ${
+                activeKeys.climb
+                  ? 'border-sky-300 bg-sky-500/45 text-white'
+                  : 'border-sky-400/50 bg-[#0a101f]/88 text-sky-200'
+              }`}
+            >
+              <ArrowUp className="h-4 w-4" aria-hidden="true" />
+              <span>Climb</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -844,6 +946,46 @@ export default function GlobeOverlay({
                 Auto-Drive On
               </div>
             )}
+
+            {/* Circular Rotating Radar Minimap (car, bus, taxi, helicopter & airplane) */}
+            <div className="pt-0.5 flex flex-col items-start gap-1">
+              <MiniMapRadar
+                radarRef={radarRef}
+                onPinDestination={onPinDestination}
+                onClearDestination={onClearDestination}
+                onOpenWorldNav={() => onSetWorldNavOpen(true)}
+                hasPin={activeMission?.kind === 'pin' || Boolean(geoNavDestination)}
+              />
+              {activeMission && (
+                <div className="pointer-events-none max-w-[168px] rounded-lg border border-[#ff2ea6]/55 bg-[#0a101f]/90 px-2 py-0.5 text-[10px] font-semibold text-white shadow flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-[#ff2ea6] shrink-0" />
+                  <span className="truncate">{activeMission.targetName}</span>
+                  <span className="font-mono-tabular text-pink-200 shrink-0">
+                    {activeMission.distanceM >= 1000
+                      ? `${(activeMission.distanceM / 1000).toFixed(1)} km`
+                      : `${activeMission.distanceM}m`}
+                  </span>
+                </div>
+              )}
+              {BUS_VEHICLE_IDS.has(activeVehicleId) && (
+                <div className="pointer-events-auto flex items-center gap-1 rounded-lg border border-white/15 bg-[#0a101f]/90 p-0.5 text-[9px] font-bold">
+                  {(['ordinary', 'limited', 'private'] as BusServiceType[]).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => onChangeBusServiceType(t)}
+                      className={`px-1.5 py-0.5 rounded transition-colors ${
+                        busServiceType === t
+                          ? 'bg-sky-500 text-slate-950'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {t === 'ordinary' ? 'ORD' : t === 'limited' ? 'LTD' : 'PVT'}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         ) : (
           <div className="pointer-events-auto rounded-xl border border-white/10 bg-[#0a101f]/88 px-3 py-2 shadow-lg min-w-0 max-w-[60vw] sm:max-w-xs">
@@ -954,10 +1096,31 @@ export default function GlobeOverlay({
             )}
           </button>
 
-          {/* `[Phone]` App Launcher (with subtle % ring ONLY while actively downloading) */}
+          {/* Pause / Resume Button during Drive mode */}
+          {driveMode && (
+            <button
+              type="button"
+              onClick={onTogglePause}
+              title={gamePaused ? 'Resume game' : 'Pause / Quit game'}
+              aria-label={gamePaused ? 'Resume game' : 'Pause game'}
+              className={`h-11 w-11 rounded-xl border flex items-center justify-center shadow-lg transition-colors shrink-0 ${
+                gamePaused
+                  ? 'border-emerald-400 bg-emerald-500/25 text-emerald-200'
+                  : 'border-white/15 bg-[#0a101f]/90 text-slate-200 hover:bg-[#131d36]'
+              }`}
+            >
+              {gamePaused ? (
+                <Play className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Pause className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+          )}
+
+          {/* `[Phone]` App Launcher (with static unread SMS badge & subtle % ring during downloads) */}
           <button
             type="button"
-            onClick={() => openPhoneAt('home')}
+            onClick={() => openPhoneAt(unreadSmsCount > 0 ? 'messages' : 'home')}
             title={
               activeDownloads.length > 0
                 ? `Downloading ${bgDownload?.target.name} (${primaryPct}%) — Open Phone`
@@ -995,6 +1158,11 @@ export default function GlobeOverlay({
               </>
             ) : (
               <Smartphone className="h-4 w-4 text-sky-400" aria-hidden="true" />
+            )}
+            {unreadSmsCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#ff2ea6] text-[10px] font-bold text-white flex items-center justify-center shadow">
+                {unreadSmsCount > 9 ? '9+' : unreadSmsCount}
+              </span>
             )}
           </button>
         </div>
@@ -1184,8 +1352,8 @@ export default function GlobeOverlay({
         )}
       </div>
 
-      {/* Persistent Right-Edge Zoom (+ / -) & Pin-Free ME Location Control (ALWAYS visible including Drive mode) */}
-      <div className="pointer-events-auto fixed right-2.5 sm:right-4 top-1/2 -translate-y-1/2 z-20 flex flex-col items-end gap-1.5">
+      {/* Persistent Right-Edge Zoom (+ / -) & Pin-Free ME Location Control (shifted high in landscape so zero overlap with Climb/pedals!) */}
+      <div className="pointer-events-auto fixed right-2 sm:right-4 top-14 translate-y-0 [@media(min-height:540px)]:top-1/2 [@media(min-height:540px)]:-translate-y-1/2 z-20 flex flex-col items-end gap-1.5">
         {locateError && (
           <div className="rounded-lg border border-amber-400/50 bg-[#0a101f]/95 px-2.5 py-1 text-[10px] font-medium text-amber-200 shadow-xl whitespace-nowrap">
             {locateError}
@@ -1248,6 +1416,34 @@ export default function GlobeOverlay({
           </div>
         )}
       </div>
+
+      {/* Pause / Resume / Quit Game Overlay Modal */}
+      {driveMode && gamePaused && !phoneOpen && (
+        <div className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#060913]/72 p-4">
+          <div className="w-full max-w-xs rounded-2xl border border-white/15 bg-[#0a101f] p-5 shadow-2xl space-y-3 text-center">
+            <h2 className="text-base font-bold text-white">Game Paused</h2>
+            <p className="text-xs text-slate-400">Engine audio is stopped while paused.</p>
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                onClick={onTogglePause}
+                className="w-full h-11 rounded-xl bg-emerald-500 text-sm font-bold text-slate-950 hover:bg-emerald-400 flex items-center justify-center gap-2"
+              >
+                <Play className="h-4 w-4" aria-hidden="true" />
+                <span>Resume / Continue</span>
+              </button>
+              <button
+                type="button"
+                onClick={onQuitGame}
+                className="w-full h-11 rounded-xl border border-red-400/50 bg-red-950/60 text-sm font-semibold text-red-200 hover:bg-red-900/70 flex items-center justify-center gap-2"
+              >
+                <Power className="h-4 w-4" aria-hidden="true" />
+                <span>Quit Game (Exit to Globe)</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* In-Game Smartphone Menu Overlay */}
       {phoneOpen && (
@@ -1314,6 +1510,42 @@ export default function GlobeOverlay({
           sensorAlert={telemetry.sensorAlert ?? null}
           isCurrentStreetLoaded={telemetry.viewMode === 'street' && telemetry.streetStatus !== 'loading'}
           viewMode={telemetry.viewMode}
+          phoneMessages={phoneMessages}
+          onClearPhoneMessages={onClearPhoneMessages}
+          gamePaused={gamePaused}
+          onTogglePause={onTogglePause}
+          onQuitGame={onQuitGame}
+          onNavigateToGeo={onNavigateToGeo}
+        />
+      )}
+
+      {/* 3D Globe Pin-Picking Banner */}
+      {globePickMode && (
+        <div className="pointer-events-auto fixed top-14 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 rounded-xl border border-[#ff2ea6]/70 bg-[#0a101f]/95 px-3 py-2 text-xs font-semibold text-white shadow-2xl">
+          <Globe2 className="h-4 w-4 text-[#ff2ea6] shrink-0" aria-hidden="true" />
+          <span>Tap anywhere on the globe to pin destination</span>
+          <button
+            type="button"
+            onClick={onCancelGlobePick}
+            className="ml-1 h-6 px-2 rounded-md border border-white/15 bg-[#060913] text-[10px] font-bold text-slate-200 hover:text-white"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {/* World Map & Search GPS Navigation Modal (opened by tapping circular minimap) */}
+      {worldNavOpen && (
+        <WorldNavModal
+          activeLayer={activeLayer}
+          playerLat={telemetry.centerLat}
+          playerLon={telemetry.centerLon}
+          isAir={activeVehicleId === 'helicopter' || activeVehicleId === 'airplane'}
+          activeDestination={geoNavDestination}
+          onNavigateTo={onNavigateToGeo}
+          onClearDestination={onClearDestination}
+          onPickOnGlobe={onStartGlobePick}
+          onClose={() => onSetWorldNavOpen(false)}
         />
       )}
     </div>
