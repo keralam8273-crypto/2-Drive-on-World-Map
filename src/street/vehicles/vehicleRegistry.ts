@@ -1,8 +1,11 @@
 import { classifyCountryZone, CountryVehicleZone } from '../regionProfile';
+import { AIRPLANE_SPEC, createAirplaneRig } from './airplane';
 import { AUTORICKSHAW_SPEC, createAutorickshawRig } from './autorickshaw';
 import { CAR_SPEC, createCarRig } from './car';
 import { createHelicopterRig, HELICOPTER_SPEC } from './helicopter';
 import { createJcbRig, JCB_SPEC } from './jcb';
+import { createTankerRig, TANKER_SPEC } from './tanker';
+import { createTractorRig, TRACTOR_SPEC } from './tractor';
 import { createKsrtcBusRig, KSRTC_BUS_SPEC } from './ksrtcBus';
 import { createLocalBusRig, LOCAL_BUS_SPEC } from './localBus';
 import { createLorryRig, LORRY_SPEC } from './lorry';
@@ -28,10 +31,11 @@ import { createSuvJeepRig, SUV_JEEP_SPEC } from './suvJeep';
 import { VehicleId, VehicleModelRig, VehicleSpec } from './vehicleTypes';
 
 export const VEHICLE_LIST: VehicleSpec[] = [
+  HELICOPTER_SPEC,
+  AIRPLANE_SPEC,
   CAR_SPEC,
   SUV_JEEP_SPEC,
   MOTORBIKE_SPEC,
-  HELICOPTER_SPEC,
   AUTORICKSHAW_SPEC,
   KSRTC_BUS_SPEC,
   LOCAL_BUS_SPEC,
@@ -44,6 +48,8 @@ export const VEHICLE_LIST: VehicleSpec[] = [
   SUPERCAR_SPEC,
   TUK_TUK_SPEC,
   LORRY_SPEC,
+  TANKER_SPEC,
+  TRACTOR_SPEC,
   JCB_SPEC,
 ];
 
@@ -52,6 +58,7 @@ export const VEHICLE_SPECS: Record<VehicleId, VehicleSpec> = {
   'suv-jeep': SUV_JEEP_SPEC,
   motorbike: MOTORBIKE_SPEC,
   helicopter: HELICOPTER_SPEC,
+  airplane: AIRPLANE_SPEC,
   autorickshaw: AUTORICKSHAW_SPEC,
   'ksrtc-bus': KSRTC_BUS_SPEC,
   'local-bus': LOCAL_BUS_SPEC,
@@ -64,6 +71,8 @@ export const VEHICLE_SPECS: Record<VehicleId, VehicleSpec> = {
   supercar: SUPERCAR_SPEC,
   'tuk-tuk': TUK_TUK_SPEC,
   lorry: LORRY_SPEC,
+  tanker: TANKER_SPEC,
+  tractor: TRACTOR_SPEC,
   jcb: JCB_SPEC,
 };
 
@@ -108,6 +117,8 @@ export function createVehicleRig(id: VehicleId): VehicleModelRig {
       return createMotorbikeRig();
     case 'helicopter':
       return createHelicopterRig();
+    case 'airplane':
+      return createAirplaneRig();
     case 'autorickshaw':
       return createAutorickshawRig();
     case 'ksrtc-bus':
@@ -132,6 +143,10 @@ export function createVehicleRig(id: VehicleId): VehicleModelRig {
       return createTukTukRig();
     case 'lorry':
       return createLorryRig();
+    case 'tanker':
+      return createTankerRig();
+    case 'tractor':
+      return createTractorRig();
     case 'jcb':
       return createJcbRig();
     case 'car':

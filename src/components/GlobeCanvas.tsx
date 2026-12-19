@@ -22,6 +22,7 @@ import {
 import { OsmTileManager, TileStats } from '../globe/tileManager';
 import { installGlobalErrorCapture, pushAppLog } from '../street/appLog';
 import { localMetersToLatLon } from '../street/elevationProvider';
+import { LiveMapOverlays } from '../street/liveMapOverlays';
 import { LiveMapSurface } from '../street/liveMapSurface';
 import { KNOWN_MAP_PLACES } from '../street/mapDirectBuilder';
 import { registerCachedPlace } from '../street/offlineCache';
@@ -75,6 +76,9 @@ export interface TelemetryState {
   carHeadingDeg?: number;
   currentRoadName?: string | null;
   currentLocalityName?: string | null;
+  stateName?: string | null;
+  countryName?: string | null;
+  sensorAlert?: string | null;
   playerMode: 'driving' | 'on-foot';
   altitudeAboveGroundM: number;
   activeVehicleCategory: VehicleCategory;
@@ -102,6 +106,7 @@ interface GlobeCanvasProps {
   autoSpin: boolean;
   forceOffline: boolean;
   driveMode: boolean;
+  autoDriveEnabled?: boolean;
   followCar: boolean;
   driveCameraMode: DriveCameraMode;
   activeVehicleId: VehicleId;
@@ -220,6 +225,7 @@ export default function GlobeCanvas({
   autoSpin,
   forceOffline,
   driveMode,
+  autoDriveEnabled = false,
   followCar,
   driveCameraMode,
   activeVehicleId,
@@ -256,6 +262,7 @@ export default function GlobeCanvas({
   const autoSpinRef = useRef(autoSpin);
   const forceOfflineRef = useRef(forceOffline);
   const driveModeRef = useRef(driveMode);
+  const autoDriveEnabledRef = useRef(autoDriveEnabled);
   const followCarRef = useRef(followCar);
   const driveCameraModeRef = useRef(driveCameraMode);
   const activeVehicleIdRef = useRef(activeVehicleId);
@@ -275,6 +282,7 @@ export default function GlobeCanvas({
   autoSpinRef.current = autoSpin;
   forceOfflineRef.current = forceOffline;
   driveModeRef.current = driveMode;
+  autoDriveEnabledRef.current = autoDriveEnabled;
   followCarRef.current = followCar;
   driveCameraModeRef.current = driveCameraMode;
   activeVehicleIdRef.current = activeVehicleId;
@@ -357,10 +365,10 @@ export default function GlobeCanvas({
     const scene = new THREE.Scene();
     scene.background = _spaceColor.clone();
 
-    const mapFog = new THREE.Fog(0xd9ecfb, 1800, 12500);
+    const mapFog = new THREE.Fog(0xd9ecfb, 520, 3800);
     const updateMapFogForDist = (distMeters: number) => {
-      mapFog.near = Math.max(900, distMeters * 1.45);
-      mapFog.far = Math.max(6800, Math.min(18000, distMeters * 7.5 + 7500));
+      mapFog.near = Math.max(420, distMeters * 1.1 + 260);
+      mapFog.far = Math.max(1950, Math.min(8200, distMeters * 3.8 + 1650));
     };
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
@@ -461,6 +469,12 @@ export default function GlobeCanvas({
     mapSurface.setForceOffline(forceOfflineRef.current);
     streetRoot.add(mapSurface.group);
 
+    const mapOverlays = new LiveMapOverlays(() => {
+      requestRender();
+    });
+    mapOverlays.setDrivingSide(drivingSideRef.current);
+    streetRoot.add(mapOverlays.group);
+
     const testCar = createTestCar(activeVehicleIdRef.current);
     if (vehicleColorRef.current) {
       testCar.setVehicleColor(vehicleColorRef.current);
@@ -480,16 +494,23 @@ export default function GlobeCanvas({
     let carPlacedInStreet = false;
     let carSpeedKmh = 0;
     let activeLocalityName: string | null = findNearestKnownPlace(DEFAULT_LAT, DEFAULT_LON);
+    let activeLocalScriptName: string | undefined;
+    let activeStateName: string | null = null;
+    let activeCountryName: string | null = null;
+    let currentSensorAlert: string | null = null;
     let activeStreetMarker: { title: string; subtitle?: string; lat: number; lon: number } | null = null;
     let userOrbiting = false;
     let lastOrbitDragMs = 0;
     let lastMapUpdateMs = 0;
     let lastReverseGeoKey = '';
-    const reverseGeoCache = new Map<string, string>();
+    const reverseGeoCache = new Map<
+      string,
+      { place: string; state: string; country: string; local?: string }
+    >();
 
-    const lookupPlaceNameAsync = (lat: number, lon: number) => {
+    const lookupPlaceNameAsync = (lat: number, lon: number, updateBoard = true) => {
       const localMatch = findNearestKnownPlace(lat, lon);
-      if (localMatch) {
+      if (localMatch && !activeLocalityName) {
         activeLocalityName = localMatch;
         mapSurface.setPlaceName(localMatch);
       }
@@ -497,8 +518,26 @@ export default function GlobeCanvas({
       const cellKey = `${Math.round(lat * 80)}:${Math.round(lon * 80)}`;
       const cached = reverseGeoCache.get(cellKey);
       if (cached) {
-        activeLocalityName = cached;
-        mapSurface.setPlaceName(cached);
+        activeLocalityName = cached.place;
+        activeStateName = cached.state;
+        activeCountryName = cached.country;
+        activeLocalScriptName = cached.local;
+        mapSurface.setPlaceName(cached.place);
+        if (updateBoard && viewMode === 'street') {
+          mapOverlays.setWelcomeBoard(
+            {
+              placeName: cached.place,
+              localName: cached.local,
+              stateName: cached.state,
+              countryName: cached.country,
+              lat,
+              lon,
+            },
+            testCar.state.x,
+            testCar.state.z,
+            testCar.state.heading,
+          );
+        }
         return;
       }
       if (cellKey === lastReverseGeoKey) return;
@@ -510,12 +549,38 @@ export default function GlobeCanvas({
         .then((json: { name?: string; address?: Record<string, string> } | null) => {
           if (!json || disposed) return;
           const a = json.address || {};
-          const label =
-            a.village || a.suburb || a.town || a.city_district || a.city || json.name || a.county || a.state;
-          if (label) {
-            reverseGeoCache.set(cellKey, label);
-            activeLocalityName = label;
-            mapSurface.setPlaceName(label);
+          const place =
+            a.village ||
+            a.suburb ||
+            a.town ||
+            a.city_district ||
+            a.city ||
+            json.name ||
+            localMatch ||
+            `${lat.toFixed(3)}, ${lon.toFixed(3)}`;
+          const state = a.state || a.region || a.province || a.county || 'Region';
+          const country = a.country || 'Earth';
+          const local = activeStreetMarker?.subtitle;
+          reverseGeoCache.set(cellKey, { place, state, country, local });
+          activeLocalityName = place;
+          activeStateName = state;
+          activeCountryName = country;
+          activeLocalScriptName = local;
+          mapSurface.setPlaceName(place);
+          if (viewMode === 'street') {
+            mapOverlays.setWelcomeBoard(
+              {
+                placeName: place,
+                localName: local,
+                stateName: state,
+                countryName: country,
+                lat,
+                lon,
+              },
+              testCar.state.x,
+              testCar.state.z,
+              testCar.state.heading,
+            );
             pushTelemetry(true);
           }
         })
@@ -666,12 +731,14 @@ export default function GlobeCanvas({
 
       testCar.shiftOrigin(focusX, focusZ);
       vehicleDispatch.shiftOrigin(focusX, focusZ);
+      mapOverlays.shiftOrigin(focusX, focusZ);
       controls.target.x -= focusX;
       controls.target.z -= focusZ;
       camera.position.x -= focusX;
       camera.position.z -= focusZ;
       mapSurface.setAnchor(streetAnchorLat, streetAnchorLon, activeLocalityName || undefined);
-      lookupPlaceNameAsync(streetAnchorLat, streetAnchorLon);
+      mapOverlays.setAnchor(streetAnchorLat, streetAnchorLon);
+      lookupPlaceNameAsync(streetAnchorLat, streetAnchorLon, false);
     };
 
     const getBoardableVehicleInfo = () => {
@@ -741,7 +808,23 @@ export default function GlobeCanvas({
       mapSurface.setAnchor(lat, lon, activeLocalityName);
       mapSurface.setLayer(layerRef.current);
       mapSurface.setForceOffline(forceOfflineRef.current);
-      lookupPlaceNameAsync(lat, lon);
+      mapOverlays.setAnchor(lat, lon);
+      mapOverlays.setDrivingSide(drivingSideRef.current);
+      mapOverlays.setWelcomeBoard(
+        {
+          placeName: activeLocalityName,
+          localName: activeStreetMarker?.subtitle || activeLocalScriptName,
+          stateName: activeStateName || 'Region',
+          countryName: activeCountryName || 'Earth',
+          lat,
+          lon,
+        },
+        testCar.state.x,
+        testCar.state.z,
+        testCar.state.heading,
+      );
+      mapOverlays.ensureAreaLoaded(lat, lon, forceOfflineRef.current, testCar.state.x, testCar.state.z);
+      lookupPlaceNameAsync(lat, lon, true);
 
       controls.enablePan = true;
       controls.screenSpacePanning = false;
@@ -794,7 +877,7 @@ export default function GlobeCanvas({
       updateMapFogForDist(dist);
       applyLightingForMode('street', solarLightingRef.current, dist / 1000);
 
-      mapSurface.update(lat, lon, 0, 0, dist);
+      mapSurface.update(lat, lon, 0, 0, dist, testCar.state.heading, testCar.state.speedMps);
 
       // Register visited spot lightly for Phone Places list without blocking
       if (activeStreetMarker?.title) {
@@ -911,6 +994,12 @@ export default function GlobeCanvas({
         const headingDeg = (((-testCar.state.heading * 180) / Math.PI) % 360 + 360) % 360;
         const activeSpec = testCar.getVehicleSpec();
 
+        const nearestRoadName = mapOverlays.findNearestRoadName(focusPlayerX, focusPlayerZ);
+        const approachingSig =
+          driveModeRef.current && testCar.group.visible && activeSpec.category !== 'air'
+            ? mapOverlays.getApproachingSignal(testCar.state.x, testCar.state.z, testCar.state.heading)
+            : null;
+
         onTelemetryRef.current({
           cursorLat,
           cursorLon,
@@ -928,21 +1017,24 @@ export default function GlobeCanvas({
           streetStatusDetail:
             prog.loading > 0
               ? `Loading ${prog.activeLabel} (${prog.loaded}/${prog.total})`
-              : `Live ${layerRef.current.shortName} · Z${approxZoom}`,
-          elevationSource: null,
+              : `${mapOverlays.getStageLabel()} · Z${approxZoom}`,
+          elevationSource: mapOverlays.getElevationSource(),
           regionLabel: activeLocalityName,
-          buildingCount: 0,
+          buildingCount: mapOverlays.getBuildingCount(),
           carSpeedKmh,
           carInWater: false,
           carHeadingDeg: headingDeg,
-          currentRoadName: null,
+          currentRoadName: nearestRoadName,
           currentLocalityName: activeLocalityName,
+          stateName: activeStateName,
+          countryName: activeCountryName,
+          sensorAlert: currentSensorAlert,
           playerMode: 'driving',
           altitudeAboveGroundM: Math.round(testCar.state.altitudeAboveGround),
           activeVehicleCategory: activeSpec.category,
           dispatchState: vehicleDispatch.getSnapshot(),
           nearBoardableVehicle: getBoardableVehicleInfo(),
-          approachingSignal: null,
+          approachingSignal: approachingSig,
         });
         return;
       }
@@ -980,6 +1072,11 @@ export default function GlobeCanvas({
         buildingCount: 0,
         carSpeedKmh: 0,
         carInWater: false,
+        currentRoadName: null,
+        currentLocalityName: nearbyName,
+        stateName: null,
+        countryName: null,
+        sensorAlert: null,
         playerMode: 'driving',
         altitudeAboveGroundM: 0,
         activeVehicleCategory: getVehicleSpec(activeVehicleIdRef.current).category,
@@ -1039,25 +1136,154 @@ export default function GlobeCanvas({
           const curPlayerX = driveModeRef.current ? testCar.state.x : controls.target.x;
           const curPlayerZ = driveModeRef.current ? testCar.state.z : controls.target.z;
 
+          // Update live 3D overlays: traffic, signals, windmills, lighthouses, airports, sky aircraft
+          mapOverlays.update(delta, curPlayerX, curPlayerZ);
+          const trafficColliders = mapOverlays.getTrafficColliders();
+          const overlayRoads = mapOverlays.getRoads();
+          const overlayOff = mapOverlays.getChunkOffset();
+
           const dispSnap = vehicleDispatch.update(
             delta,
             null,
-            [],
-            0,
-            0,
+            overlayRoads,
+            overlayOff.x,
+            overlayOff.z,
             curPlayerX,
             curPlayerZ,
             null,
-            [],
+            trafficColliders,
           );
           if (dispSnap.status !== 'idle') drivingActive = true;
+          // Keep animation loop alive for smooth ambient traffic, windmills, beacons, and sky planes
+          if (!isSoftwareGl) drivingActive = true;
 
+          currentSensorAlert = null;
           if (driveModeRef.current && testCar.group.visible) {
-            const inp = driveInputRef.current;
-            const move = testCar.step(delta, inp, null, [], 0, 0, null, []);
-            carSpeedKmh = move.speedKmh;
+            const rawInp = driveInputRef.current;
             const spec = testCar.getVehicleSpec();
-            const throttling = inp.forward || inp.backward || Boolean(inp.climb);
+            let effectiveInp: DriveInputState = rawInp;
+
+            // Forward collision/proximity sensor + red-light detection (ground vehicles)
+            if (spec.category !== 'air') {
+              const fwdX = -Math.sin(testCar.state.heading);
+              const fwdZ = -Math.cos(testCar.state.heading);
+              let obstacleAhead = false;
+              let minObsDist = 15;
+              for (let c = 0; c < trafficColliders.length; c++) {
+                const col = trafficColliders[c];
+                const dx = col.cx - testCar.state.x;
+                const dz = col.cz - testCar.state.z;
+                if (dx * dx + dz * dz > 400) continue;
+                const along = dx * fwdX + dz * fwdZ;
+                const lat = Math.abs(-dx * fwdZ + dz * fwdX);
+                const clearance = Math.max(col.halfW, col.halfD) + spec.halfLength + 3.8;
+                if (along > 0 && along < Math.max(10.5, clearance + 3.5) && lat < spec.halfWidth + 2.1) {
+                  obstacleAhead = true;
+                  if (along < minObsDist) minObsDist = along;
+                }
+              }
+
+              const sigAhead = mapOverlays.getApproachingSignal(
+                testCar.state.x,
+                testCar.state.z,
+                testCar.state.heading,
+              );
+              const redAhead =
+                sigAhead !== null &&
+                (sigAhead.color === 'red' || sigAhead.color === 'yellow') &&
+                sigAhead.distanceM <= 26;
+
+              if (obstacleAhead) {
+                currentSensorAlert = `Sensor Brake (${Math.max(1, Math.round(minObsDist))}m ahead)`;
+              } else if (redAhead && sigAhead) {
+                currentSensorAlert =
+                  sigAhead.color === 'red'
+                    ? `RED LIGHT — STOP (${sigAhead.distanceM}m)`
+                    : `YELLOW — SLOW (${sigAhead.distanceM}m)`;
+              }
+
+              const manualSteer =
+                rawInp.left ||
+                rawInp.right ||
+                (typeof rawInp.steerAnalog === 'number' && Math.abs(rawInp.steerAnalog) > 0.12);
+
+              if (autoDriveEnabledRef.current) {
+                let autoSteer = 0;
+                // Follow nearest detected road segment forward tangent smoothly
+                if (!manualSteer && overlayRoads.length > 0) {
+                  const lx = testCar.state.x - overlayOff.x;
+                  const lz = testCar.state.z - overlayOff.z;
+                  let bestD = 32;
+                  let targetTx = fwdX;
+                  let targetTz = fwdZ;
+                  for (let i = 0; i < overlayRoads.length; i++) {
+                    const r = overlayRoads[i];
+                    for (let j = 1; j < r.points.length; j++) {
+                      const [x0, z0] = r.points[j - 1];
+                      const [x1, z1] = r.points[j];
+                      const rdx = x1 - x0;
+                      const rdz = z1 - z0;
+                      const lenSq = rdx * rdx + rdz * rdz || 1;
+                      const t = Math.max(0, Math.min(1, ((lx - x0) * rdx + (lz - z0) * rdz) / lenSq));
+                      const px = x0 + t * rdx;
+                      const pz = z0 + t * rdz;
+                      const d = Math.hypot(lx - px, lz - pz);
+                      if (d < bestD) {
+                        bestD = d;
+                        const slen = Math.sqrt(lenSq);
+                        let tx = rdx / slen;
+                        let tz = rdz / slen;
+                        if (tx * fwdX + tz * fwdZ < 0) {
+                          tx = -tx;
+                          tz = -tz;
+                        }
+                        // Blend slightly toward the road centerline so car stays neatly on road
+                        const toRoadX = px - lx;
+                        const toRoadZ = pz - lz;
+                        const blendX = tx + toRoadX * 0.06;
+                        const blendZ = tz + toRoadZ * 0.06;
+                        const bl = Math.hypot(blendX, blendZ) || 1;
+                        targetTx = blendX / bl;
+                        targetTz = blendZ / bl;
+                      }
+                    }
+                  }
+                  const targetHeading = Math.atan2(-targetTx, -targetTz);
+                  let hDiff = ((targetHeading - testCar.state.heading + Math.PI) % (Math.PI * 2)) - Math.PI;
+                  if (hDiff < -Math.PI) hDiff += Math.PI * 2;
+                  autoSteer = THREE.MathUtils.clamp(hDiff * 2.1, -1, 1);
+                }
+
+                const mustStop = obstacleAhead || redAhead || rawInp.backward || rawInp.brake;
+                effectiveInp = {
+                  ...rawInp,
+                  forward: !mustStop,
+                  brake: obstacleAhead || redAhead || rawInp.brake,
+                  steerAnalog: manualSteer ? rawInp.steerAnalog : autoSteer,
+                };
+              } else if (obstacleAhead && !rawInp.backward && testCar.state.speedMps > 2.0) {
+                // Active forward collision prevention braking even in manual mode
+                effectiveInp = {
+                  ...rawInp,
+                  forward: false,
+                  brake: true,
+                };
+              }
+            }
+
+            // Keep elevation = null so road driving physics stay strictly flat & level (zero tilt!)
+            const move = testCar.step(
+              delta,
+              effectiveInp,
+              null,
+              overlayRoads,
+              overlayOff.x,
+              overlayOff.z,
+              null,
+              trafficColliders,
+            );
+            carSpeedKmh = move.speedKmh;
+            const throttling = effectiveInp.forward || effectiveInp.backward || Boolean(effectiveInp.climb);
             vehicleAudio.updateEngine(
               spec.category === 'air'
                 ? Math.max(Math.abs(testCar.state.speedMps), testCar.state.altitudeAboveGround > 0.5 ? 12 : 0)
@@ -1069,14 +1295,14 @@ export default function GlobeCanvas({
 
             drivingActive =
               drivingActive ||
-              inp.forward ||
-              inp.backward ||
-              inp.left ||
-              inp.right ||
-              inp.brake ||
-              Boolean(inp.climb) ||
-              Boolean(inp.descend) ||
-              (typeof inp.steerAnalog === 'number' && Math.abs(inp.steerAnalog) > 0.04) ||
+              effectiveInp.forward ||
+              effectiveInp.backward ||
+              effectiveInp.left ||
+              effectiveInp.right ||
+              effectiveInp.brake ||
+              Boolean(effectiveInp.climb) ||
+              Boolean(effectiveInp.descend) ||
+              (typeof effectiveInp.steerAnalog === 'number' && Math.abs(effectiveInp.steerAnalog) > 0.04) ||
               testCar.state.altitudeAboveGround > 0.1 ||
               Math.abs(testCar.state.speedMps) > 0.08;
 
@@ -1199,9 +1425,18 @@ export default function GlobeCanvas({
             const liveFocusX = driveModeRef.current ? testCar.state.x : controls.target.x;
             const liveFocusZ = driveModeRef.current ? testCar.state.z : controls.target.z;
             const liveGeo = localMetersToLatLon(liveFocusX, liveFocusZ, streetAnchorLat, streetAnchorLon);
-            mapSurface.update(liveGeo.lat, liveGeo.lon, liveFocusX, liveFocusZ, curStreetDist);
+            mapSurface.update(
+              liveGeo.lat,
+              liveGeo.lon,
+              liveFocusX,
+              liveFocusZ,
+              curStreetDist,
+              testCar.state.heading,
+              testCar.state.speedMps,
+            );
+            mapOverlays.ensureAreaLoaded(liveGeo.lat, liveGeo.lon, forceOfflineRef.current, liveFocusX, liveFocusZ);
             if (!findNearestKnownPlace(liveGeo.lat, liveGeo.lon) && nowMs % 3000 < 200) {
-              lookupPlaceNameAsync(liveGeo.lat, liveGeo.lon);
+              lookupPlaceNameAsync(liveGeo.lat, liveGeo.lon, false);
             }
           }
 
@@ -1606,7 +1841,8 @@ export default function GlobeCanvas({
         testCar.setVehicleColor(hex);
         requestRender();
       },
-      setDrivingSide: (_side: DrivingSide) => {
+      setDrivingSide: (side: DrivingSide) => {
+        mapOverlays.setDrivingSide(side);
         requestRender();
       },
       setQuality: (q: GraphicsQuality) => {
@@ -1678,7 +1914,16 @@ export default function GlobeCanvas({
           const focusX = driveModeRef.current ? testCar.state.x : controls.target.x;
           const focusZ = driveModeRef.current ? testCar.state.z : controls.target.z;
           const geo = localMetersToLatLon(focusX, focusZ, streetAnchorLat, streetAnchorLon);
-          mapSurface.update(geo.lat, geo.lon, focusX, focusZ, camera.position.distanceTo(controls.target));
+          mapSurface.update(
+            geo.lat,
+            geo.lon,
+            focusX,
+            focusZ,
+            camera.position.distanceTo(controls.target),
+            testCar.state.heading,
+            testCar.state.speedMps,
+          );
+          mapOverlays.clearAndReload(geo.lat, geo.lon, forceOfflineRef.current, focusX, focusZ);
         }
         pushAppLog('info', 'system', 'Refreshed map tiles view');
         requestRender();
@@ -1800,6 +2045,7 @@ export default function GlobeCanvas({
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
 
       mapSurface.dispose();
+      mapOverlays.dispose();
       vehicleAudio.dispose();
       vehicleDispatch.dispose();
       testCar.dispose();
@@ -1852,6 +2098,10 @@ export default function GlobeCanvas({
   useEffect(() => {
     engineRef.current?.setDriveMode(driveMode);
   }, [driveMode]);
+
+  useEffect(() => {
+    if (autoDriveEnabled) engineRef.current?.wakeLoop();
+  }, [autoDriveEnabled]);
 
   useEffect(() => {
     engineRef.current?.setDriveCameraMode(driveCameraMode);

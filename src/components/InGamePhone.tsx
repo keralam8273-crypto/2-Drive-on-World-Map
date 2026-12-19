@@ -2,11 +2,17 @@ import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   AlertTriangle,
   ArrowLeft,
+  BatteryCharging,
+  BatteryMedium,
+  Bot,
   Camera,
   Car,
   CheckCircle2,
   ChevronLeft,
+  Cloud,
+  CloudRain,
   Compass,
+  Construction,
   Copy,
   Crosshair,
   Download,
@@ -14,6 +20,7 @@ import {
   FileText,
   Gauge,
   Globe2,
+  Grid,
   Info,
   Layers,
   LocateFixed,
@@ -29,13 +36,18 @@ import {
   Route,
   Search,
   Settings,
+  ShieldAlert,
+  Signal,
   Sliders,
   Smartphone,
+  Sun,
   Trash2,
+  Users,
   Volume2,
   VolumeX,
   Wifi,
   WifiOff,
+  Wind,
   X,
 } from 'lucide-react';
 import type { BackgroundDownloadJob } from '../App';
@@ -84,6 +96,11 @@ import type { DriveCameraMode } from './GlobeCanvas';
 
 export type PhoneAppId =
   | 'home'
+  | 'other-apps'
+  | 'crane'
+  | 'call'
+  | 'messages'
+  | 'contacts'
   | 'drive'
   | 'vehicles'
   | 'whereami'
@@ -107,6 +124,8 @@ interface InGamePhoneProps {
   autoSpin: boolean;
   onToggleAutoSpin: () => void;
   driveMode: boolean;
+  autoDriveEnabled?: boolean;
+  onToggleAutoDrive?: () => void;
   onToggleDriveMode: () => void;
   driveCameraMode: DriveCameraMode;
   onCycleDriveCamera: () => void;
@@ -117,6 +136,7 @@ interface InGamePhoneProps {
   onHorn: () => void;
   onEnterVehicle: () => void;
   activeVehicleId: VehicleId;
+  onSelectVehicleDirect?: (id: VehicleId) => void;
   onRequestDispatchVehicle: (id: VehicleId) => void;
   dispatchState: VehicleDispatchSnapshot;
   vehicleControlSettings: VehicleControlSettings;
@@ -156,8 +176,110 @@ interface InGamePhoneProps {
   currentRoadName: string | null;
   currentLocalityName: string | null;
   currentRegionLabel: string | null;
+  stateName?: string | null;
+  countryName?: string | null;
+  elevationSource?: 'terrarium' | 'procedural' | null;
+  sensorAlert?: string | null;
   isCurrentStreetLoaded: boolean;
   viewMode: 'orbital' | 'street';
+}
+
+interface LiveWeatherState {
+  tempC: number;
+  windKmh: number;
+  label: string;
+  kind: 'sun' | 'cloud' | 'rain';
+}
+
+const WEATHER_CELL_CACHE = new Map<string, LiveWeatherState>();
+
+function decodeWmoCode(code: number): { label: string; kind: 'sun' | 'cloud' | 'rain' } {
+  if (code === 0) return { label: 'Clear Sky', kind: 'sun' };
+  if (code <= 3) return { label: 'Partly Cloudy', kind: 'cloud' };
+  if (code <= 48) return { label: 'Misty / Fog', kind: 'cloud' };
+  if (code <= 67) return { label: 'Rain', kind: 'rain' };
+  if (code <= 77) return { label: 'Snow', kind: 'cloud' };
+  if (code <= 82) return { label: 'Showers', kind: 'rain' };
+  return { label: 'Thunderstorm', kind: 'rain' };
+}
+
+function getVehicleEmoji(id: VehicleId): string {
+  switch (id) {
+    case 'helicopter':
+      return '🚁';
+    case 'airplane':
+      return '✈️';
+    case 'car':
+      return '🚗';
+    case 'suv-jeep':
+      return '🚙';
+    case 'supercar':
+      return '🏎️';
+    case 'motorbike':
+      return '🏍️';
+    case 'ksrtc-bus':
+    case 'local-bus':
+    case 'double-decker':
+      return '🚌';
+    case 'autorickshaw':
+    case 'tuk-tuk':
+      return '🛺';
+    case 'tanker':
+    case 'lorry':
+      return '🚛';
+    case 'tractor':
+      return '🚜';
+    case 'jcb':
+      return '🏗️';
+    case 'pickup':
+    case 'kei-van':
+      return '🛻';
+    case 'london-cab':
+    case 'nyc-taxi':
+    case 'jdm-taxi':
+      return '🚕';
+    default:
+      return '🚘';
+  }
+}
+
+const CONTACT_NAMES = [
+  'Arjun Nair',
+  'Meera Menon',
+  'Rafi K.',
+  'Suresh Babu',
+  'Ananya S.',
+  'Faisal V.',
+  'Kiran Dev',
+  'Neha Rao',
+  'Devika P.',
+  'Haris M.',
+  'Samir K.',
+  'Lakshmi N.',
+];
+
+function getCountryDialPrefix(zone: string): string {
+  switch (zone) {
+    case 'india':
+      return '+91';
+    case 'uk':
+      return '+44';
+    case 'usa':
+      return '+1';
+    case 'japan':
+      return '+81';
+    case 'thailand':
+      return '+66';
+    default:
+      return '+49';
+  }
+}
+
+function buildRandomPhone(zone: string, seed: number): string {
+  const prefix = getCountryDialPrefix(zone);
+  const a = 91000 + ((seed * 4827) % 8999);
+  const b = 10000 + ((seed * 7919 + 1234) % 89999);
+  return `${prefix} ${a} ${b}`;
 }
 
 interface SearchSuggestion {
@@ -584,6 +706,8 @@ export default function InGamePhone({
   autoSpin,
   onToggleAutoSpin,
   driveMode,
+  autoDriveEnabled = false,
+  onToggleAutoDrive,
   onToggleDriveMode,
   driveCameraMode,
   onCycleDriveCamera,
@@ -594,6 +718,7 @@ export default function InGamePhone({
   onHorn,
   onEnterVehicle,
   activeVehicleId,
+  onSelectVehicleDirect,
   onRequestDispatchVehicle,
   dispatchState,
   vehicleControlSettings,
@@ -622,12 +747,22 @@ export default function InGamePhone({
   currentRoadName,
   currentLocalityName,
   currentRegionLabel,
+  stateName,
+  countryName,
+  elevationSource,
+  sensorAlert,
   isCurrentStreetLoaded,
   viewMode,
 }: InGamePhoneProps) {
   const [activeApp, setActiveApp] = useState<PhoneAppId>(initialApp);
+  const [nowTime, setNowTime] = useState<Date>(() => new Date());
+  const [batteryPct, setBatteryPct] = useState<number>(92);
+  const [batteryCharging, setBatteryCharging] = useState<boolean>(false);
+  const [liveWeather, setLiveWeather] = useState<LiveWeatherState | null>(null);
+  const [weatherStatus, setWeatherStatus] = useState<'loading' | 'ready' | 'offline'>('loading');
   const [cacheJustCleared, setCacheJustCleared] = useState(false);
   const [spotRefreshedFeedback, setSpotRefreshedFeedback] = useState(false);
+  const [craneFeedback, setCraneFeedback] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const [logCopied, setLogCopied] = useState(false);
   const [logs, setLogs] = useState<AppLogEntry[]>(() => getAppLogs());
@@ -670,7 +805,93 @@ export default function InGamePhone({
     });
   }, []);
 
+  // Real live clock updater
+  useEffect(() => {
+    const id = window.setInterval(() => setNowTime(new Date()), 15000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Read device battery status when browser exposes it
+  useEffect(() => {
+    const nav = navigator as unknown as {
+      getBattery?: () => Promise<{
+        level: number;
+        charging: boolean;
+        addEventListener: (ev: string, fn: () => void) => void;
+      }>;
+    };
+    if (typeof nav.getBattery !== 'function') return;
+    let alive = true;
+    void nav.getBattery().then((bat) => {
+      if (!alive) return;
+      const sync = () => {
+        if (!alive) return;
+        setBatteryPct(Math.round(bat.level * 100));
+        setBatteryCharging(bat.charging);
+      };
+      sync();
+      bat.addEventListener('levelchange', sync);
+      bat.addEventListener('chargingchange', sync);
+    }).catch(() => {
+      // ignore unsupported battery API errors
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // Real live Weather via Open-Meteo (free, zero API key required)
+  useEffect(() => {
+    const cellKey = `${Math.round(currentLat * 20)}:${Math.round(currentLon * 20)}`;
+    const cached = WEATHER_CELL_CACHE.get(cellKey);
+    if (cached) {
+      setLiveWeather(cached);
+      setWeatherStatus('ready');
+      return;
+    }
+    if (forceOffline || !navigator.onLine) {
+      setWeatherStatus('offline');
+      return;
+    }
+    const ctrl = new AbortController();
+    setWeatherStatus('loading');
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${currentLat.toFixed(3)}&longitude=${currentLon.toFixed(3)}&current=temperature_2m,weather_code,wind_speed_10m`;
+    void fetch(url, { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json: { current?: { temperature_2m: number; weather_code: number; wind_speed_10m: number } } | null) => {
+        if (ctrl.signal.aborted || !json?.current) {
+          if (!ctrl.signal.aborted) setWeatherStatus('offline');
+          return;
+        }
+        const meta = decodeWmoCode(json.current.weather_code);
+        const w: LiveWeatherState = {
+          tempC: Math.round(json.current.temperature_2m),
+          windKmh: Math.round(json.current.wind_speed_10m),
+          label: meta.label,
+          kind: meta.kind,
+        };
+        WEATHER_CELL_CACHE.set(cellKey, w);
+        setLiveWeather(w);
+        setWeatherStatus('ready');
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setWeatherStatus('offline');
+      });
+    return () => ctrl.abort();
+  }, [currentLat, currentLon, forceOffline]);
+
   const regionalFleet = useMemo(() => getVehiclesForLocation(currentLat, currentLon), [currentLat, currentLon]);
+  const vehicleContacts = useMemo(() => {
+    return regionalFleet.vehicles.map((v, idx) => {
+      const name = CONTACT_NAMES[idx % CONTACT_NAMES.length];
+      return {
+        spec: v,
+        driverName: name,
+        phone: buildRandomPhone(regionalFleet.zone, idx + 1 + Math.round(Math.abs(currentLat + currentLon))),
+        emoji: getVehicleEmoji(v.id),
+      };
+    });
+  }, [regionalFleet, currentLat, currentLon]);
   const cachedMbText = cacheStats ? `${(cacheStats.totalBytes / (1024 * 1024)).toFixed(1)} MB` : '0.0 MB';
   const activeJobsCount = bgDownloads.filter((j) => j.status === 'downloading').length;
 
@@ -978,13 +1199,23 @@ export default function InGamePhone({
   const currentWheelStyle = getWheelStyleForVehicle(vehicleControlSettings, activeVehicleId);
   const currentVehicleColor = vehicleControlSettings.perVehicleColor[activeVehicleId] || '';
 
-  const launcherApps: {
+  const clockText = nowTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const dateText = nowTime.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' });
+  const locationLine = [areaDisplay, stateName, countryName].filter(Boolean).join(' · ');
+
+  const otherAppsList: {
     id: PhoneAppId;
     label: string;
     color: string;
     badge?: string;
     icon: ReactNode;
   }[] = [
+    {
+      id: 'crane',
+      label: 'Crane',
+      color: 'from-amber-500 to-orange-600',
+      icon: <Construction className="h-5 w-5 text-white" aria-hidden="true" />,
+    },
     {
       id: 'drive',
       label: 'Drive & Cam',
@@ -993,7 +1224,7 @@ export default function InGamePhone({
     },
     {
       id: 'vehicles',
-      label: 'Vehicles',
+      label: 'Customize',
       color: 'from-emerald-500 to-teal-600',
       badge: dispatchState.status === 'arrived' ? 'Ready' : undefined,
       icon: <Car className="h-5 w-5 text-white" aria-hidden="true" />,
@@ -1001,7 +1232,7 @@ export default function InGamePhone({
     {
       id: 'whereami',
       label: 'Where Am I',
-      color: 'from-amber-500 to-orange-600',
+      color: 'from-yellow-500 to-amber-600',
       icon: <LocateFixed className="h-5 w-5 text-white" aria-hidden="true" />,
     },
     {
@@ -1040,8 +1271,13 @@ export default function InGamePhone({
 
   const appTitleMap: Record<PhoneAppId, string> = {
     home: 'TerraPhone',
+    'other-apps': 'Other Apps',
+    crane: 'Crane Rescue',
+    call: 'Call Dispatch',
+    messages: 'Messages',
+    contacts: 'Contacts',
     drive: 'Drive & Camera',
-    vehicles: 'Vehicles & Controls',
+    vehicles: 'Vehicle Controls',
     whereami: 'Where Am I',
     gps: 'GPS Places',
     downloads: 'Region Downloads',
@@ -1055,10 +1291,32 @@ export default function InGamePhone({
       <div
         role="dialog"
         aria-label="In-Game Smartphone Menu"
-        className="w-full max-w-[372px] h-[min(620px,calc(100dvh-1.5rem))] rounded-[30px] border-2 border-slate-700/90 bg-[#090e1a] shadow-2xl flex flex-col overflow-hidden text-slate-100"
+        className="w-full max-w-[372px] h-[min(640px,calc(100dvh-1.5rem))] rounded-[32px] border-2 border-slate-700/90 bg-[#090e1a] shadow-2xl flex flex-col overflow-hidden text-slate-100"
       >
-        {/* Top Phone Header Bar */}
-        <div className="px-4 pt-3 pb-2.5 border-b border-white/10 bg-[#060913] flex items-center justify-between gap-2 shrink-0">
+        {/* Realistic Phone Status Bar */}
+        <div className="px-4 pt-2 pb-1 bg-[#050811] flex items-center justify-between text-[11px] font-semibold text-slate-200 shrink-0 select-none">
+          <span className="font-mono-tabular tracking-tight">{clockText}</span>
+          <div className="h-3.5 w-16 rounded-full bg-slate-900 border border-white/10" aria-hidden="true" />
+          <div className="flex items-center gap-1.5 text-[10px]">
+            <Signal className="h-3 w-3 text-slate-200" aria-hidden="true" />
+            {forceOffline ? (
+              <WifiOff className="h-3 w-3 text-amber-400" aria-hidden="true" />
+            ) : (
+              <Wifi className="h-3 w-3 text-slate-200" aria-hidden="true" />
+            )}
+            <span className="font-mono-tabular flex items-center gap-0.5 text-slate-100">
+              {batteryCharging ? (
+                <BatteryCharging className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+              ) : (
+                <BatteryMedium className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
+              )}
+              <span>{batteryPct}%</span>
+            </span>
+          </div>
+        </div>
+
+        {/* App Navigation Header */}
+        <div className="px-4 py-2 border-b border-white/10 bg-[#060913] flex items-center justify-between gap-2 shrink-0">
           {activeApp !== 'home' ? (
             <button
               type="button"
@@ -1070,10 +1328,10 @@ export default function InGamePhone({
               <span>Home</span>
             </button>
           ) : (
-            <div className="flex items-center gap-2 min-w-0">
-              <Smartphone className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
-              <span className="text-xs font-semibold tracking-wide text-slate-100 truncate">
-                TerraPhone
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Smartphone className="h-3.5 w-3.5 text-sky-400 shrink-0" aria-hidden="true" />
+              <span className="text-xs font-semibold tracking-wide text-slate-200 truncate">
+                {dateText}
               </span>
             </div>
           )}
@@ -1094,26 +1352,67 @@ export default function InGamePhone({
 
         {/* App Body */}
         <div className="flex-1 overflow-y-auto thin-scroll p-3.5 space-y-3">
-          {/* HOME APP LAUNCHER */}
+          {/* REDESIGNED HOME SCREEN */}
           {activeApp === 'home' && (
             <>
-              <div className="rounded-2xl border border-white/10 bg-gradient-to-br from-[#0e192f] to-[#081020] p-3.5 space-y-2">
-                <div className="flex items-center justify-between text-[11px] text-slate-400">
-                  <span className="truncate">{areaDisplay}</span>
-                  <span className="font-mono-tabular text-sky-300 shrink-0">{carSpeedKmh} km/h</span>
+              {/* Hero Time, Date, Location & Live Weather Widget */}
+              <div className="rounded-3xl border border-white/12 bg-gradient-to-br from-[#0f2242] via-[#0c1a33] to-[#081020] p-4 shadow-xl space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="font-mono-tabular text-4xl font-bold tracking-tight text-white leading-none">
+                      {clockText}
+                    </div>
+                    <div className="text-xs font-medium text-sky-200 mt-1">{dateText}</div>
+                  </div>
+                  <div className="text-right">
+                    {liveWeather && weatherStatus === 'ready' ? (
+                      <div className="flex flex-col items-end">
+                        <div className="flex items-center gap-1.5 text-white">
+                          {liveWeather.kind === 'rain' ? (
+                            <CloudRain className="h-5 w-5 text-sky-300" aria-hidden="true" />
+                          ) : liveWeather.kind === 'cloud' ? (
+                            <Cloud className="h-5 w-5 text-slate-200" aria-hidden="true" />
+                          ) : (
+                            <Sun className="h-5 w-5 text-amber-300" aria-hidden="true" />
+                          )}
+                          <span className="font-mono-tabular text-2xl font-bold leading-none">
+                            {liveWeather.tempC}°C
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-300 mt-1">{liveWeather.label}</div>
+                        <div className="text-[10px] text-slate-400 flex items-center gap-1">
+                          <Wind className="h-2.5 w-2.5" aria-hidden="true" />
+                          <span>{liveWeather.windKmh} km/h</span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-[10px] text-slate-400 mt-1">
+                        {weatherStatus === 'loading' ? 'Weather...' : 'Offline'}
+                      </div>
+                    )}
+                  </div>
                 </div>
-                <div className="text-xs font-semibold text-white truncate">
-                  {activeSpec.name} · {roadDisplay}
-                </div>
-                <div className="flex items-center justify-between text-[10px] font-mono-tabular text-slate-400">
-                  <span>
-                    {formatCoord(currentLat, 'N', 'S')}, {formatCoord(currentLon, 'E', 'W')}
-                  </span>
-                  <span>{compassText}</span>
+
+                <div className="h-px bg-white/10" />
+
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                    <MapPin className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{locationLine}</span>
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] font-mono-tabular text-slate-300 pl-5">
+                    <span>
+                      {formatCoord(currentLat, 'N', 'S')}, {formatCoord(currentLon, 'E', 'W')}
+                    </span>
+                    <span>{compassText}</span>
+                  </div>
+                  <div className="text-[10px] text-slate-400 pl-5 truncate">
+                    {roadDisplay} · {carSpeedKmh} km/h
+                  </div>
                 </div>
               </div>
 
-              {/* Quick Arrive Alert inside Home */}
+              {/* Arrive Alert Banner */}
               {dispatchState.status === 'arrived' && (
                 <button
                   type="button"
@@ -1128,32 +1427,337 @@ export default function InGamePhone({
                 </button>
               )}
 
-              {/* App Grid */}
-              <div className="grid grid-cols-3 gap-2.5 pt-1">
-                {launcherApps.map((app) => (
-                  <button
-                    key={app.id}
-                    type="button"
-                    onClick={() => setActiveApp(app.id)}
-                    className="relative flex flex-col items-center gap-1.5 rounded-2xl border border-white/8 bg-[#0d1527]/75 hover:bg-[#13203b] hover:border-sky-400/45 py-3 px-1.5 transition-colors"
+              {/* Auto-Drive & Proximity Sensor Toggle Card */}
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleAutoDrive?.();
+                }}
+                className={`w-full rounded-2xl border p-3.5 flex items-center justify-between gap-3 text-left transition-colors ${
+                  autoDriveEnabled
+                    ? 'border-emerald-400/75 bg-emerald-500/18'
+                    : 'border-white/12 bg-[#0d1527] hover:bg-[#13203b]'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className={`h-10 w-10 rounded-xl flex items-center justify-center shrink-0 ${
+                      autoDriveEnabled ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-sky-300'
+                    }`}
                   >
-                    <div
-                      className={`h-11 w-11 rounded-2xl bg-gradient-to-br ${app.color} flex items-center justify-center shadow-lg`}
-                    >
-                      {app.icon}
+                    <Bot className="h-5 w-5" aria-hidden="true" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-white">
+                      Auto-Drive {autoDriveEnabled ? 'Active' : 'Off'}
                     </div>
-                    <span className="text-[11px] font-medium text-slate-200 truncate w-full text-center">
-                      {app.label}
-                    </span>
-                    {app.badge && (
-                      <span className="absolute top-1.5 right-1.5 rounded-full bg-amber-400 px-1.5 py-0.5 text-[9px] font-bold text-slate-950 leading-none">
-                        {app.badge}
-                      </span>
-                    )}
-                  </button>
-                ))}
+                    <div className="text-[10px] text-slate-300 truncate">
+                      Follows roads, stops at red lights &amp; traffic
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className={`px-2.5 py-1 rounded-full text-[10px] font-bold shrink-0 ${
+                    autoDriveEnabled ? 'bg-emerald-400 text-slate-950' : 'bg-white/10 text-slate-300'
+                  }`}
+                >
+                  {autoDriveEnabled ? 'ON' : 'OFF'}
+                </span>
+              </button>
+
+              {/* Current Vehicle Status + Other Apps Button */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveApp('contacts')}
+                  className="rounded-2xl border border-white/10 bg-[#0d1527] hover:border-sky-400/45 p-3 text-left space-y-1 transition-colors"
+                >
+                  <div className="text-xl leading-none">{getVehicleEmoji(activeVehicleId)}</div>
+                  <div className="text-xs font-semibold text-white truncate">{activeSpec.shortName}</div>
+                  <div className="text-[10px] text-sky-300">Switch Vehicle</div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveApp('other-apps')}
+                  className="rounded-2xl border border-sky-400/40 bg-gradient-to-br from-sky-500/20 to-indigo-500/20 hover:border-sky-300 p-3 text-left space-y-1 transition-colors"
+                >
+                  <Grid className="h-5 w-5 text-sky-300" aria-hidden="true" />
+                  <div className="text-xs font-bold text-white">Other Apps</div>
+                  <div className="text-[10px] text-slate-300">Crane, GPS, Settings</div>
+                </button>
               </div>
             </>
+          )}
+
+          {/* OTHER APPS FOLDER */}
+          {activeApp === 'other-apps' && (
+            <div className="grid grid-cols-3 gap-2.5 pt-1">
+              {otherAppsList.map((app) => (
+                <button
+                  key={app.id}
+                  type="button"
+                  onClick={() => setActiveApp(app.id)}
+                  className="relative flex flex-col items-center gap-1.5 rounded-2xl border border-white/8 bg-[#0d1527]/85 hover:bg-[#13203b] hover:border-sky-400/45 py-3 px-1.5 transition-colors"
+                >
+                  <div
+                    className={`h-11 w-11 rounded-2xl bg-gradient-to-br ${app.color} flex items-center justify-center shadow-lg`}
+                  >
+                    {app.icon}
+                  </div>
+                  <span className="text-[11px] font-medium text-slate-200 truncate w-full text-center">
+                    {app.label}
+                  </span>
+                  {app.badge && (
+                    <span className="absolute top-1.5 right-1.5 rounded-full bg-amber-400 px-1.5 py-0.5 text-[9px] font-bold text-slate-950 leading-none">
+                      {app.badge}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* DEDICATED CRANE APP */}
+          {activeApp === 'crane' && (
+            <div className="space-y-3">
+              <div className="rounded-2xl border border-amber-400/40 bg-gradient-to-br from-amber-500/15 to-[#0d1527] p-4 text-center space-y-2">
+                <Construction className="h-9 w-9 text-amber-400 mx-auto" aria-hidden="true" />
+                <div className="text-sm font-bold text-white">Crane Rescue Service</div>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  Lifts and resets your {activeSpec.name} completely upright and level at your current map spot if stuck.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCraneRelocate();
+                    setCraneFeedback(true);
+                    window.setTimeout(() => {
+                      setCraneFeedback(false);
+                      onClose();
+                    }, 700);
+                  }}
+                  className="mt-2 w-full h-11 rounded-xl bg-amber-500 text-xs font-bold text-slate-950 hover:bg-amber-400 shadow-lg"
+                >
+                  {craneFeedback ? 'Lifting Vehicle...' : 'Lift & Re-level Now'}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onRefreshCurrentSpot();
+                  setSpotRefreshedFeedback(true);
+                  window.setTimeout(() => setSpotRefreshedFeedback(false), 1600);
+                }}
+                className="w-full h-10 rounded-xl border border-sky-400/45 bg-sky-500/15 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 flex items-center justify-center gap-1.5"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{spotRefreshedFeedback ? 'Refreshing Area...' : 'Refresh Map Here'}</span>
+              </button>
+            </div>
+          )}
+
+          {/* CALL APP (Quick Dial & Rapid Vehicle Dispatch) */}
+          {activeApp === 'call' && (
+            <div className="space-y-3">
+              <div className="rounded-2xl border border-white/10 bg-[#0d1527] p-3 text-center space-y-1">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Quick Dispatch Dialer
+                </div>
+                <div className="text-xs text-slate-300">{locationLine}</div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {regionalFleet.vehicles.slice(0, 6).map((spec) => {
+                  const vid = spec.id;
+                  return (
+                    <button
+                      key={vid}
+                      type="button"
+                      onClick={() => {
+                        setDispatchSms({
+                          vehicleId: vid,
+                          vehicleName: spec.name,
+                          area: areaDisplay,
+                          road: roadDisplay,
+                        });
+                        onRequestDispatchVehicle(vid);
+                      }}
+                      className="h-16 rounded-2xl border border-emerald-400/35 bg-[#0d1527] hover:bg-emerald-500/15 p-2.5 flex flex-col items-center justify-center gap-1 transition-colors"
+                    >
+                      <span className="text-xl leading-none">{getVehicleEmoji(vid)}</span>
+                      <span className="text-[11px] font-semibold text-white truncate max-w-full">
+                        Call {spec.shortName}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveApp('crane')}
+                className="w-full h-11 rounded-xl border border-amber-400/45 bg-amber-500/15 text-xs font-semibold text-amber-200 flex items-center justify-center gap-2"
+              >
+                <Construction className="h-4 w-4" aria-hidden="true" />
+                <span>Call Crane Rescue</span>
+              </button>
+            </div>
+          )}
+
+          {/* MESSAGES APP */}
+          {activeApp === 'messages' && (
+            <div className="space-y-2.5">
+              <div className="rounded-2xl border border-emerald-400/35 bg-[#0b1f1c] p-3 space-y-1">
+                <div className="flex items-center justify-between text-[10px] text-emerald-300 font-semibold">
+                  <span>Welcome Service</span>
+                  <span className="font-mono-tabular">{clockText}</span>
+                </div>
+                <div className="text-xs font-bold text-white">Welcome to {areaDisplay}</div>
+                <div className="text-[11px] text-slate-200">
+                  {[stateName, countryName].filter(Boolean).join(', ') || 'Global Live Map'}
+                </div>
+                <div className="text-[10px] font-mono-tabular text-amber-200 pt-0.5">
+                  {formatCoord(currentLat, 'N', 'S')}, {formatCoord(currentLon, 'E', 'W')}
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  Elevation: {elevationSource === 'terrarium' ? 'NASA/Terrarium DEM' : 'Level live map'}
+                </div>
+              </div>
+
+              {sensorAlert && (
+                <div className="rounded-2xl border border-amber-400/50 bg-amber-950/50 p-3 flex items-start gap-2">
+                  <ShieldAlert className="h-4 w-4 text-amber-400 mt-0.5 shrink-0" aria-hidden="true" />
+                  <div className="text-[11px] text-amber-100">
+                    <div className="font-bold">Safety Sensor Alert</div>
+                    <div>{sensorAlert}</div>
+                  </div>
+                </div>
+              )}
+
+              {(dispatchSms || dispatchState.status !== 'idle') && (
+                <div className="rounded-2xl border border-sky-400/40 bg-[#0c1a2e] p-3 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-semibold text-sky-300">
+                    <span>{dispatchState.vehicleName || dispatchSms?.vehicleName}</span>
+                    <span className="font-mono-tabular">
+                      {dispatchState.status === 'arrived'
+                        ? 'Arrived!'
+                        : dispatchState.status === 'en-route'
+                          ? `${dispatchState.distanceMeters}m · ${dispatchState.etaSeconds}s`
+                          : 'Sent'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-200">
+                    {dispatchState.status === 'arrived'
+                      ? `${dispatchState.vehicleName} is ready nearby! Tap below to switch.`
+                      : `Dispatched to ${dispatchSms?.area || areaDisplay}. ${
+                          dispatchState.vehicleId === 'airplane'
+                            ? 'Aircraft is orbiting overhead.'
+                            : 'Heading straight to your position.'
+                        }`}
+                  </p>
+                  {dispatchState.status === 'arrived' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onEnterVehicle();
+                        onClose();
+                      }}
+                      className="w-full h-8 rounded-lg bg-emerald-500 text-[11px] font-bold text-slate-950"
+                    >
+                      Switch to {dispatchState.vehicleName}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="rounded-2xl border border-white/10 bg-[#0d1527] p-3 text-[11px] text-slate-300 space-y-1">
+                <div className="font-semibold text-white">Auto-Drive Control</div>
+                <p>
+                  Auto-Drive is currently <strong>{autoDriveEnabled ? 'ON' : 'OFF'}</strong>. It follows roads, obeys red lights, and brakes before traffic.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* CONTACTS APP (Regional Vehicles Styled as Random Phone Contacts with Emoji Avatars) */}
+          {activeApp === 'contacts' && (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between text-[11px] text-slate-400 px-0.5">
+                <span>Region: {COUNTRY_ZONE_LABELS[regionalFleet.zone]}</span>
+                <span>{vehicleContacts.length} contacts</span>
+              </div>
+              <div className="space-y-2">
+                {vehicleContacts.map((c) => {
+                  const isCurrent = c.spec.id === activeVehicleId;
+                  const isDispatched =
+                    dispatchState.status !== 'idle' && dispatchState.vehicleId === c.spec.id;
+                  return (
+                    <div
+                      key={c.spec.id}
+                      className={`rounded-2xl border p-2.5 flex items-center gap-2.5 ${
+                        isCurrent
+                          ? 'border-sky-400/65 bg-sky-500/12'
+                          : isDispatched
+                            ? 'border-emerald-400/65 bg-emerald-500/12'
+                            : 'border-white/10 bg-[#0d1527]'
+                      }`}
+                    >
+                      <div className="h-11 w-11 rounded-full bg-slate-800 border border-white/15 flex items-center justify-center text-2xl shrink-0">
+                        {c.emoji}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-bold text-white truncate">
+                          {c.driverName} · {c.spec.shortName}
+                        </div>
+                        <div className="text-[10px] font-mono-tabular text-slate-400 truncate">
+                          {c.phone}
+                        </div>
+                        <div className="text-[9px] text-slate-400 truncate">
+                          {c.spec.category === 'air'
+                            ? c.spec.id === 'airplane'
+                              ? 'Orbits overhead on call'
+                              : 'Hovers & lands on call'
+                            : `${Math.round(c.spec.maxForwardSpeed * 3.6)} km/h`}
+                        </div>
+                      </div>
+                      <div className="flex flex-col gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (onSelectVehicleDirect) {
+                              onSelectVehicleDirect(c.spec.id);
+                              onClose();
+                            }
+                          }}
+                          className={`h-7 px-2.5 rounded-lg text-[10px] font-bold ${
+                            isCurrent
+                              ? 'bg-sky-500 text-slate-950'
+                              : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                          }`}
+                        >
+                          {isCurrent ? 'Active' : 'Use'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDispatchSms({
+                              vehicleId: c.spec.id,
+                              vehicleName: c.spec.name,
+                              area: areaDisplay,
+                              road: roadDisplay,
+                            });
+                            onRequestDispatchVehicle(c.spec.id);
+                            setActiveApp('messages');
+                          }}
+                          className="h-6 px-2 rounded-lg border border-sky-400/45 bg-sky-500/15 text-[9px] font-semibold text-sky-200 hover:bg-sky-500/25"
+                        >
+                          {isDispatched ? 'En Route' : 'Call'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           )}
 
           {/* DRIVE & CAMERA APP */}
@@ -2457,6 +3061,60 @@ export default function InGamePhone({
               </p>
             </div>
           )}
+        </div>
+
+        {/* Fixed Smartphone Bottom Dock: Call · Messages · Contacts */}
+        <div className="px-5 py-2.5 border-t border-white/10 bg-[#050811] flex items-center justify-around shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveApp('call')}
+            aria-label="Open Call app"
+            className={`flex flex-col items-center gap-1 px-4 py-1.5 rounded-2xl transition-colors ${
+              activeApp === 'call'
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : 'text-slate-300 hover:bg-white/5'
+            }`}
+          >
+            <div className="h-9 w-9 rounded-2xl bg-gradient-to-br from-emerald-500 to-green-600 flex items-center justify-center shadow-lg">
+              <PhoneCall className="h-4.5 w-4.5 text-white" aria-hidden="true" />
+            </div>
+            <span className="text-[10px] font-semibold">Call</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveApp('messages')}
+            aria-label="Open Messages app"
+            className={`relative flex flex-col items-center gap-1 px-4 py-1.5 rounded-2xl transition-colors ${
+              activeApp === 'messages'
+                ? 'bg-sky-500/20 text-sky-300'
+                : 'text-slate-300 hover:bg-white/5'
+            }`}
+          >
+            <div className="h-9 w-9 rounded-2xl bg-gradient-to-br from-sky-500 to-blue-600 flex items-center justify-center shadow-lg">
+              <MessageSquare className="h-4.5 w-4.5 text-white" aria-hidden="true" />
+            </div>
+            <span className="text-[10px] font-semibold">Messages</span>
+            {(dispatchState.status === 'arrived' || Boolean(sensorAlert)) && (
+              <span className="absolute top-1 right-3 h-2.5 w-2.5 rounded-full bg-red-500 border border-[#050811]" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveApp('contacts')}
+            aria-label="Open Contacts app"
+            className={`flex flex-col items-center gap-1 px-4 py-1.5 rounded-2xl transition-colors ${
+              activeApp === 'contacts'
+                ? 'bg-amber-500/20 text-amber-300'
+                : 'text-slate-300 hover:bg-white/5'
+            }`}
+          >
+            <div className="h-9 w-9 rounded-2xl bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center shadow-lg">
+              <Users className="h-4.5 w-4.5 text-white" aria-hidden="true" />
+            </div>
+            <span className="text-[10px] font-semibold">Contacts</span>
+          </button>
         </div>
       </div>
     </div>

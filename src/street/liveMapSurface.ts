@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { OsmLayerConfig } from '../globe/osmLayers';
+import { localMetersToLatLon } from './elevationProvider';
 import {
   computeCoveringTiles,
   getLoadedStreetTileImage,
@@ -347,7 +348,15 @@ export class LiveMapSurface {
     oldTex?.dispose();
   }
 
-  public update(focusLat: number, focusLon: number, focusX: number, focusZ: number, camDistMeters: number): LiveMapSurfaceProgress {
+  public update(
+    focusLat: number,
+    focusLon: number,
+    focusX: number,
+    focusZ: number,
+    camDistMeters: number,
+    headingRad = 0,
+    speedMps = 0,
+  ): LiveMapSurfaceProgress {
     if (this.disposed) return this.lastProgress;
     this.frameCounter += 1;
     this.baseMesh.position.set(focusX, -0.35, focusZ);
@@ -361,9 +370,22 @@ export class LiveMapSurface {
     let activeLabelLoading = '';
 
     const visibleKeys = new Set<string>();
+    const fwdX = -Math.sin(headingRad);
+    const fwdZ = -Math.cos(headingRad);
 
     for (const ring of rings) {
       const coords = computeCoveringTiles(focusLat, focusLon, ring.halfExtentM, ring.z);
+      // Sort tiles closest to slightly-ahead point first so direction of travel fills crisply
+      const leadBiasM = Math.min(ring.halfExtentM * 0.45, 95 + Math.abs(speedMps) * 14);
+      const biasX = focusX + fwdX * leadBiasM;
+      const biasZ = focusZ + fwdZ * leadBiasM;
+      coords.sort((a, b) => {
+        const ba = tileBoundsLocalMeters(ring.z, a.x, a.y, this.anchorLat, this.anchorLon);
+        const bb = tileBoundsLocalMeters(ring.z, b.x, b.y, this.anchorLat, this.anchorLon);
+        const da = Math.hypot((ba.x0 + ba.x1) * 0.5 - biasX, (ba.z0 + ba.z1) * 0.5 - biasZ);
+        const db = Math.hypot((bb.x0 + bb.x1) * 0.5 - biasX, (bb.z0 + bb.z1) * 0.5 - biasZ);
+        return da - db;
+      });
       // Cap tiles per ring to stay ultra smooth on mobile & software WebGL
       const maxPerRing = ring.z <= 13 ? 16 : ring.z <= 15 ? 25 : 25;
       const slice = coords.length > maxPerRing ? coords.slice(0, maxPerRing) : coords;
@@ -380,6 +402,32 @@ export class LiveMapSurface {
             activeLabelLoading = `${this.placeName} · ${ring.label} (Z${ring.z})`;
           }
         }
+      }
+    }
+
+    // Background directional preloading: quietly fetch tiles ahead along the facing heading
+    if (!this.forceOffline && navigator.onLine) {
+      const lookAheadDist = Math.min(1800, Math.max(260, 260 + Math.abs(speedMps) * 28));
+      const aheadGeo = localMetersToLatLon(
+        focusX + fwdX * lookAheadDist,
+        focusZ + fwdZ * lookAheadDist,
+        this.anchorLat,
+        this.anchorLon,
+      );
+      const preloadZ = Math.min(16, this.layer.maxZoom);
+      const aheadTiles = computeCoveringTiles(aheadGeo.lat, aheadGeo.lon, 520, preloadZ).slice(0, 6);
+      for (const at of aheadTiles) {
+        const existingKey = `${this.layer.id}/${preloadZ}/${at.x}/${at.y}`;
+        if (visibleKeys.has(existingKey) || this.tiles.has(existingKey)) continue;
+        void loadStreetTileImage(
+          this.layer,
+          preloadZ,
+          at.x,
+          at.y,
+          false,
+          undefined,
+          `${this.placeName} · Ahead Z${preloadZ}`,
+        );
       }
     }
 

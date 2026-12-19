@@ -11,7 +11,9 @@ import {
   Info,
   LocateFixed,
   Minus,
+  Plane,
   Plus,
+  ShieldAlert,
   Smartphone,
   Volume2,
   X,
@@ -55,6 +57,8 @@ interface GlobeOverlayProps {
   forceOffline: boolean;
   onToggleForceOffline: () => void;
   driveMode: boolean;
+  autoDriveEnabled: boolean;
+  onToggleAutoDrive: () => void;
   onToggleDriveMode: () => void;
   followCar: boolean;
   onToggleFollowCar: () => void;
@@ -80,6 +84,8 @@ interface GlobeOverlayProps {
   onResetView: () => void;
   onRefreshCurrentSpot: () => void;
   activeVehicleId: VehicleId;
+  onQuickSwitchVehicle: () => void;
+  onSelectVehicleDirect: (id: VehicleId) => void;
   onRequestDispatchVehicle: (id: VehicleId) => void;
   vehicleControlSettings: VehicleControlSettings;
   onUpdateVehicleControlSettings: (next: VehicleControlSettings) => void;
@@ -332,6 +338,8 @@ export default function GlobeOverlay({
   forceOffline,
   onToggleForceOffline,
   driveMode,
+  autoDriveEnabled,
+  onToggleAutoDrive,
   onToggleDriveMode,
   followCar,
   onToggleFollowCar,
@@ -349,6 +357,8 @@ export default function GlobeOverlay({
   onResetView,
   onRefreshCurrentSpot,
   activeVehicleId,
+  onQuickSwitchVehicle,
+  onSelectVehicleDirect,
   onRequestDispatchVehicle,
   vehicleControlSettings,
   onUpdateVehicleControlSettings,
@@ -792,7 +802,15 @@ export default function GlobeOverlay({
             </div>
 
             {telemetry.approachingSignal && (
-              <div className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-[#0a101f]/90 px-2.5 py-1 shadow-lg text-xs">
+              <div
+                className={`inline-flex items-center gap-2 rounded-lg border px-2.5 py-1 shadow-lg text-xs ${
+                  telemetry.approachingSignal.color === 'red'
+                    ? 'border-red-400/70 bg-red-950/92'
+                    : telemetry.approachingSignal.color === 'yellow'
+                      ? 'border-amber-400/70 bg-amber-950/90'
+                      : 'border-white/15 bg-[#0a101f]/90'
+                }`}
+              >
                 <span
                   className={`h-3 w-3 rounded-full shrink-0 ${
                     telemetry.approachingSignal.color === 'red'
@@ -802,12 +820,28 @@ export default function GlobeOverlay({
                         : 'bg-emerald-400 shadow-[0_0_8px_#10b981]'
                   }`}
                 />
-                <span className="font-semibold text-slate-100 uppercase text-[11px]">
-                  {telemetry.approachingSignal.color}
+                <span className="font-bold text-slate-100 uppercase text-[11px]">
+                  {telemetry.approachingSignal.color === 'red'
+                    ? 'RED — STOP'
+                    : telemetry.approachingSignal.color === 'yellow'
+                      ? 'YELLOW — SLOW'
+                      : 'GREEN'}
                 </span>
-                <span className="font-mono-tabular text-[11px] text-slate-300">
+                <span className="font-mono-tabular text-[11px] text-slate-200">
                   {telemetry.approachingSignal.distanceM}m
                 </span>
+              </div>
+            )}
+
+            {telemetry.sensorAlert && !telemetry.approachingSignal && (
+              <div className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/65 bg-amber-950/92 px-2.5 py-1 shadow-lg text-[11px] font-semibold text-amber-200">
+                <ShieldAlert className="h-3.5 w-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+                <span>{telemetry.sensorAlert}</span>
+              </div>
+            )}
+            {autoDriveEnabled && (
+              <div className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/55 bg-[#062b22]/92 px-2.5 py-0.5 shadow text-[10px] font-bold text-emerald-300 uppercase tracking-wide w-fit">
+                Auto-Drive On
               </div>
             )}
           </div>
@@ -849,15 +883,43 @@ export default function GlobeOverlay({
             </button>
           )}
 
-          {!driveMode && (
+          {!driveMode ? (
             <button
               type="button"
               onClick={onToggleDriveMode}
-              title="Drive directly on the map"
+              title="Fly Helicopter or drive directly on the map"
               className="h-11 rounded-xl border border-emerald-400/55 bg-[#0a101f]/92 px-3 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/20 shadow-lg flex items-center gap-1.5 shrink-0"
             >
-              <Car className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>Drive</span>
+              {activeVehicleId === 'helicopter' ? (
+                <Plane className="h-4 w-4 shrink-0" aria-hidden="true" />
+              ) : (
+                <Car className="h-4 w-4 shrink-0" aria-hidden="true" />
+              )}
+              <span>{activeVehicleId === 'helicopter' ? 'Fly Heli' : 'Drive'}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onQuickSwitchVehicle}
+              title={
+                activeVehicleId === 'helicopter'
+                  ? 'Switch to Car'
+                  : 'Switch to Helicopter'
+              }
+              aria-label="Quick switch between Helicopter and Car"
+              className="h-11 rounded-xl border border-sky-400/55 bg-[#0a101f]/92 px-2.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/20 shadow-lg flex items-center gap-1.5 shrink-0"
+            >
+              {activeVehicleId === 'helicopter' ? (
+                <>
+                  <Car className="h-4 w-4 text-emerald-300 shrink-0" aria-hidden="true" />
+                  <span className="hidden sm:inline">Car</span>
+                </>
+              ) : (
+                <>
+                  <Plane className="h-4 w-4 text-sky-300 shrink-0" aria-hidden="true" />
+                  <span className="hidden sm:inline">Heli</span>
+                </>
+              )}
             </button>
           )}
 
@@ -1203,6 +1265,8 @@ export default function GlobeOverlay({
           autoSpin={autoSpin}
           onToggleAutoSpin={onToggleAutoSpin}
           driveMode={driveMode}
+          autoDriveEnabled={autoDriveEnabled}
+          onToggleAutoDrive={onToggleAutoDrive}
           onToggleDriveMode={onToggleDriveMode}
           driveCameraMode={driveCameraMode}
           onCycleDriveCamera={onCycleDriveCamera}
@@ -1213,6 +1277,7 @@ export default function GlobeOverlay({
           onHorn={onHorn}
           onEnterVehicle={onEnterVehicle}
           activeVehicleId={activeVehicleId}
+          onSelectVehicleDirect={onSelectVehicleDirect}
           onRequestDispatchVehicle={onRequestDispatchVehicle}
           dispatchState={telemetry.dispatchState}
           vehicleControlSettings={vehicleControlSettings}
@@ -1243,6 +1308,10 @@ export default function GlobeOverlay({
           currentRoadName={telemetry.currentRoadName ?? null}
           currentLocalityName={telemetry.currentLocalityName ?? telemetry.regionLabel ?? null}
           currentRegionLabel={telemetry.regionLabel}
+          stateName={telemetry.stateName ?? null}
+          countryName={telemetry.countryName ?? null}
+          elevationSource={telemetry.elevationSource ?? null}
+          sensorAlert={telemetry.sensorAlert ?? null}
           isCurrentStreetLoaded={telemetry.viewMode === 'street' && telemetry.streetStatus !== 'loading'}
           viewMode={telemetry.viewMode}
         />

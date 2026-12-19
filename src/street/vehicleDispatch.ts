@@ -74,6 +74,8 @@ export function createVehicleDispatchManager(): VehicleDispatchManager {
   let etaSeconds = 0;
   let arrivalTargetX = 0;
   let arrivalTargetZ = 0;
+  let orbitAngle = 0;
+  let isOrbitingPlane = false;
 
   const disposeRig = () => {
     if (activeRig) {
@@ -93,6 +95,8 @@ export function createVehicleDispatchManager(): VehicleDispatchManager {
     altitudeAboveGround = 0;
     distanceMeters = 0;
     etaSeconds = 0;
+    orbitAngle = 0;
+    isOrbitingPlane = false;
   };
 
   const snapshot = (): VehicleDispatchSnapshot => ({
@@ -158,15 +162,17 @@ export function createVehicleDispatchManager(): VehicleDispatchManager {
       arrivalTargetZ = lzZ;
 
       if (spec.category === 'air') {
-        // Helicopter flies in from ~135m skyward and descends to land cleanly near the player
+        const isPlane = nextId === 'airplane';
+        isOrbitingPlane = false;
         const spawnAng = playerHeading + Math.PI * 0.85;
-        x = playerX - Math.sin(spawnAng) * 135;
-        z = playerZ - Math.cos(spawnAng) * 135;
-        altitudeAboveGround = 52;
+        const spawnDist = isPlane ? 250 : 135;
+        x = playerX - Math.sin(spawnAng) * spawnDist;
+        z = playerZ - Math.cos(spawnAng) * spawnDist;
+        altitudeAboveGround = isPlane ? 46 : 52;
         const groundY = sampleDrivableGroundY(x, z, elevation, roads, chunkOffsetX, chunkOffsetZ);
         y = groundY + altitudeAboveGround;
         heading = Math.atan2(-(arrivalTargetX - x), -(arrivalTargetZ - z));
-        speedMps = 22;
+        speedMps = isPlane ? 36 : 22;
       } else {
         // Ground vehicle spawns ~85-115m away on the cleanest road corridor and drives in
         let bestSpawn: { x: number; z: number; heading: number; y: number; dist: number } | null = null;
@@ -223,7 +229,63 @@ export function createVehicleDispatchManager(): VehicleDispatchManager {
       if (status === 'idle' || !vehicleId || !activeRig) return snapshot();
 
       const spec = getVehicleSpec(vehicleId);
-      const isHeli = spec.category === 'air';
+      const isPlane = vehicleId === 'airplane';
+      const isHeli = spec.category === 'air' && !isPlane;
+
+      // Airplanes NEVER hover motionless in mid-air: they circle continuously overhead in a smooth banked turn!
+      if (isPlane) {
+        const orbitRadius = 68;
+        const orbitAlt = 44;
+        const groundY = sampleDrivableGroundY(playerX, playerZ, elevation, roads, chunkOffsetX, chunkOffsetZ);
+        if (isOrbitingPlane || status === 'arrived') {
+          status = 'arrived';
+          isOrbitingPlane = true;
+          orbitAngle += dt * 0.56;
+          const targetX = playerX + Math.cos(orbitAngle) * orbitRadius;
+          const targetZ = playerZ + Math.sin(orbitAngle) * orbitRadius;
+          const tx = -Math.sin(orbitAngle);
+          const tz = Math.cos(orbitAngle);
+          x = THREE.MathUtils.damp(x, targetX, 6.0, dt);
+          z = THREE.MathUtils.damp(z, targetZ, 6.0, dt);
+          altitudeAboveGround = THREE.MathUtils.damp(altitudeAboveGround, orbitAlt, 3.0, dt);
+          y = groundY + altitudeAboveGround;
+          heading = Math.atan2(-tx, -tz);
+          speedMps = 36;
+          distanceMeters = Math.hypot(x - playerX, z - playerZ);
+          etaSeconds = 0;
+          group.position.set(x, y, z);
+          group.rotation.y = heading;
+          group.rotation.x = 0.02;
+          group.rotation.z = 0.34; // realistic inward banked turn
+          return snapshot();
+        }
+
+        const toDestX = playerX - x;
+        const toDestZ = playerZ - z;
+        const dist = Math.hypot(toDestX, toDestZ);
+        distanceMeters = dist;
+        if (dist <= orbitRadius + 8) {
+          isOrbitingPlane = true;
+          orbitAngle = Math.atan2(z - playerZ, x - playerX);
+          status = 'arrived';
+          etaSeconds = 0;
+          return snapshot();
+        }
+        const desiredHeading = Math.atan2(-toDestX, -toDestZ);
+        const hDiff = Math.atan2(Math.sin(desiredHeading - heading), Math.cos(desiredHeading - heading));
+        heading += THREE.MathUtils.clamp(hDiff, -dt * 1.4, dt * 1.4);
+        speedMps = 42;
+        x += -Math.sin(heading) * speedMps * dt;
+        z += -Math.cos(heading) * speedMps * dt;
+        altitudeAboveGround = THREE.MathUtils.damp(altitudeAboveGround, orbitAlt, 2.5, dt);
+        y = groundY + altitudeAboveGround;
+        etaSeconds = Math.max(1, (dist - orbitRadius) / speedMps);
+        group.position.set(x, y, z);
+        group.rotation.y = heading;
+        group.rotation.x = -0.04;
+        group.rotation.z = THREE.MathUtils.clamp(hDiff * 1.4, -0.35, 0.35);
+        return snapshot();
+      }
 
       if (status === 'arrived') {
         distanceMeters = Math.hypot(x - playerX, z - playerZ);

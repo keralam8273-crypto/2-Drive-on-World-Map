@@ -68,9 +68,10 @@ export default function App() {
   const [forceOffline, setForceOffline] = useState(false);
 
   const [driveMode, setDriveMode] = useState(false);
+  const [autoDriveEnabled, setAutoDriveEnabled] = useState(false);
   const [followCar, setFollowCar] = useState(true);
   const [driveCameraMode, setDriveCameraMode] = useState<DriveCameraMode>('chase');
-  const [activeVehicleId, setActiveVehicleId] = useState<VehicleId>('car');
+  const [activeVehicleId, setActiveVehicleId] = useState<VehicleId>('helicopter');
   const [vehicleControlSettings, setVehicleControlSettings] = useState<VehicleControlSettings>(
     loadVehicleControlSettings,
   );
@@ -130,9 +131,12 @@ export default function App() {
     carHeadingDeg: 0,
     currentRoadName: null,
     currentLocalityName: null,
+    stateName: null,
+    countryName: null,
+    sensorAlert: null,
     playerMode: 'driving',
     altitudeAboveGroundM: 0,
-    activeVehicleCategory: 'car',
+    activeVehicleCategory: 'air',
     dispatchState: {
       status: 'idle',
       vehicleId: null,
@@ -213,10 +217,45 @@ export default function App() {
     setActiveVehicleId(vehicleId);
   }, []);
 
+  const handleSelectVehicleDirect = useCallback(
+    (vehicleId: VehicleId) => {
+      resetDriveInputs();
+      setActiveVehicleId(vehicleId);
+      setDriveMode(true);
+      if (vehicleId === 'helicopter' || vehicleId === 'airplane') {
+        setAutoDriveEnabled(false);
+      }
+      setDriveWakeNonce((n) => n + 1);
+    },
+    [resetDriveInputs],
+  );
+
+  const handleQuickSwitchVehicle = useCallback(() => {
+    resetDriveInputs();
+    setActiveVehicleId((prev) => (prev === 'helicopter' ? 'car' : 'helicopter'));
+    setDriveMode(true);
+    setDriveWakeNonce((n) => n + 1);
+  }, [resetDriveInputs]);
+
+  const handleToggleAutoDrive = useCallback(() => {
+    setAutoDriveEnabled((prev) => {
+      const next = !prev;
+      if (next) {
+        setDriveMode(true);
+        setActiveVehicleId((curr) => (curr === 'helicopter' || curr === 'airplane' ? 'car' : curr));
+        setDriveWakeNonce((n) => n + 1);
+      }
+      return next;
+    });
+  }, []);
+
   const handleToggleDriveMode = useCallback(() => {
     resetDriveInputs();
     setPhoneOpen(false);
-    setDriveMode((prev) => !prev);
+    setDriveMode((prev) => {
+      if (prev) setAutoDriveEnabled(false);
+      return !prev;
+    });
   }, [resetDriveInputs]);
 
   const handleCycleDriveCamera = useCallback(() => {
@@ -225,6 +264,7 @@ export default function App() {
 
   const handleExitDriveMode = useCallback(() => {
     resetDriveInputs();
+    setAutoDriveEnabled(false);
     setPhoneOpen(false);
     setDriveMode(false);
   }, [resetDriveInputs]);
@@ -283,6 +323,7 @@ export default function App() {
     resetDriveInputs();
     setPhoneOpen(false);
     setDriveMode(false);
+    setAutoDriveEnabled(false);
     setFollowCar(true);
     setDriveCameraMode('chase');
     setForceOffline(false);
@@ -507,6 +548,7 @@ export default function App() {
         autoSpin={autoSpin}
         forceOffline={forceOffline}
         driveMode={driveMode}
+        autoDriveEnabled={autoDriveEnabled}
         followCar={followCar}
         driveCameraMode={driveCameraMode}
         activeVehicleId={activeVehicleId}
@@ -546,6 +588,8 @@ export default function App() {
         forceOffline={forceOffline}
         onToggleForceOffline={() => setForceOffline((v) => !v)}
         driveMode={driveMode}
+        autoDriveEnabled={autoDriveEnabled}
+        onToggleAutoDrive={handleToggleAutoDrive}
         onToggleDriveMode={handleToggleDriveMode}
         followCar={followCar}
         onToggleFollowCar={() => setFollowCar((v) => !v)}
@@ -563,6 +607,8 @@ export default function App() {
         onResetView={handleResetView}
         onRefreshCurrentSpot={handleRefreshCurrentSpot}
         activeVehicleId={activeVehicleId}
+        onQuickSwitchVehicle={handleQuickSwitchVehicle}
+        onSelectVehicleDirect={handleSelectVehicleDirect}
         onRequestDispatchVehicle={handleRequestDispatchVehicle}
         vehicleControlSettings={vehicleControlSettings}
         onUpdateVehicleControlSettings={handleUpdateVehicleControlSettings}
