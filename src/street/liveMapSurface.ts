@@ -1,0 +1,434 @@
+import * as THREE from 'three';
+import { OsmLayerConfig } from '../globe/osmLayers';
+import {
+  computeCoveringTiles,
+  getLoadedStreetTileImage,
+  loadStreetTileImage,
+  tileBoundsLocalMeters,
+  TileImageLookup,
+} from './streetTileUnderlay';
+
+export interface LiveMapSurfaceProgress {
+  loaded: number;
+  total: number;
+  loading: number;
+  percent: number;
+  activeLabel: string;
+}
+
+interface ActiveSurfaceTile {
+  key: string;
+  z: number;
+  x: number;
+  y: number;
+  mesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshStandardMaterial>;
+  texture: THREE.Texture | null;
+  hasOwnImage: boolean;
+  lastUsedFrame: number;
+  loading: boolean;
+}
+
+interface RingSpec {
+  z: number;
+  halfExtentM: number;
+  y: number;
+  renderOrder: number;
+  polygonOffsetFactor: number;
+  label: string;
+}
+
+const MAX_SURFACE_TILES = 160;
+
+/**
+ * Continuous, multi-resolution live OSM tile map plane in local floating-origin meters.
+ * Lets the user drive directly on the real map road lines across the globe without
+ * switching to a separate circular procedural world, blank square patch, or jumping position.
+ */
+export class LiveMapSurface {
+  public readonly group = new THREE.Group();
+  private layer: OsmLayerConfig;
+  private maxAnisotropy: number;
+  private tileLookup: TileImageLookup | null;
+  private onUpdate: () => void;
+  private forceOffline = false;
+  private anchorLat = 10.5424;
+  private anchorLon = 76.0278;
+  private placeName = 'Map';
+
+  private tiles = new Map<string, ActiveSurfaceTile>();
+  private frameCounter = 0;
+  private disposed = false;
+  private layerGen = 0;
+  private lastProgress: LiveMapSurfaceProgress = {
+    loaded: 0,
+    total: 0,
+    loading: 0,
+    percent: 100,
+    activeLabel: 'Map ready',
+  };
+
+  private baseMesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshStandardMaterial>;
+  private readonly sharedUnitPlane: THREE.PlaneGeometry;
+
+  constructor(
+    initialLayer: OsmLayerConfig,
+    maxAnisotropy: number,
+    tileLookup: TileImageLookup | null,
+    onUpdate: () => void,
+  ) {
+    this.layer = initialLayer;
+    this.maxAnisotropy = maxAnisotropy;
+    this.tileLookup = tileLookup;
+    this.onUpdate = onUpdate;
+    this.group.name = 'LiveGlobeMapSurface';
+
+    this.sharedUnitPlane = new THREE.PlaneGeometry(1, 1, 1, 1);
+    this.sharedUnitPlane.rotateX(-Math.PI / 2);
+
+    // Wide seamless horizon backing plane matching layer ocean/cartography base so there are never void holes
+    const baseGeom = new THREE.PlaneGeometry(42000, 42000, 1, 1);
+    baseGeom.rotateX(-Math.PI / 2);
+    const baseMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(initialLayer.oceanFallbackColor || '#aad3df'),
+      roughness: 0.96,
+      metalness: 0.02,
+      depthWrite: true,
+    });
+    this.baseMesh = new THREE.Mesh(baseGeom, baseMat);
+    this.baseMesh.position.y = -0.35;
+    this.baseMesh.renderOrder = 0;
+    this.baseMesh.receiveShadow = true;
+    this.group.add(this.baseMesh);
+  }
+
+  public setAnchor(lat: number, lon: number, placeName?: string): void {
+    this.anchorLat = lat;
+    this.anchorLon = lon;
+    if (placeName) this.placeName = placeName;
+    this.repositionAllMeshes();
+  }
+
+  public setPlaceName(name: string): void {
+    if (name && name.trim()) {
+      this.placeName = name.trim();
+    }
+  }
+
+  public setForceOffline(offline: boolean): void {
+    this.forceOffline = offline;
+  }
+
+  public setLayer(next: OsmLayerConfig): void {
+    if (this.layer.id === next.id) return;
+    this.layer = next;
+    this.layerGen += 1;
+    this.baseMesh.material.color.set(next.oceanFallbackColor || '#aad3df');
+    this.clearTiles();
+    this.onUpdate();
+  }
+
+  public getProgress(): LiveMapSurfaceProgress {
+    return this.lastProgress;
+  }
+
+  private getRingsForDist(camDistMeters: number): RingSpec[] {
+    const maxZ = this.layer.maxZoom;
+    // Outer ring keeps the horizon filled with continuous real map tiles (no circle cutout!)
+    const rings: RingSpec[] = [
+      {
+        z: Math.min(13, maxZ),
+        halfExtentM: 12000,
+        y: -0.14,
+        renderOrder: 1,
+        polygonOffsetFactor: -1,
+        label: 'Region',
+      },
+      {
+        z: Math.min(15, maxZ),
+        halfExtentM: 3400,
+        y: -0.08,
+        renderOrder: 2,
+        polygonOffsetFactor: -2,
+        label: 'Town',
+      },
+    ];
+
+    if (camDistMeters <= 2400) {
+      rings.push({
+        z: Math.min(16, maxZ),
+        halfExtentM: 1550,
+        y: -0.04,
+        renderOrder: 3,
+        polygonOffsetFactor: -3,
+        label: 'Roads',
+      });
+    }
+
+    if (camDistMeters <= 950 && maxZ >= 17) {
+      rings.push({
+        z: Math.min(17, maxZ),
+        halfExtentM: 760,
+        y: -0.015,
+        renderOrder: 4,
+        polygonOffsetFactor: -4,
+        label: 'Streets',
+      });
+    }
+
+    if (camDistMeters <= 260 && maxZ >= 18) {
+      rings.push({
+        z: Math.min(18, maxZ),
+        halfExtentM: 280,
+        y: 0.0,
+        renderOrder: 5,
+        polygonOffsetFactor: -5,
+        label: 'Street Detail',
+      });
+    }
+
+    return rings;
+  }
+
+  private buildTileTexture(img: HTMLImageElement): THREE.Texture {
+    const tex = new THREE.Texture(img);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = this.maxAnisotropy;
+    tex.generateMipmaps = true;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  private createAncestorCropTexture(z: number, x: number, y: number): THREE.CanvasTexture | null {
+    const ancestor = z > 2 ? this.tileLookup?.getBestAncestorTile(z - 1, x >> 1, y >> 1) ?? null : null;
+    if (!ancestor) return null;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 128;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    const dz = z - ancestor.z;
+    const scale = 1 << dz;
+    const localX = x % scale;
+    const localY = y % scale;
+    const sw = ancestor.image.naturalWidth / scale;
+    const sh = ancestor.image.naturalHeight / scale;
+    ctx.drawImage(ancestor.image, localX * sw, localY * sh, sw, sh, 0, 0, 128, 128);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  private positionMesh(tile: ActiveSurfaceTile, yLevel: number): void {
+    const b = tileBoundsLocalMeters(tile.z, tile.x, tile.y, this.anchorLat, this.anchorLon);
+    const w = Math.max(0.5, b.x1 - b.x0);
+    const d = Math.max(0.5, b.z1 - b.z0);
+    // Tiny overlap (+0.3%) prevents hairline seams between neighboring map tiles
+    tile.mesh.scale.set(w * 1.003, 1, d * 1.003);
+    tile.mesh.position.set((b.x0 + b.x1) * 0.5, yLevel, (b.z0 + b.z1) * 0.5);
+  }
+
+  private repositionAllMeshes(): void {
+    for (const tile of this.tiles.values()) {
+      this.positionMesh(tile, tile.mesh.position.y);
+    }
+    this.baseMesh.position.y = -0.35;
+  }
+
+  private ensureTile(ring: RingSpec, x: number, y: number, gen: number): ActiveSurfaceTile {
+    const key = `${this.layer.id}/${ring.z}/${x}/${y}`;
+    let entry = this.tiles.get(key);
+    if (!entry) {
+      const immediateImg = getLoadedStreetTileImage(this.layer, ring.z, x, y, this.tileLookup);
+      let initialTex: THREE.Texture | null = null;
+      let hasOwnImage = false;
+      if (immediateImg) {
+        initialTex = this.buildTileTexture(immediateImg);
+        hasOwnImage = true;
+      } else if (ring.z <= 15) {
+        // Low-zoom outer/mid rings show ancestor crop instantly while fresh tiles stream in
+        initialTex = this.createAncestorCropTexture(ring.z, x, y);
+      }
+
+      const mat = new THREE.MeshStandardMaterial({
+        map: initialTex,
+        color: initialTex ? 0xffffff : 0xdfe8df,
+        roughness: 0.94,
+        metalness: 0.02,
+        transparent: !initialTex,
+        opacity: initialTex ? 1 : 0,
+        depthWrite: Boolean(initialTex),
+        polygonOffset: true,
+        polygonOffsetFactor: ring.polygonOffsetFactor,
+        polygonOffsetUnits: ring.polygonOffsetFactor,
+      });
+
+      const mesh = new THREE.Mesh(this.sharedUnitPlane, mat);
+      mesh.name = `MapTile_${ring.z}_${x}_${y}`;
+      mesh.renderOrder = ring.renderOrder;
+      mesh.receiveShadow = true;
+      mesh.visible = Boolean(initialTex);
+
+      entry = {
+        key,
+        z: ring.z,
+        x,
+        y,
+        mesh,
+        texture: initialTex,
+        hasOwnImage,
+        lastUsedFrame: this.frameCounter,
+        loading: false,
+      };
+      this.positionMesh(entry, ring.y);
+      this.group.add(mesh);
+      this.tiles.set(key, entry);
+    } else {
+      entry.lastUsedFrame = this.frameCounter;
+      entry.mesh.renderOrder = ring.renderOrder;
+      entry.mesh.material.polygonOffsetFactor = ring.polygonOffsetFactor;
+      entry.mesh.material.polygonOffsetUnits = ring.polygonOffsetFactor;
+      entry.mesh.position.y = ring.y;
+    }
+
+    if (!entry.hasOwnImage && !entry.loading) {
+      entry.loading = true;
+      const tileRef = entry;
+      const placeLabel = `${this.placeName} · ${ring.label}`;
+      void loadStreetTileImage(
+        this.layer,
+        ring.z,
+        x,
+        y,
+        this.forceOffline,
+        () => {
+          if (this.disposed || gen !== this.layerGen) return;
+          const refreshed = getLoadedStreetTileImage(this.layer, ring.z, x, y, this.tileLookup);
+          if (refreshed) {
+            this.attachLoadedImage(tileRef, refreshed);
+            this.onUpdate();
+          }
+        },
+        placeLabel,
+      ).then((img) => {
+        tileRef.loading = false;
+        if (this.disposed || gen !== this.layerGen || !this.tiles.has(tileRef.key)) return;
+        if (img) {
+          this.attachLoadedImage(tileRef, img);
+          this.onUpdate();
+        }
+      });
+    }
+
+    return entry;
+  }
+
+  private attachLoadedImage(entry: ActiveSurfaceTile, img: HTMLImageElement): void {
+    const oldTex = entry.texture;
+    const nextTex = this.buildTileTexture(img);
+    entry.texture = nextTex;
+    entry.hasOwnImage = true;
+    entry.mesh.material.map = nextTex;
+    entry.mesh.material.color.setHex(0xffffff);
+    entry.mesh.material.transparent = false;
+    entry.mesh.material.opacity = 1;
+    entry.mesh.material.depthWrite = true;
+    entry.mesh.material.needsUpdate = true;
+    entry.mesh.visible = true;
+    oldTex?.dispose();
+  }
+
+  public update(focusLat: number, focusLon: number, focusX: number, focusZ: number, camDistMeters: number): LiveMapSurfaceProgress {
+    if (this.disposed) return this.lastProgress;
+    this.frameCounter += 1;
+    this.baseMesh.position.set(focusX, -0.35, focusZ);
+
+    const rings = this.getRingsForDist(camDistMeters);
+    const gen = this.layerGen;
+    let totalNeeded = 0;
+    let loadedNeeded = 0;
+    let loadingNeeded = 0;
+    let activeZoomLoading = 0;
+    let activeLabelLoading = '';
+
+    const visibleKeys = new Set<string>();
+
+    for (const ring of rings) {
+      const coords = computeCoveringTiles(focusLat, focusLon, ring.halfExtentM, ring.z);
+      // Cap tiles per ring to stay ultra smooth on mobile & software WebGL
+      const maxPerRing = ring.z <= 13 ? 16 : ring.z <= 15 ? 25 : 25;
+      const slice = coords.length > maxPerRing ? coords.slice(0, maxPerRing) : coords;
+      for (const c of slice) {
+        const entry = this.ensureTile(ring, c.x, c.y, gen);
+        visibleKeys.add(entry.key);
+        totalNeeded += 1;
+        if (entry.hasOwnImage) {
+          loadedNeeded += 1;
+        } else {
+          loadingNeeded += 1;
+          if (ring.z >= activeZoomLoading) {
+            activeZoomLoading = ring.z;
+            activeLabelLoading = `${this.placeName} · ${ring.label} (Z${ring.z})`;
+          }
+        }
+      }
+    }
+
+    for (const tile of this.tiles.values()) {
+      tile.mesh.visible = visibleKeys.has(tile.key) && Boolean(tile.texture);
+    }
+
+    this.evictOldTiles();
+
+    const percent = totalNeeded > 0 ? Math.round((loadedNeeded / totalNeeded) * 100) : 100;
+    this.lastProgress = {
+      loaded: loadedNeeded,
+      total: totalNeeded,
+      loading: loadingNeeded,
+      percent,
+      activeLabel: loadingNeeded > 0 ? activeLabelLoading : `${this.placeName} ready`,
+    };
+    return this.lastProgress;
+  }
+
+  private evictOldTiles(): void {
+    if (this.tiles.size <= MAX_SURFACE_TILES) return;
+    const candidates = Array.from(this.tiles.values()).filter((t) => !t.mesh.visible && !t.loading);
+    candidates.sort((a, b) => a.lastUsedFrame - b.lastUsedFrame);
+    let excess = this.tiles.size - MAX_SURFACE_TILES;
+    for (const t of candidates) {
+      if (excess <= 0) break;
+      this.group.remove(t.mesh);
+      t.mesh.material.dispose();
+      t.texture?.dispose();
+      this.tiles.delete(t.key);
+      excess -= 1;
+    }
+  }
+
+  public clearTiles(): void {
+    for (const t of this.tiles.values()) {
+      this.group.remove(t.mesh);
+      t.mesh.material.dispose();
+      t.texture?.dispose();
+    }
+    this.tiles.clear();
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    this.clearTiles();
+    this.sharedUnitPlane.dispose();
+    this.baseMesh.geometry.dispose();
+    this.baseMesh.material.dispose();
+  }
+}

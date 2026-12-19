@@ -11,6 +11,12 @@ import {
   registerCacheResetListener,
   writeCachedTileBlob,
 } from './offlineCache';
+import {
+  completeNetworkTask,
+  failNetworkTask,
+  readResponseBlobTracked,
+  startNetworkTask,
+} from './activityTracker';
 
 export interface TileImageLookup {
   getCachedTileImage: (z: number, x: number, y: number) => HTMLImageElement | null;
@@ -41,7 +47,7 @@ registerCacheResetListener(() => {
   revalidatedStreetKeys.clear();
 });
 
-function getCachedOrGlobeTile(
+export function getLoadedStreetTileImage(
   layer: OsmLayerConfig,
   z: number,
   x: number,
@@ -89,13 +95,14 @@ function imageFromBlob(blob: Blob): Promise<HTMLImageElement | null> {
   });
 }
 
-function loadTileImage(
+export function loadStreetTileImage(
   layer: OsmLayerConfig,
   z: number,
   x: number,
   y: number,
   forceOffline = false,
   onBackgroundRefresh?: () => void,
+  placeLabel?: string,
 ): Promise<HTMLImageElement | null> {
   const key = `${layer.id}/${z}/${x}/${y}`;
   const existing = streetTileImageCache.get(key);
@@ -150,9 +157,35 @@ function loadTileImage(
       return null;
     }
 
-    // 2. Fetch and persist blob to browser storage when CORS permits
+    const label = placeLabel ? `${placeLabel} · Z${z}` : `${layer.shortName} · Z${z} (${x},${y})`;
+    const taskId = startNetworkTask(url, 'tiles', label);
+
+    // 2. Fetch and persist blob to browser storage with tracked byte progress
+    try {
+      const ctrl = new AbortController();
+      const fetchTimer = window.setTimeout(() => ctrl.abort(), 6500);
+      const res = await fetch(url, { mode: 'cors', signal: ctrl.signal });
+      window.clearTimeout(fetchTimer);
+      if (res.ok) {
+        const fetchedBlob = await readResponseBlobTracked(res, taskId, label);
+        if (fetchedBlob.size > 64) {
+          void writeCachedTileBlob(key, fetchedBlob);
+          revalidatedStreetKeys.add(key);
+          const img = await imageFromBlob(fetchedBlob);
+          if (img) {
+            cacheTileImage(key, img);
+            inFlightTileLoads.delete(key);
+            return img;
+          }
+        }
+      }
+    } catch {
+      // Fallback to direct image / fetchAndCacheTileBlob below
+    }
+
     const fetchedBlob = await fetchAndCacheTileBlob(url, key, 5200);
     if (fetchedBlob) {
+      completeNetworkTask(taskId, fetchedBlob.size, label);
       revalidatedStreetKeys.add(key);
       const img = await imageFromBlob(fetchedBlob);
       if (img) {
@@ -169,6 +202,7 @@ function loadTileImage(
       img.decoding = 'async';
 
       const timer = window.setTimeout(() => {
+        failNetworkTask(taskId, 'Tile load timed out');
         inFlightTileLoads.delete(key);
         resolve(null);
       }, 6000);
@@ -177,15 +211,18 @@ function loadTileImage(
         clearTimeout(timer);
         inFlightTileLoads.delete(key);
         if (img.naturalWidth > 0) {
+          completeNetworkTask(taskId, 0, label);
           cacheTileImage(key, img);
           resolve(img);
         } else {
+          failNetworkTask(taskId, 'Empty tile image');
           resolve(null);
         }
       };
 
       img.onerror = () => {
         clearTimeout(timer);
+        failNetworkTask(taskId, 'Tile network error');
         inFlightTileLoads.delete(key);
         resolve(null);
       };
@@ -198,7 +235,9 @@ function loadTileImage(
   return promise;
 }
 
-function tileBoundsLocalMeters(
+const loadTileImage = loadStreetTileImage;
+
+export function tileBoundsLocalMeters(
   z: number,
   x: number,
   y: number,
@@ -216,7 +255,7 @@ function tileBoundsLocalMeters(
   return { x0, z0, x1, z1 };
 }
 
-function computeCoveringTiles(
+export function computeCoveringTiles(
   centerLat: number,
   centerLon: number,
   halfExtent: number,
@@ -279,6 +318,7 @@ export function createStreetTileUnderlay(
   globeLookup: TileImageLookup | null,
   forceOffline: boolean,
   onUpdate: () => void,
+  onDetailTilesReady?: () => void,
 ): StreetUnderlayHandle {
   const size = 768;
   const canvas = document.createElement('canvas');
@@ -336,7 +376,7 @@ export function createStreetTileUnderlay(
     let paintedAnyRaster = false;
     const drawnAncestors = new Set<string>();
     for (const t of primaryTiles) {
-      const direct = getCachedOrGlobeTile(layer, zPrimary, t.x, t.y, globeLookup);
+      const direct = getLoadedStreetTileImage(layer, zPrimary, t.x, t.y, globeLookup);
       if (direct) continue;
       const ancestor = globeLookup?.getBestAncestorTile(zPrimary - 1, t.x >> 1, t.y >> 1) ?? null;
       if (ancestor) {
@@ -352,7 +392,7 @@ export function createStreetTileUnderlay(
 
     // 3. Paint loaded Z16 OSM street tiles across full patch
     for (const t of primaryTiles) {
-      const img = getCachedOrGlobeTile(layer, zPrimary, t.x, t.y, globeLookup);
+      const img = getLoadedStreetTileImage(layer, zPrimary, t.x, t.y, globeLookup);
       if (img && drawTileRect(zPrimary, t.x, t.y, img)) {
         paintedAnyRaster = true;
       }
@@ -360,7 +400,7 @@ export function createStreetTileUnderlay(
 
     // 4. Paint sharp Z17 central detail tiles right around car / street focus
     for (const t of detailTiles) {
-      const img = getCachedOrGlobeTile(layer, zDetail, t.x, t.y, globeLookup);
+      const img = getLoadedStreetTileImage(layer, zDetail, t.x, t.y, globeLookup);
       if (img && drawTileRect(zDetail, t.x, t.y, img)) {
         paintedAnyRaster = true;
       }
@@ -443,16 +483,6 @@ export function createStreetTileUnderlay(
       ctx.restore();
     }
 
-    // 6. Soft outer rim green blend -> distant sky fog handles horizon transition without bright flashes
-    const cx = size * 0.5;
-    const cy = size * 0.5;
-    const horizonMist = ctx.createRadialGradient(cx, cy, size * 0.42, cx, cy, size * 0.54);
-    horizonMist.addColorStop(0.0, 'rgba(76, 142, 66, 0.0)');
-    horizonMist.addColorStop(0.7, 'rgba(76, 142, 66, 0.25)');
-    horizonMist.addColorStop(1.0, 'rgba(76, 142, 66, 0.72)');
-    ctx.fillStyle = horizonMist;
-    ctx.fillRect(0, 0, size, size);
-
     texture.needsUpdate = true;
   };
 
@@ -461,7 +491,10 @@ export function createStreetTileUnderlay(
 
   // Stream cached IndexedDB tiles & live OSM tiles asynchronously without stalling frame rate
   let repaintQueued = false;
-  const scheduleRepaint = () => {
+  let notifyDetailPending = false;
+  let detailTimer: number | null = null;
+  const scheduleRepaint = (isNewTile = false) => {
+    if (isNewTile) notifyDetailPending = true;
     if (disposed || repaintQueued) return;
     repaintQueued = true;
     requestAnimationFrame(() => {
@@ -469,20 +502,28 @@ export function createStreetTileUnderlay(
       if (disposed) return;
       paintAll();
       onUpdate();
+      if (notifyDetailPending && onDetailTilesReady) {
+        if (detailTimer !== null) window.clearTimeout(detailTimer);
+        detailTimer = window.setTimeout(() => {
+          detailTimer = null;
+          notifyDetailPending = false;
+          if (!disposed) onDetailTilesReady();
+        }, 280);
+      }
     });
   };
 
   for (const t of primaryTiles) {
-    if (!getCachedOrGlobeTile(layer, zPrimary, t.x, t.y, globeLookup)) {
-      void loadTileImage(layer, zPrimary, t.x, t.y, forceOffline, scheduleRepaint).then((img) => {
-        if (img && !disposed) scheduleRepaint();
+    if (!getLoadedStreetTileImage(layer, zPrimary, t.x, t.y, globeLookup)) {
+      void loadTileImage(layer, zPrimary, t.x, t.y, forceOffline, () => scheduleRepaint(true)).then((img) => {
+        if (img && !disposed) scheduleRepaint(true);
       });
     }
   }
   for (const t of detailTiles) {
-    if (!getCachedOrGlobeTile(layer, zDetail, t.x, t.y, globeLookup)) {
-      void loadTileImage(layer, zDetail, t.x, t.y, forceOffline, scheduleRepaint).then((img) => {
-        if (img && !disposed) scheduleRepaint();
+    if (!getLoadedStreetTileImage(layer, zDetail, t.x, t.y, globeLookup)) {
+      void loadTileImage(layer, zDetail, t.x, t.y, forceOffline, () => scheduleRepaint(true)).then((img) => {
+        if (img && !disposed) scheduleRepaint(true);
       });
     }
   }
@@ -498,6 +539,7 @@ export function createStreetTileUnderlay(
     },
     dispose: () => {
       disposed = true;
+      if (detailTimer !== null) window.clearTimeout(detailTimer);
       texture.dispose();
     },
   };

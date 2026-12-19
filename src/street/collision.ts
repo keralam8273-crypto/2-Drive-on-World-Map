@@ -171,7 +171,7 @@ function addCompoundWallColliders(
   cx /= b.points.length;
   cz /= b.points.length;
   const minSpan = Math.max(3, Math.min(maxX - minX, maxZ - minZ));
-  if (minSpan < 5.2) return;
+  if (minSpan < 7.2) return;
 
   // Find facade edge midpoint (longest edge)
   let bestLen = 0;
@@ -188,14 +188,14 @@ function addCompoundWallColliders(
     }
   }
 
-  const expandDist = b.kind === 'house' ? 3.2 : b.kind === 'yard' || b.kind === 'airport' ? 5.2 : 4.2;
+  const expandDist = b.kind === 'house' ? 2.6 : b.kind === 'yard' || b.kind === 'airport' ? 5.0 : 4.0;
   const compPts: [number, number][] = b.points.map(([px, pz]) => {
     const vx = px - cx;
     const vz = pz - cz;
     const vd = Math.hypot(vx, vz) || 1;
     const nx = px + (vx / vd) * expandDist;
     const nz = pz + (vz / vd) * expandDist;
-    return isNearRoad(nx, nz, roads, 1.25) ? [px + (vx / vd) * 1.1, pz + (vz / vd) * 1.1] : [nx, nz];
+    return isNearRoad(nx, nz, roads, 2.6) ? [px + (vx / vd) * 0.85, pz + (vz / vd) * 0.85] : [nx, nz];
   });
 
   // Identify gate edge so the gate opening remains cleanly passable!
@@ -218,6 +218,11 @@ function addCompoundWallColliders(
     const dz = bz - az;
     const edgeLen = Math.hypot(dx, dz);
     if (edgeLen < 2.2) continue;
+    const mx = (ax + bx) * 0.5;
+    const mz = (az + bz) * 0.5;
+    if (isNearRoad(ax, az, roads, 2.2) || isNearRoad(bx, bz, roads, 2.2) || isNearRoad(mx, mz, roads, 2.2)) {
+      continue;
+    }
 
     if (i === gateEdgeIdx && edgeLen >= 5.0) {
       const gateW =
@@ -348,8 +353,8 @@ export function resolveVehicleCollision(
     return { x: worldX, z: worldZ, speedMps, collided: false };
   }
 
-  const probeRadius = Math.max(0.55, halfWidth * 0.94);
-  const probeOffset = Math.max(0.25, halfLength - probeRadius * 0.85);
+  const probeRadius = Math.max(0.45, halfWidth * 0.84);
+  const probeOffset = Math.max(0.22, halfLength - probeRadius * 0.92);
   const fwdX = -Math.sin(heading);
   const fwdZ = -Math.cos(heading);
 
@@ -382,7 +387,7 @@ export function resolveVehicleCollision(
   // Two axial probes (front & rear) + center probe for long buses/lorries
   const probeOffsets = probeOffset > 1.8 ? [-probeOffset, 0, probeOffset] : [-probeOffset, probeOffset];
 
-  for (let pass = 0; pass < 2; pass++) {
+  for (let pass = 0; pass < 3; pass++) {
     for (let pi = 0; pi < probeOffsets.length; pi++) {
       const off = probeOffsets[pi];
       const px = curX + fwdX * off;
@@ -392,14 +397,19 @@ export function resolveVehicleCollision(
         scratchCandidates.forEach((box) => {
           const hit = pushCircleOutOfObb(px, pz, probeRadius, box, chunkOffsetX, chunkOffsetZ);
           if (hit && hit.pen > 0.002) {
-            curX += hit.nx * hit.pen;
-            curZ += hit.nz * hit.pen;
+            const pushCap = Math.min(hit.pen, 0.85);
+            curX += hit.nx * pushCap;
+            curZ += hit.nz * pushCap;
             collided = true;
-            // Smooth wall slide: remove inward velocity component along collision normal
+            // Smooth wall slide: preserve forward momentum on glancing contact, soften head-on stops
+            const alignment = Math.abs(fwdX * hit.nx + fwdZ * hit.nz);
             const velDot = fwdX * curSpeed * hit.nx + fwdZ * curSpeed * hit.nz;
             if (velDot < 0) {
-              const tangentSpeed = curSpeed * (1 - Math.min(1, Math.abs(fwdX * hit.nx + fwdZ * hit.nz) * 0.92));
-              curSpeed = tangentSpeed;
+              if (alignment > 0.72) {
+                curSpeed *= 0.38;
+              } else {
+                curSpeed *= 1 - alignment * 0.45;
+              }
             }
           }
         });
@@ -409,12 +419,13 @@ export function resolveVehicleCollision(
         const box = trafficBoxes[ti];
         const hit = pushCircleOutOfObb(px, pz, probeRadius, box, 0, 0);
         if (hit && hit.pen > 0.002) {
-          curX += hit.nx * hit.pen;
-          curZ += hit.nz * hit.pen;
+          const pushCap = Math.min(hit.pen, 0.85);
+          curX += hit.nx * pushCap;
+          curZ += hit.nz * pushCap;
           collided = true;
           const velDot = fwdX * curSpeed * hit.nx + fwdZ * curSpeed * hit.nz;
           if (velDot < 0) {
-            curSpeed *= 0.35;
+            curSpeed *= 0.52;
           }
         }
       }

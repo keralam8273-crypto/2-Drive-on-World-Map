@@ -10,10 +10,13 @@ import {
 
 export const KSRTC_BUS_SPEC: VehicleSpec = {
   id: 'ksrtc-bus',
+  category: 'heavy',
   name: 'KSRTC Super Fast',
   shortName: 'KSRTC',
   tagline: 'Iconic Kerala state express highway coach',
   badgeColor: '#dc2626',
+  regions: ['india'],
+  strictRegions: true,
   maxForwardSpeed: 21.5, // ~77 km/h
   maxReverseSpeed: 6.8,
   accelRate: 8.8,

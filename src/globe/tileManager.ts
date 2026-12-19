@@ -14,6 +14,12 @@ import {
   registerCacheResetListener,
   writeCachedTileBlob,
 } from '../street/offlineCache';
+import {
+  completeNetworkTask,
+  failNetworkTask,
+  readResponseBlobTracked,
+  startNetworkTask,
+} from '../street/activityTracker';
 
 const BASE_ZOOM = 2;
 const MAX_ACTIVE_LEAVES = 64;
@@ -40,6 +46,7 @@ export interface TileStats {
   activeZoom: number;
   loadedTiles: number;
   loadingTiles: number;
+  loadingPercent: number;
 }
 
 const _frustum = new THREE.Frustum();
@@ -60,6 +67,8 @@ export class OsmTileManager {
   private inFlight = 0;
   private frameCounter = 0;
   private currentFocusZoom = 2;
+  private visibleLeafTotal = 0;
+  private visibleLeafLoaded = 0;
   private disposed = false;
   private layerGeneration = 0;
   private unregisterCacheReset: () => void;
@@ -154,10 +163,17 @@ export class OsmTileManager {
       if (entry.status === 'loaded') loadedTiles++;
       else if (entry.status === 'loading' || entry.status === 'queued') loadingTiles++;
     }
+    const loadingPercent =
+      loadingTiles === 0
+        ? 100
+        : this.visibleLeafTotal > 0
+          ? Math.max(5, Math.min(99, Math.round((this.visibleLeafLoaded / this.visibleLeafTotal) * 100)))
+          : Math.max(5, Math.min(99, Math.round((loadedTiles / Math.max(1, loadedTiles + loadingTiles)) * 100)));
     return {
       activeZoom: this.currentFocusZoom,
       loadedTiles,
       loadingTiles,
+      loadingPercent,
     };
   }
 
@@ -260,11 +276,13 @@ export class OsmTileManager {
       }
     }
 
+    let leafLoaded = 0;
     for (const leaf of desiredLeaves) {
       const entry = this.ensureTileEntry(leaf.z, leaf.x, leaf.y, leaf.priority);
       entry.lastUsedFrame = this.frameCounter;
 
       if (entry.status === 'loaded') {
+        leafLoaded += 1;
         renderKeys.add(entry.key);
       } else {
         let az = leaf.z - 1;
@@ -288,6 +306,9 @@ export class OsmTileManager {
         }
       }
     }
+
+    this.visibleLeafTotal = desiredLeaves.length;
+    this.visibleLeafLoaded = leafLoaded;
 
     for (const entry of this.cache.values()) {
       if (entry.mesh) {
@@ -498,9 +519,33 @@ export class OsmTileManager {
         return;
       }
 
-      // 2. Otherwise fetch from network and persist to IndexedDB
+      // 2. Otherwise fetch from network and persist to IndexedDB with live byte progress
+      const tileLabel = `Globe Z${entry.z} (${entry.x},${entry.y})`;
+      const taskId = startNetworkTask(url, 'tiles', tileLabel);
+      try {
+        const ctrl = new AbortController();
+        const timer = window.setTimeout(() => ctrl.abort(), 5500);
+        const res = await fetch(url, { mode: 'cors', signal: ctrl.signal });
+        window.clearTimeout(timer);
+        if (res.ok) {
+          const freshBlob = await readResponseBlobTracked(res, taskId, tileLabel);
+          if (freshBlob.size > 64) {
+            void writeCachedTileBlob(cacheBlobKey, freshBlob);
+            this.revalidatedSessionKeys.add(cacheBlobKey);
+            const img = await this.decodeBlobToImage(freshBlob);
+            if (img) {
+              completeWithImage(img, true);
+              return;
+            }
+          }
+        }
+      } catch {
+        // fallback below
+      }
+
       const fetchedBlob = await fetchAndCacheTileBlob(url, cacheBlobKey, 5000);
       if (fetchedBlob) {
+        completeNetworkTask(taskId, fetchedBlob.size, tileLabel);
         this.revalidatedSessionKeys.add(cacheBlobKey);
         const img = await this.decodeBlobToImage(fetchedBlob);
         if (img) {
@@ -508,6 +553,7 @@ export class OsmTileManager {
           return;
         }
       }
+      failNetworkTask(taskId, 'Switching to direct image load');
       loadDirectImage();
     })();
   }

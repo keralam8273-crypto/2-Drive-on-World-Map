@@ -78,12 +78,73 @@ export type BuildingSubKind =
   | 'court'
   | 'medical-gov';
 
+export type BuildingSymbolKind =
+  | 'mosque'
+  | 'temple'
+  | 'church'
+  | 'hospital'
+  | 'school'
+  | 'police'
+  | 'fire'
+  | 'post'
+  | 'bank'
+  | 'fuel'
+  | 'station'
+  | 'shop'
+  | 'cafe'
+  | 'office'
+  | 'airport'
+  | 'yard'
+  | 'warehouse'
+  | 'monument'
+  | 'windmill'
+  | 'house'
+  | 'apartments';
+
+export interface StreetRailway {
+  points: [number, number][];
+  kind: 'rail' | 'light_rail' | 'tram' | 'subway' | 'narrow_gauge';
+  name?: string;
+  isBridge: boolean;
+}
+
+export interface StreetWindmill {
+  x: number;
+  z: number;
+  name?: string;
+  height: number;
+}
+
+export interface StreetBorder {
+  points: [number, number][];
+  kind: 'wall' | 'fence' | 'hedge' | 'admin-border';
+  height: number;
+  name?: string;
+}
+
+export type StreetPropKind =
+  | 'power-tower'
+  | 'water-tower'
+  | 'lighthouse'
+  | 'bus-stop'
+  | 'fuel-canopy'
+  | 'telecom-mast';
+
+export interface StreetProp {
+  x: number;
+  z: number;
+  kind: StreetPropKind;
+  name?: string;
+}
+
 export interface StreetBuilding {
   points: [number, number][];
   height: number;
   levels: number;
   kind: BuildingKind;
   subKind?: BuildingSubKind;
+  symbolKind?: BuildingSymbolKind;
+  osmTypeLabel?: string;
   roofStyle: RoofStyle;
   colorIndex: number;
   name?: string;
@@ -97,6 +158,7 @@ export interface StreetPlaceSign {
   x: number;
   z: number;
   isPanchayat: boolean;
+  placeKind?: string;
 }
 
 export interface DriveAheadHint {
@@ -113,11 +175,15 @@ export interface StreetWorldData {
   polygons: StreetPolygon[];
   waterways: StreetWaterway[];
   aeroways: StreetAeroway[];
+  railways: StreetRailway[];
+  windmills: StreetWindmill[];
+  borders?: StreetBorder[];
+  props?: StreetProp[];
   roads: StreetRoad[];
   buildings: StreetBuilding[];
   places: StreetPlaceSign[];
   treePoints: [number, number][];
-  source: 'overpass' | 'procedural';
+  source: 'overpass' | 'map-direct' | 'procedural';
   sourceMirror?: string;
 }
 
@@ -161,6 +227,10 @@ registerCacheResetListener(() => {
 
 function cacheKey(lat: number, lon: number): string {
   return `${Math.round(lat * 360)}:${Math.round(lon * 360)}`;
+}
+
+export function getCachedLiveOsmSync(centerLat: number, centerLon: number): StreetWorldData | null {
+  return liveOsmCache.get(cacheKey(centerLat, centerLon)) ?? null;
 }
 
 function pickDisplayName(tags?: Record<string, string>, preferLocal = false): string | undefined {
@@ -644,28 +714,277 @@ function nearestRoadSegmentDistance(
   return { dist: bestDist, edgeDist: bestEdgeDist, rx: bestRx, rz: bestRz };
 }
 
-function adjustRoadsideOfficesAndFlags(buildings: StreetBuilding[], roads: StreetRoad[]): void {
-  if (roads.length === 0) return;
+function closestPointOnRoadSegment(
+  x: number,
+  z: number,
+  x0: number,
+  z0: number,
+  x1: number,
+  z1: number,
+): { px: number; pz: number; dist: number; nx: number; nz: number } {
+  const dx = x1 - x0;
+  const dz = z1 - z0;
+  const lenSq = dx * dx + dz * dz;
+  if (lenSq < 1e-6) {
+    const dist = Math.hypot(x - x0, z - z0);
+    return { px: x0, pz: z0, dist, nx: 1, nz: 0 };
+  }
+  const len = Math.sqrt(lenSq);
+  const t = Math.max(0, Math.min(1, ((x - x0) * dx + (z - z0) * dz) / lenSq));
+  const px = x0 + t * dx;
+  const pz = z0 + t * dz;
+  return {
+    px,
+    pz,
+    dist: Math.hypot(x - px, z - pz),
+    nx: -dz / len,
+    nz: dx / len,
+  };
+}
+
+function minClearanceMarginForBuilding(pts: [number, number][], roads: StreetRoad[]): number {
+  let minMargin = Infinity;
+  let cx = 0;
+  let cz = 0;
+  for (const [px, pz] of pts) {
+    cx += px;
+    cz += pz;
+  }
+  cx /= pts.length || 1;
+  cz /= pts.length || 1;
+
+  for (const r of roads) {
+    if (r.points.length < 2) continue;
+    const req = r.width * 0.5 + (r.tier === 'footpath' ? 0.75 : 2.1);
+    for (let i = 1; i < r.points.length; i++) {
+      const [x0, z0] = r.points[i - 1];
+      const [x1, z1] = r.points[i];
+      const cHit = closestPointOnRoadSegment(cx, cz, x0, z0, x1, z1);
+      if (cHit.dist - req < minMargin) minMargin = cHit.dist - req;
+      for (let pIdx = 0; pIdx < pts.length; pIdx++) {
+        const [vx, vz] = pts[pIdx];
+        const vHit = closestPointOnRoadSegment(vx, vz, x0, z0, x1, z1);
+        if (vHit.dist - req < minMargin) minMargin = vHit.dist - req;
+        const [nxPt, nzPt] = pts[(pIdx + 1) % pts.length];
+        const mHit = closestPointOnRoadSegment((vx + nxPt) * 0.5, (vz + nzPt) * 0.5, x0, z0, x1, z1);
+        if (mHit.dist - req < minMargin) minMargin = mHit.dist - req;
+      }
+    }
+  }
+  return minMargin;
+}
+
+function pushBuildingsClearOfRoads(buildings: StreetBuilding[], roads: StreetRoad[]): void {
+  if (roads.length === 0 || buildings.length === 0) return;
+
+  for (let pass = 0; pass < 4; pass++) {
+    for (const b of buildings) {
+      if (b.points.length < 3) continue;
+      const [cx, cz] = polygonCentroid(b.points);
+
+      let maxR = 0;
+      for (const [px, pz] of b.points) {
+        const rad = Math.hypot(px - cx, pz - cz);
+        if (rad > maxR) maxR = rad;
+      }
+
+      if (pass === 0) {
+        const nearest = nearestRoadSegmentDistance(cx, cz, roads);
+        const roadEdgeClearance = nearest.edgeDist - maxR;
+        b.nearRoadEdge = roadEdgeClearance < 4.2;
+      }
+
+      // Skip abnormally giant bounds (>60m radius) that represent campus/airport aprons
+      if (maxR > 60) continue;
+
+      let worstDeficit = 0;
+      let worstSeg: { x0: number; z0: number; x1: number; z1: number; req: number; nx: number; nz: number } | null = null;
+
+      for (const r of roads) {
+        if (r.points.length < 2) continue;
+        const reqClear = r.width * 0.5 + (r.tier === 'footpath' ? 0.9 : 2.35);
+
+        for (let i = 1; i < r.points.length; i++) {
+          const [x0, z0] = r.points[i - 1];
+          const [x1, z1] = r.points[i];
+          const pad = reqClear + maxR + 2;
+          if (
+            cx < Math.min(x0, x1) - pad ||
+            cx > Math.max(x0, x1) + pad ||
+            cz < Math.min(z0, z1) - pad ||
+            cz > Math.max(z0, z1) + pad
+          ) {
+            continue;
+          }
+
+          const cHit = closestPointOnRoadSegment(cx, cz, x0, z0, x1, z1);
+          const cDeficit = reqClear - cHit.dist;
+          if (cDeficit > worstDeficit) {
+            worstDeficit = cDeficit;
+            worstSeg = { x0, z0, x1, z1, req: reqClear, nx: cHit.nx, nz: cHit.nz };
+          }
+
+          for (let pIdx = 0; pIdx < b.points.length; pIdx++) {
+            const [vx, vz] = b.points[pIdx];
+            const vHit = closestPointOnRoadSegment(vx, vz, x0, z0, x1, z1);
+            const vDef = reqClear - vHit.dist;
+            if (vDef > worstDeficit) {
+              worstDeficit = vDef;
+              worstSeg = { x0, z0, x1, z1, req: reqClear, nx: vHit.nx, nz: vHit.nz };
+            }
+
+            const [nxPt, nzPt] = b.points[(pIdx + 1) % b.points.length];
+            const mx = (vx + nxPt) * 0.5;
+            const mz = (vz + nzPt) * 0.5;
+            const mHit = closestPointOnRoadSegment(mx, mz, x0, z0, x1, z1);
+            const mDef = reqClear - mHit.dist;
+            if (mDef > worstDeficit) {
+              worstDeficit = mDef;
+              worstSeg = { x0, z0, x1, z1, req: reqClear, nx: mHit.nx, nz: mHit.nz };
+            }
+          }
+        }
+      }
+
+      if (worstDeficit > 0.04 && worstSeg) {
+        const cHit = closestPointOnRoadSegment(
+          cx,
+          cz,
+          worstSeg.x0,
+          worstSeg.z0,
+          worstSeg.x1,
+          worstSeg.z1,
+        );
+        let sideSign = (cx - cHit.px) * worstSeg.nx + (cz - cHit.pz) * worstSeg.nz >= 0 ? 1 : -1;
+        if (cHit.dist < 0.15) {
+          sideSign = ((Math.round(cx * 3) + Math.round(cz * 5)) & 1) === 0 ? 1 : -1;
+        }
+
+        const buildCandidatePts = (ax: number, az: number): [number, number][] => {
+          let pushDist = worstDeficit + 0.75;
+          let minSignedDist = Infinity;
+          for (const [vx, vz] of b.points) {
+            const pHit = closestPointOnRoadSegment(vx, vz, worstSeg!.x0, worstSeg!.z0, worstSeg!.x1, worstSeg!.z1);
+            const signed = (vx - pHit.px) * ax + (vz - pHit.pz) * az;
+            if (signed < minSignedDist) minSignedDist = signed;
+          }
+          if (minSignedDist < worstSeg!.req + 0.55) {
+            pushDist = Math.max(pushDist, worstSeg!.req + 0.55 - minSignedDist);
+          }
+          const clampedShift = Math.min(32, pushDist);
+          return b.points.map(([px, pz]) => [px + ax * clampedShift, pz + az * clampedShift]);
+        };
+
+        const candA = buildCandidatePts(worstSeg.nx * sideSign, worstSeg.nz * sideSign);
+        const candB = buildCandidatePts(-worstSeg.nx * sideSign, -worstSeg.nz * sideSign);
+        let bestPts = candA;
+        let bestScore = minClearanceMarginForBuilding(candA, roads);
+        const scoreB = minClearanceMarginForBuilding(candB, roads);
+        if (scoreB > bestScore + 0.4) {
+          bestPts = candB;
+          bestScore = scoreB;
+        }
+
+        // If perpendicular sides near a junction still pinch another cross road, try 8 radial escapes
+        if (bestScore < -0.25) {
+          const escapeStep = Math.min(26, worstDeficit + maxR * 0.7 + 3.5);
+          for (let aIdx = 0; aIdx < 8; aIdx++) {
+            const ang = (aIdx * Math.PI) / 4;
+            const dx = Math.cos(ang) * escapeStep;
+            const dz = Math.sin(ang) * escapeStep;
+            const cand = b.points.map(([px, pz]): [number, number] => [px + dx, pz + dz]);
+            const sc = minClearanceMarginForBuilding(cand, roads);
+            if (sc > bestScore) {
+              bestScore = sc;
+              bestPts = cand;
+            }
+          }
+        }
+        b.points = bestPts;
+      }
+    }
+  }
+
+  // Final hard guard: remove any small/medium building that still intrudes onto asphalt after 4 passes
+  const filtered: StreetBuilding[] = [];
   for (const b of buildings) {
     if (b.points.length < 3) continue;
     const [cx, cz] = polygonCentroid(b.points);
     let maxR = 0;
     for (const [px, pz] of b.points) {
-      const r = Math.hypot(px - cx, pz - cz);
-      if (r > maxR) maxR = r;
+      const rad = Math.hypot(px - cx, pz - cz);
+      if (rad > maxR) maxR = rad;
     }
-    const nearest = nearestRoadSegmentDistance(cx, cz, roads);
-    const roadEdgeClearance = nearest.edgeDist - maxR;
-    b.nearRoadEdge = roadEdgeClearance < 4.2;
-
-    // Set roadside non-civic offices back slightly from the road edge so no front wall blocks traffic
-    if (b.kind === 'office' && !b.isCivicCompound && b.nearRoadEdge && nearest.dist > 0.2) {
-      const awayX = (cx - nearest.rx) / nearest.dist;
-      const awayZ = (cz - nearest.rz) / nearest.dist;
-      const shift = Math.max(1.5, Math.min(3.0, 4.0 - Math.max(0, roadEdgeClearance)));
-      b.points = b.points.map(([px, pz]) => [px + awayX * shift, pz + awayZ * shift]);
+    if (maxR <= 60 && minClearanceMarginForBuilding(b.points, roads) < -0.35) {
+      continue;
     }
+    filtered.push(b);
   }
+  if (filtered.length !== buildings.length) {
+    buildings.splice(0, buildings.length, ...filtered);
+  }
+}
+
+function formatTagWords(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const clean = raw.trim().toLowerCase();
+  if (!clean || clean === 'yes' || clean === 'true' || clean === 'building') return undefined;
+  return clean
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+function resolveBuildingSymbolAndType(
+  tags: Record<string, string>,
+  kind: BuildingKind,
+  subKind?: BuildingSubKind,
+): { symbolKind: BuildingSymbolKind; typeLabel: string } {
+  const railway = (tags.railway || '').toLowerCase();
+  const amenity = (tags.amenity || '').toLowerCase();
+  const shop = (tags.shop || '').toLowerCase();
+  const office = (tags.office || '').toLowerCase();
+  const manMade = (tags.man_made || '').toLowerCase();
+  const bTag = (tags.building || '').toLowerCase();
+
+  if (railway === 'station' || railway === 'halt' || railway === 'tram_stop' || bTag === 'train_station') {
+    return { symbolKind: 'station', typeLabel: 'Railway Station' };
+  }
+  if (manMade === 'windmill' || bTag === 'windmill' || tags['generator:source'] === 'wind') {
+    return { symbolKind: 'windmill', typeLabel: 'Windmill' };
+  }
+  if (amenity === 'fuel' || amenity === 'charging_station') {
+    return { symbolKind: 'fuel', typeLabel: amenity === 'charging_station' ? 'EV Charging' : 'Fuel Station' };
+  }
+  if (subKind === 'police') return { symbolKind: 'police', typeLabel: 'Police Station' };
+  if (subKind === 'fire-station') return { symbolKind: 'fire', typeLabel: 'Fire Station' };
+  if (subKind === 'post-office') return { symbolKind: 'post', typeLabel: 'Post Office' };
+  if (subKind === 'bank') return { symbolKind: 'bank', typeLabel: 'Bank' };
+  if (subKind === 'medical-gov' || kind === 'hospital') {
+    return { symbolKind: 'hospital', typeLabel: formatTagWords(amenity) || 'Hospital' };
+  }
+  if (kind === 'mosque') return { symbolKind: 'mosque', typeLabel: 'Masjid' };
+  if (kind === 'temple') return { symbolKind: 'temple', typeLabel: 'Temple' };
+  if (kind === 'church') return { symbolKind: 'church', typeLabel: 'Church' };
+  if (kind === 'school' || subKind === 'gov-school') {
+    return { symbolKind: 'school', typeLabel: formatTagWords(amenity || bTag) || 'School' };
+  }
+  if (kind === 'airport') return { symbolKind: 'airport', typeLabel: 'Airport' };
+  if (kind === 'yard') return { symbolKind: 'yard', typeLabel: formatTagWords(amenity) || 'Depot / Yard' };
+  if (kind === 'warehouse') return { symbolKind: 'warehouse', typeLabel: formatTagWords(bTag) || 'Warehouse' };
+  if (kind === 'monument') return { symbolKind: 'monument', typeLabel: formatTagWords(tags.tourism || tags.historic) || 'Landmark' };
+  if (['restaurant', 'cafe', 'fast_food', 'bakery', 'tea_house'].includes(amenity) || shop === 'bakery') {
+    return { symbolKind: 'cafe', typeLabel: formatTagWords(amenity || shop) || 'Restaurant / Cafe' };
+  }
+  if (kind === 'commercial' || !!shop) {
+    return { symbolKind: 'shop', typeLabel: formatTagWords(shop || amenity || bTag) || 'Shop' };
+  }
+  if (kind === 'office' || !!office || subKind === 'gov-office' || subKind === 'court') {
+    return { symbolKind: 'office', typeLabel: formatTagWords(office || amenity || bTag) || 'Office' };
+  }
+  if (kind === 'apartments') return { symbolKind: 'apartments', typeLabel: 'Apartments' };
+  return { symbolKind: 'house', typeLabel: formatTagWords(bTag) || 'House' };
 }
 
 function pushWayFeatures(
@@ -676,12 +995,103 @@ function pushWayFeatures(
   polygons: StreetPolygon[],
   waterways: StreetWaterway[],
   aeroways: StreetAeroway[],
+  railways: StreetRailway[],
+  windmills: StreetWindmill[],
+  borders: StreetBorder[],
+  props: StreetProp[],
   roads: StreetRoad[],
   buildings: StreetBuilding[],
   places: StreetPlaceSign[],
 ) {
   const isClosed =
     pts.length >= 3 && Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) < 4;
+
+  // Windmill / Wind turbine way footprint
+  if (
+    tags['generator:source'] === 'wind' ||
+    tags.man_made === 'windmill' ||
+    tags.building === 'windmill'
+  ) {
+    const [wx, wz] = polygonCentroid(pts);
+    const parsedH = parseFloat(tags.height || '0');
+    windmills.push({
+      x: wx,
+      z: wz,
+      name: pickDisplayName(tags, false),
+      height: Number.isFinite(parsedH) && parsedH >= 8 ? Math.min(85, parsedH) : 28,
+    });
+    return;
+  }
+
+  // Distinct man-made towers/lighthouses/water towers
+  if (
+    tags.man_made === 'water_tower' ||
+    tags.man_made === 'lighthouse' ||
+    tags.man_made === 'mast' ||
+    tags.power === 'tower'
+  ) {
+    const [px, pz] = polygonCentroid(pts);
+    props.push({
+      x: px,
+      z: pz,
+      kind:
+        tags.man_made === 'lighthouse'
+          ? 'lighthouse'
+          : tags.man_made === 'water_tower'
+            ? 'water-tower'
+            : tags.power === 'tower'
+              ? 'power-tower'
+              : 'telecom-mast',
+      name: pickDisplayName(tags, false),
+    });
+    return;
+  }
+
+  // Walls, fences, hedges, and administrative borders
+  if (
+    (tags.barrier && ['wall', 'fence', 'hedge', 'retaining_wall', 'city_wall'].includes(tags.barrier.toLowerCase())) ||
+    (tags.boundary && ['administrative', 'national_park', 'protected_area'].includes(tags.boundary.toLowerCase()))
+  ) {
+    const bKind: StreetBorder['kind'] = tags.boundary
+      ? 'admin-border'
+      : tags.barrier === 'hedge'
+        ? 'hedge'
+        : tags.barrier === 'fence'
+          ? 'fence'
+          : 'wall';
+    const parsedH = parseFloat(tags.height || '0');
+    borders.push({
+      points: pts,
+      kind: bKind,
+      height: Number.isFinite(parsedH) && parsedH > 0.4 ? Math.min(4.0, parsedH) : bKind === 'wall' ? 1.65 : bKind === 'admin-border' ? 1.2 : 1.3,
+      name: pickDisplayName(tags, false),
+    });
+    if (!tags.building && !tags.landuse && !tags.place) return;
+  }
+
+  // Railway tracks (rail, light_rail, tram, subway, narrow_gauge)
+  if (tags.railway) {
+    const rw = tags.railway.toLowerCase();
+    if (['rail', 'light_rail', 'tram', 'subway', 'narrow_gauge', 'monorail', 'preserved'].includes(rw)) {
+      const kind: StreetRailway['kind'] =
+        rw === 'light_rail'
+          ? 'light_rail'
+          : rw === 'tram'
+            ? 'tram'
+            : rw === 'subway'
+              ? 'subway'
+              : rw === 'narrow_gauge'
+                ? 'narrow_gauge'
+                : 'rail';
+      railways.push({
+        points: pts,
+        kind,
+        name: pickDisplayName(tags, false) || tags.ref?.trim() || undefined,
+        isBridge: !!tags.bridge && tags.bridge !== 'no',
+      });
+      return;
+    }
+  }
 
   // Airport runways, taxiways, aprons
   if (tags.aeroway === 'runway' || tags.aeroway === 'taxiway' || tags.aeroway === 'apron') {
@@ -703,6 +1113,8 @@ function pushWayFeatures(
         tags.amenity === 'hospital' ||
         tags.amenity === 'clinic' ||
         tags.amenity === 'bus_station' ||
+        tags.amenity === 'fuel' ||
+        tags.railway === 'station' ||
         tags.aeroway === 'terminal' ||
         tags.aeroway === 'hangar' ||
         tags.historic === 'monument' ||
@@ -713,12 +1125,16 @@ function pushWayFeatures(
       const kind = classifyBuildingKind(tags);
       const { height, levels } = resolveBuildingHeight(kind, tags, id);
       const name = pickDisplayName(tags, false);
+      const subKind = classifyBuildingSubKind(kind, tags, name);
+      const { symbolKind, typeLabel } = resolveBuildingSymbolAndType(tags, kind, subKind);
       buildings.push({
         points: pts,
         height,
         levels,
         kind,
-        subKind: classifyBuildingSubKind(kind, tags, name),
+        subKind,
+        symbolKind,
+        osmTypeLabel: typeLabel,
         roofStyle: resolveRoofStyle(kind, region.residentialRoof),
         colorIndex: Math.abs(id) % region.wallPalette.length,
         name,
@@ -729,7 +1145,7 @@ function pushWayFeatures(
   }
 
   if (tags.place && pts.length >= 1) {
-    const placeName = pickDisplayName(tags, region.climate === 'tropical-kerala');
+    const placeName = pickDisplayName(tags, false);
     if (placeName) {
       const [cx, cz] = polygonCentroid(pts);
       places.push({
@@ -785,21 +1201,21 @@ function pushWayFeatures(
     else if (tags.landuse === 'forest' || tags.natural === 'wood') kind = 'forest';
     else if (tags.natural === 'rock' || tags.natural === 'bare_rock') kind = 'rock';
     else if (['residential', 'commercial', 'retail', 'industrial', 'depot', 'railway'].includes(tags.landuse || '')) {
-    if (tags.landuse === 'depot') {
-      buildings.push({
-        points: pts,
-        height: 5.5,
-        levels: 1,
-        kind: 'yard',
-        roofStyle: 'industrial',
-        colorIndex: Math.abs(id) % region.wallPalette.length,
-        name: pickDisplayName(tags, false) || 'City Yard',
-        isCivicCompound: true,
-      });
-    } else {
-      kind = 'urban';
+      if (tags.landuse === 'depot') {
+        buildings.push({
+          points: pts,
+          height: 5.5,
+          levels: 1,
+          kind: 'yard',
+          roofStyle: 'industrial',
+          colorIndex: Math.abs(id) % region.wallPalette.length,
+          name: pickDisplayName(tags, false) || 'City Yard',
+          isCivicCompound: true,
+        });
+      } else {
+        kind = 'urban';
+      }
     }
-  }
 
     if (kind) {
       polygons.push({ points: pts, kind });
@@ -829,6 +1245,10 @@ function parseOverpassJson(
   const polygons: StreetPolygon[] = [];
   const waterways: StreetWaterway[] = [];
   const aeroways: StreetAeroway[] = [];
+  const railways: StreetRailway[] = [];
+  const windmills: StreetWindmill[] = [];
+  const borders: StreetBorder[] = [];
+  const props: StreetProp[] = [];
   const roads: StreetRoad[] = [];
   const buildings: StreetBuilding[] = [];
   const places: StreetPlaceSign[] = [];
@@ -843,8 +1263,51 @@ function parseOverpassJson(
         continue;
       }
 
-      if (el.tags.place && ['village', 'hamlet', 'town', 'suburb', 'neighbourhood', 'locality', 'quarter', 'city'].includes(el.tags.place)) {
-        const placeName = pickDisplayName(el.tags, region.climate === 'tropical-kerala');
+      if (
+        el.tags['generator:source'] === 'wind' ||
+        el.tags.man_made === 'windmill' ||
+        el.tags.building === 'windmill'
+      ) {
+        const parsedH = parseFloat(el.tags.height || '0');
+        windmills.push({
+          x: nx,
+          z: nz,
+          name: pickDisplayName(el.tags, false),
+          height: Number.isFinite(parsedH) && parsedH >= 8 ? Math.min(85, parsedH) : 28,
+        });
+        continue;
+      }
+
+      if (
+        el.tags.power === 'tower' ||
+        el.tags.man_made === 'water_tower' ||
+        el.tags.man_made === 'lighthouse' ||
+        el.tags.man_made === 'mast' ||
+        el.tags.highway === 'bus_stop' ||
+        el.tags.amenity === 'fuel'
+      ) {
+        props.push({
+          x: nx,
+          z: nz,
+          kind:
+            el.tags.power === 'tower'
+              ? 'power-tower'
+              : el.tags.man_made === 'water_tower'
+                ? 'water-tower'
+                : el.tags.man_made === 'lighthouse'
+                  ? 'lighthouse'
+                  : el.tags.man_made === 'mast'
+                    ? 'telecom-mast'
+                    : el.tags.amenity === 'fuel'
+                      ? 'fuel-canopy'
+                      : 'bus-stop',
+          name: pickDisplayName(el.tags, false),
+        });
+        if (el.tags.amenity !== 'fuel') continue;
+      }
+
+      if (el.tags.place) {
+        const placeName = pickDisplayName(el.tags, false);
         if (placeName) {
           places.push({
             name: placeName,
@@ -867,6 +1330,9 @@ function parseOverpassJson(
         el.tags.aeroway ||
         el.tags.historic ||
         el.tags.tourism ||
+        el.tags.railway === 'station' ||
+        el.tags.railway === 'halt' ||
+        el.tags.railway === 'tram_stop' ||
         el.tags.name
       ) {
         const kind = classifyBuildingKind(el.tags);
@@ -876,7 +1342,11 @@ function parseOverpassJson(
           !!el.tags.office ||
           !!el.tags.amenity ||
           !!el.tags.aeroway ||
-          !!el.tags.historic
+          !!el.tags.historic ||
+          el.tags.railway === 'station' ||
+          el.tags.railway === 'halt' ||
+          el.tags.railway === 'tram_stop' ||
+          !!el.tags.name
         ) {
           landmarkNodes.push({ x: nx, z: nz, tags: el.tags, id: el.id });
         }
@@ -891,7 +1361,7 @@ function parseOverpassJson(
         if (pt) pts.push(pt);
       }
       if (pts.length >= 2) {
-        pushWayFeatures(pts, el.tags, el.id, region, polygons, waterways, aeroways, roads, buildings, places);
+        pushWayFeatures(pts, el.tags, el.id, region, polygons, waterways, aeroways, railways, windmills, borders, props, roads, buildings, places);
       }
       continue;
     }
@@ -907,7 +1377,7 @@ function parseOverpassJson(
           if (pt) pts.push(pt);
         }
         if (pts.length >= 3) {
-          pushWayFeatures(pts, el.tags, el.id, region, polygons, waterways, aeroways, roads, buildings, places);
+          pushWayFeatures(pts, el.tags, el.id, region, polygons, waterways, aeroways, railways, windmills, borders, props, roads, buildings, places);
         }
       }
     }
@@ -919,6 +1389,7 @@ function parseOverpassJson(
     const nodeKind = classifyBuildingKind(ln.tags);
     const nodeName = pickDisplayName(ln.tags, false);
     const nodeSubKind = classifyBuildingSubKind(nodeKind, ln.tags, nodeName);
+    const { symbolKind, typeLabel } = resolveBuildingSymbolAndType(ln.tags, nodeKind, nodeSubKind);
     const { height: nodeH, levels: nodeLevels } = resolveBuildingHeight(nodeKind, ln.tags, ln.id);
     const civic = isCivicCompoundTag(nodeKind, ln.tags, nodeName);
 
@@ -952,14 +1423,20 @@ function parseOverpassJson(
       if (!target.subKind && nodeSubKind) {
         target.subKind = nodeSubKind;
       }
+      if (!target.symbolKind || target.symbolKind === 'house') {
+        target.symbolKind = symbolKind;
+      }
+      if (!target.osmTypeLabel || target.osmTypeLabel === 'House') {
+        target.osmTypeLabel = typeLabel;
+      }
       if (!target.name && nodeName) {
         target.name = nodeName;
       }
-    } else if (nodeKind !== 'house' || nodeName) {
+    } else if (nodeKind !== 'house' || nodeName || symbolKind === 'station') {
       const w =
         nodeKind === 'airport'
           ? 28
-          : nodeKind === 'yard' || nodeKind === 'school'
+          : nodeKind === 'yard' || nodeKind === 'school' || symbolKind === 'station'
             ? 20
             : nodeKind === 'mosque' || nodeKind === 'temple' || nodeKind === 'church' || nodeKind === 'hospital'
               ? 15
@@ -967,7 +1444,7 @@ function parseOverpassJson(
       const d =
         nodeKind === 'airport'
           ? 18
-          : nodeKind === 'school' || nodeKind === 'hospital' || nodeKind === 'yard'
+          : nodeKind === 'school' || nodeKind === 'hospital' || nodeKind === 'yard' || symbolKind === 'station'
             ? 14
             : nodeKind === 'mosque' || nodeKind === 'temple' || nodeKind === 'church'
               ? 13
@@ -978,6 +1455,8 @@ function parseOverpassJson(
         levels: nodeLevels,
         kind: nodeKind,
         subKind: nodeSubKind,
+        symbolKind,
+        osmTypeLabel: typeLabel,
         roofStyle: resolveRoofStyle(nodeKind, region.residentialRoof),
         colorIndex: Math.abs(ln.id) % region.wallPalette.length,
         name: nodeName,
@@ -987,7 +1466,11 @@ function parseOverpassJson(
     }
   }
 
-  adjustRoadsideOfficesAndFlags(buildings, roads);
+  const cleanedRoads = deduplicateOverlappingRoads(
+    clipNonBridgeRoadsOutOfWater(roads, polygons, waterways),
+  );
+  pushBuildingsClearOfRoads(buildings, cleanedRoads);
+  const cleanedBorders = clipBordersOutOfRoads(borders, cleanedRoads);
 
   return {
     centerLat,
@@ -996,7 +1479,11 @@ function parseOverpassJson(
     polygons,
     waterways,
     aeroways,
-    roads,
+    railways,
+    windmills,
+    borders: cleanedBorders,
+    props,
+    roads: cleanedRoads,
     buildings,
     places,
     treePoints,
@@ -1504,15 +1991,18 @@ export function generateProceduralStreetWorld(
     }
   }
 
-  adjustRoadsideOfficesAndFlags(buildings, roads);
+  pushBuildingsClearOfRoads(buildings, roads);
 
-  // Place roadside welcome/farewell sign in procedural mode
-  const isNearKadappuram = Math.abs(centerLat - 10.5424) < 0.035 && Math.abs(centerLon - 76.0278) < 0.035;
+  const cleanedRoads = deduplicateOverlappingRoads(
+    clipNonBridgeRoadsOutOfWater(roads, polygons, waterways, elevation),
+  );
+
+  // Place neutral regional marker sign only when coordinates match the region profile
   places.push({
-    name: isNearKadappuram ? 'കടപ്പുറം ഗ്രാമപഞ്ചായത്ത്' : region.label,
+    name: region.label,
     x: 42,
     z: -38,
-    isPanchayat: isNearKadappuram,
+    isPanchayat: false,
   });
 
   return {
@@ -1522,13 +2012,318 @@ export function generateProceduralStreetWorld(
     polygons,
     waterways,
     aeroways,
-    roads,
+    railways: [],
+    windmills: [],
+    borders: [],
+    props: [],
+    roads: cleanedRoads,
     buildings,
     places,
     treePoints,
     source: 'procedural',
     sourceMirror: 'Coordinate Procedural 3D',
   };
+}
+
+function isSamplePointInWaterBody(
+  x: number,
+  z: number,
+  polygons: StreetPolygon[],
+  waterways: StreetWaterway[],
+  elevation?: ElevationField,
+): boolean {
+  if (elevation?.isCoastal && elevation.sampleRawElevation(x, z) <= 0.24) {
+    return true;
+  }
+  for (let i = 0; i < polygons.length; i++) {
+    const p = polygons[i];
+    if (p.kind === 'water' && p.points.length >= 3 && pointInPolygon(x, z, p.points)) {
+      return true;
+    }
+  }
+  for (let wi = 0; wi < waterways.length; wi++) {
+    const ww = waterways[wi];
+    if (ww.width < 8.5 || ww.points.length < 2) continue;
+    const halfWaterW = ww.width * 0.44;
+    for (let i = 1; i < ww.points.length; i++) {
+      const [x0, z0] = ww.points[i - 1];
+      const [x1, z1] = ww.points[i];
+      const dx = x1 - x0;
+      const dz = z1 - z0;
+      const lenSq = dx * dx + dz * dz || 1;
+      const t = Math.max(0, Math.min(1, ((x - x0) * dx + (z - z0) * dz) / lenSq));
+      if (Math.hypot(x - (x0 + t * dx), z - (z0 + t * dz)) <= halfWaterW) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Splits and trims non-bridge roads wherever they cross lakes, wide rivers, or coastal sea.
+ * Explicit bridges (tags.bridge) are preserved untouched over water.
+ */
+export function clipNonBridgeRoadsOutOfWater(
+  roads: StreetRoad[],
+  polygons: StreetPolygon[],
+  waterways: StreetWaterway[],
+  elevation?: ElevationField,
+): StreetRoad[] {
+  const result: StreetRoad[] = [];
+  const hasWaterPolys = polygons.some((p) => p.kind === 'water' && p.points.length >= 3);
+  const hasWideRivers = waterways.some((w) => w.width >= 8.5 && w.points.length >= 2);
+  const checkCoastal = Boolean(elevation?.isCoastal);
+
+  if (!hasWaterPolys && !hasWideRivers && !checkCoastal) {
+    return roads;
+  }
+
+  for (const road of roads) {
+    if (road.points.length < 2) continue;
+    if (road.isBridge) {
+      result.push(road);
+      continue;
+    }
+
+    let currentChain: [number, number][] = [];
+
+    for (let i = 0; i < road.points.length - 1; i++) {
+      const [x0, z0] = road.points[i];
+      const [x1, z1] = road.points[i + 1];
+      const segLen = Math.hypot(x1 - x0, z1 - z0);
+      const subSteps = Math.max(1, Math.min(48, Math.ceil(segLen / 5.5)));
+
+      for (let s = 0; s <= subSteps; s++) {
+        if (i > 0 && s === 0) continue;
+        const frac = s / subSteps;
+        const px = x0 + (x1 - x0) * frac;
+        const pz = z0 + (z1 - z0) * frac;
+        const wet = isSamplePointInWaterBody(px, pz, polygons, waterways, elevation);
+
+        if (!wet) {
+          if (currentChain.length === 0) {
+            currentChain.push([px, pz]);
+          } else {
+            const last = currentChain[currentChain.length - 1];
+            const distFromLast = Math.hypot(px - last[0], pz - last[1]);
+            // Keep vertices & corners crisp while avoiding sub-meter noise
+            if (distFromLast >= 2.2 || s === subSteps) {
+              currentChain.push([px, pz]);
+            }
+          }
+        } else {
+          if (currentChain.length >= 2) {
+            result.push({ ...road, points: currentChain });
+          }
+          currentChain = [];
+        }
+      }
+    }
+
+    if (currentChain.length >= 2) {
+      result.push({ ...road, points: currentChain });
+    }
+  }
+
+  return result;
+}
+
+const ROAD_TIER_PRIORITY: Record<RoadTier, number> = {
+  highway: 4,
+  secondary: 3,
+  local: 2,
+  footpath: 1,
+};
+
+/**
+ * Removes or trims duplicate/parallel overlapping roads so highways, secondary streets,
+ * map-direct ribbons, and predicted extensions never stack on top of one another.
+ */
+export function deduplicateOverlappingRoads(roads: StreetRoad[]): StreetRoad[] {
+  if (roads.length <= 1) return roads;
+
+  const sorted = [...roads].sort((a, b) => {
+    const bridgeDiff = (b.isBridge ? 1 : 0) - (a.isBridge ? 1 : 0);
+    if (bridgeDiff !== 0) return bridgeDiff;
+    const tierDiff = ROAD_TIER_PRIORITY[b.tier] - ROAD_TIER_PRIORITY[a.tier];
+    if (tierDiff !== 0) return tierDiff;
+    return b.width - a.width;
+  });
+
+  const kept: StreetRoad[] = [];
+
+  const isSampleOverlappingKept = (
+    px: number,
+    pz: number,
+    dirX: number,
+    dirZ: number,
+    candWidth: number,
+    candIsBridge: boolean,
+  ): boolean => {
+    for (let k = 0; k < kept.length; k++) {
+      const kr = kept[k];
+      if (kr.isBridge !== candIsBridge) continue;
+      const threshold = Math.max(2.6, (kr.width + candWidth) * 0.42);
+      for (let i = 1; i < kr.points.length; i++) {
+        const [ax, az] = kr.points[i - 1];
+        const [bx, bz] = kr.points[i];
+        const pad = threshold + 1;
+        if (
+          px < Math.min(ax, bx) - pad ||
+          px > Math.max(ax, bx) + pad ||
+          pz < Math.min(az, bz) - pad ||
+          pz > Math.max(az, bz) + pad
+        ) {
+          continue;
+        }
+        const sdx = bx - ax;
+        const sdz = bz - az;
+        const sLenSq = sdx * sdx + sdz * sdz;
+        if (sLenSq < 0.5) continue;
+        const sLen = Math.sqrt(sLenSq);
+        const t = Math.max(0, Math.min(1, ((px - ax) * sdx + (pz - az) * sdz) / sLenSq));
+        const cx = ax + t * sdx;
+        const cz = az + t * sdz;
+        if (Math.hypot(px - cx, pz - cz) <= threshold) {
+          const kDirX = sdx / sLen;
+          const kDirZ = sdz / sLen;
+          const parallelDot = Math.abs(dirX * kDirX + dirZ * kDirZ);
+          if (parallelDot >= 0.85) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  for (const road of sorted) {
+    if (road.points.length < 2) continue;
+    let currentChain: [number, number][] = [];
+
+    for (let i = 0; i < road.points.length - 1; i++) {
+      const [x0, z0] = road.points[i];
+      const [x1, z1] = road.points[i + 1];
+      const dx = x1 - x0;
+      const dz = z1 - z0;
+      const segLen = Math.hypot(dx, dz);
+      if (segLen < 0.5) continue;
+      const dirX = dx / segLen;
+      const dirZ = dz / segLen;
+      const subSteps = Math.max(1, Math.min(24, Math.ceil(segLen / 7.0)));
+
+      for (let s = 0; s <= subSteps; s++) {
+        if (i > 0 && s === 0) continue;
+        const frac = s / subSteps;
+        const px = x0 + dx * frac;
+        const pz = z0 + dz * frac;
+        const overlaps = isSampleOverlappingKept(px, pz, dirX, dirZ, road.width, road.isBridge);
+
+        if (!overlaps) {
+          if (currentChain.length === 0) {
+            currentChain.push([px, pz]);
+          } else {
+            const last = currentChain[currentChain.length - 1];
+            if (Math.hypot(px - last[0], pz - last[1]) >= 2.0 || s === subSteps) {
+              currentChain.push([px, pz]);
+            }
+          }
+        } else {
+          if (currentChain.length >= 2) {
+            kept.push({ ...road, points: currentChain });
+          }
+          currentChain = [];
+        }
+      }
+    }
+
+    if (currentChain.length >= 2) {
+      // Drop tiny residual fragments (< 5.5m) that would just look like clutter beside another street
+      let totalLen = 0;
+      for (let i = 1; i < currentChain.length; i++) {
+        totalLen += Math.hypot(
+          currentChain[i][0] - currentChain[i - 1][0],
+          currentChain[i][1] - currentChain[i - 1][1],
+        );
+      }
+      if (totalLen >= 5.5) {
+        kept.push({ ...road, points: currentChain });
+      }
+    }
+  }
+
+  return kept;
+}
+
+/**
+ * Clips walls, fences, hedges, and borders wherever they cross drivable road corridors
+ * so compound fences never stretch across an active road or trap vehicles.
+ */
+export function clipBordersOutOfRoads(borders: StreetBorder[], roads: StreetRoad[]): StreetBorder[] {
+  if (borders.length === 0 || roads.length === 0) return borders;
+  const drivableRoads = roads.filter((r) => !r.isBridge && r.points.length >= 2);
+  if (drivableRoads.length === 0) return borders;
+
+  const isInsideAnyRoadCorridor = (px: number, pz: number): boolean => {
+    for (const r of drivableRoads) {
+      const clearDist = r.width * 0.5 + (r.tier === 'footpath' ? 0.85 : 1.55);
+      for (let i = 1; i < r.points.length; i++) {
+        const [x0, z0] = r.points[i - 1];
+        const [x1, z1] = r.points[i];
+        if (
+          px < Math.min(x0, x1) - clearDist ||
+          px > Math.max(x0, x1) + clearDist ||
+          pz < Math.min(z0, z1) - clearDist ||
+          pz > Math.max(z0, z1) + clearDist
+        ) {
+          continue;
+        }
+        const hit = closestPointOnRoadSegment(px, pz, x0, z0, x1, z1);
+        if (hit.dist < clearDist) return true;
+      }
+    }
+    return false;
+  };
+
+  const out: StreetBorder[] = [];
+  for (const border of borders) {
+    if (border.points.length < 2) continue;
+    let chain: [number, number][] = [];
+
+    for (let i = 0; i < border.points.length - 1; i++) {
+      const [x0, z0] = border.points[i];
+      const [x1, z1] = border.points[i + 1];
+      const segLen = Math.hypot(x1 - x0, z1 - z0);
+      if (segLen < 0.4) continue;
+      const steps = Math.max(1, Math.min(32, Math.ceil(segLen / 3.0)));
+      for (let s = 0; s <= steps; s++) {
+        if (i > 0 && s === 0) continue;
+        const frac = s / steps;
+        const px = x0 + (x1 - x0) * frac;
+        const pz = z0 + (z1 - z0) * frac;
+        if (!isInsideAnyRoadCorridor(px, pz)) {
+          if (chain.length === 0) {
+            chain.push([px, pz]);
+          } else {
+            const last = chain[chain.length - 1];
+            if (Math.hypot(px - last[0], pz - last[1]) >= 1.4 || s === steps) {
+              chain.push([px, pz]);
+            }
+          }
+        } else {
+          if (chain.length >= 2) {
+            out.push({ ...border, points: chain });
+          }
+          chain = [];
+        }
+      }
+    }
+    if (chain.length >= 2) {
+      out.push({ ...border, points: chain });
+    }
+  }
+  return out;
 }
 
 /**
@@ -1689,6 +2484,9 @@ export function predictAndExtendAheadRoads(
         if (Math.abs(px) > limit || Math.abs(pz) > limit) break;
         if (pointHitsWaterOrBuilding(px, pz, elevation, data.waterways, data.polygons)) break;
 
+        const distFromRoad = nearestRoadSegmentDistance(px, pz, data.roads).dist;
+        if (distFromRoad < Math.max(4.5, bestWidth * 0.8)) break;
+
         extPts.push([px, pz]);
         const treePad = bestWidth * 0.5 + 5.2;
         extraTrees.push([px + nx * treePad, pz + nz * treePad]);
@@ -1706,13 +2504,30 @@ export function predictAndExtendAheadRoads(
     }
   }
 
-  if (newRoads.length === 0 && extraTrees.length === 0) return data;
+  const combinedRoads = deduplicateOverlappingRoads(
+    clipNonBridgeRoadsOutOfWater([...data.roads, ...newRoads], data.polygons, data.waterways, elevation),
+  );
+  const nextBuildings = data.buildings.map((b) => ({ ...b, points: [...b.points] }));
+  if (newRoads.length > 0) {
+    pushBuildingsClearOfRoads(nextBuildings, combinedRoads);
+  }
+  const nextBorders = clipBordersOutOfRoads(data.borders ?? [], combinedRoads);
 
   return {
     ...data,
-    roads: [...data.roads, ...newRoads],
-    treePoints: [...data.treePoints, ...extraTrees],
+    roads: combinedRoads,
+    buildings: nextBuildings,
+    borders: nextBorders,
+    treePoints: extraTrees.length > 0 ? [...data.treePoints, ...extraTrees] : data.treePoints,
   };
+}
+
+export function invalidateOsmCacheAt(centerLat: number, centerLon: number): void {
+  const key = cacheKey(centerLat, centerLon);
+  liveOsmCache.delete(key);
+  revalidatedOsmSessionKeys.delete(key);
+  const rKey = `${Math.round(centerLat * 65)}:${Math.round(centerLon * 65)}`;
+  reversePlaceCache.delete(rKey);
 }
 
 async function fetchReversePanchayatSign(
@@ -2030,10 +2845,12 @@ export async function fetchOsmStreetData(
   onStatus?: (message: string) => void,
   driveHint?: DriveAheadHint,
   onBackgroundUpdate?: (freshData: StreetWorldData) => void,
+  mapDirectSeed?: StreetWorldData,
 ): Promise<StreetWorldData> {
   const key = cacheKey(centerLat, centerLon);
   const memCached = liveOsmCache.get(key);
   if (memCached) {
+    pushBuildingsClearOfRoads(memCached.buildings, memCached.roads);
     onStatus?.(`Loaded cached live OSM (${memCached.sourceMirror || 'Overpass'})`);
     if (!forceOffline && navigator.onLine) {
       void revalidateOsmInBackground(centerLat, centerLon, radiusMeters, region, elevation, driveHint, onBackgroundUpdate);
@@ -2049,6 +2866,11 @@ export async function fetchOsmStreetData(
     (diskCached.source === 'overpass' || forceOffline || !navigator.onLine)
   ) {
     if (!diskCached.aeroways) diskCached.aeroways = [];
+    if (!diskCached.railways) diskCached.railways = [];
+    if (!diskCached.windmills) diskCached.windmills = [];
+    if (!diskCached.borders) diskCached.borders = [];
+    if (!diskCached.props) diskCached.props = [];
+    pushBuildingsClearOfRoads(diskCached.buildings, diskCached.roads);
     if (diskCached.source === 'overpass') {
       liveOsmCache.set(key, diskCached);
     }
@@ -2085,11 +2907,15 @@ export async function fetchOsmStreetData(
         }
       }
     } catch {
-      // Proceed to network or procedural
+      // Proceed to network or direct map fallback
     }
   }
 
   if (forceOffline || !navigator.onLine) {
+    if (mapDirectSeed && mapDirectSeed.roads.length >= 2) {
+      onStatus?.('Offline · Direct Map Roads & Foliage');
+      return predictAndExtendAheadRoads(mapDirectSeed, elevation, driveHint);
+    }
     onStatus?.('Generating offline coordinate 3D world...');
     const proc = generateProceduralStreetWorld(centerLat, centerLon, radiusMeters, region, elevation);
     return predictAndExtendAheadRoads(proc, elevation, driveHint);
@@ -2104,6 +2930,13 @@ export async function fetchOsmStreetData(
       const revSign = await reversePromise;
       if (revSign && !parsed.places.some((p) => p.name.toLowerCase() === revSign.name.toLowerCase())) {
         parsed.places.unshift(revSign);
+      }
+    }
+    if (mapDirectSeed?.places.length) {
+      for (const mp of mapDirectSeed.places) {
+        if (!parsed.places.some((p) => p.name.toLowerCase() === mp.name.toLowerCase())) {
+          parsed.places.push(mp);
+        }
       }
     }
     return parsed;
@@ -2133,8 +2966,18 @@ export async function fetchOsmStreetData(
         }
       }
     } catch {
-      // Fallback to procedural
+      // Fallback
     }
+  }
+
+  // Preserve already-visible map-direct roads & places if Overpass is busy
+  if (mapDirectSeed && mapDirectSeed.roads.length >= 2) {
+    const enriched = await attachReversePlace({
+      ...mapDirectSeed,
+      places: [...mapDirectSeed.places],
+    });
+    onStatus?.('Map-Direct 3D Roads (Live OSM busy)');
+    return predictAndExtendAheadRoads(enriched, elevation, driveHint);
   }
 
   // Seamless coordinate-seeded procedural fallback

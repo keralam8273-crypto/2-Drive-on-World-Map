@@ -21,6 +21,9 @@ export interface DriveInputState {
   left: boolean;
   right: boolean;
   brake: boolean;
+  steerAnalog?: number; // -1 (right) .. +1 (left)
+  climb?: boolean;
+  descend?: boolean;
 }
 
 export interface CarKinematics {
@@ -30,6 +33,8 @@ export interface CarKinematics {
   heading: number; // radians, 0 faces -Z (North)
   speedMps: number;
   steerAngle: number;
+  altitudeAboveGround: number;
+  verticalSpeedMps: number;
 }
 
 export interface TestCarHandle {
@@ -38,6 +43,7 @@ export interface TestCarHandle {
   getVehicleId: () => VehicleId;
   getVehicleSpec: () => VehicleSpec;
   setVehicle: (id: VehicleId) => void;
+  setVehicleColor: (hexColor?: string) => void;
   placeAt: (x: number, z: number, heading: number, groundY: number) => void;
   shiftOrigin: (dx: number, dz: number) => void;
   step: (
@@ -537,6 +543,56 @@ export function findNearbyClearSpot(
   );
 }
 
+function collectRigPaintMaterials(
+  rig: VehicleModelRig,
+  spec: VehicleSpec,
+): Map<THREE.MeshStandardMaterial, number> {
+  const matOriginalHex = new Map<THREE.MeshStandardMaterial, number>();
+  const targetColor = new THREE.Color(spec.badgeColor);
+  const scored: { mat: THREE.MeshStandardMaterial; origHex: number; dist: number; isPrimaryMesh: boolean }[] = [];
+  const seen = new Set<THREE.MeshStandardMaterial>();
+
+  rig.group.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    for (const m of mats) {
+      if (!(m instanceof THREE.MeshStandardMaterial)) continue;
+      if (seen.has(m)) continue;
+      seen.add(m);
+      if (m === rig.taillightMat || m.emissive.getHex() !== 0 || m.transparent) continue;
+      // Ignore very dark rubber tires / tinted cabin glass / pure metallic silver chrome
+      const hsl = { h: 0, s: 0, l: 0 };
+      m.color.getHSL(hsl);
+      if (hsl.l < 0.12) continue;
+      if (hsl.s < 0.08 && m.metalness > 0.65) continue;
+
+      const dr = m.color.r - targetColor.r;
+      const dg = m.color.g - targetColor.g;
+      const db = m.color.b - targetColor.b;
+      const dist = Math.hypot(dr, dg, db);
+      const isPrimaryMesh = hsl.s >= 0.15 || dist < 0.45;
+      scored.push({ mat: m, origHex: m.color.getHex(), dist, isPrimaryMesh });
+    }
+  });
+
+  // Prefer materials closest to the vehicle's signature paint color
+  let minDist = Infinity;
+  for (const s of scored) {
+    if (s.dist < minDist) minDist = s.dist;
+  }
+
+  for (const s of scored) {
+    if (s.dist <= minDist + 0.32 || (s.isPrimaryMesh && s.dist <= 0.65)) {
+      matOriginalHex.set(s.mat, s.origHex);
+    }
+  }
+  if (matOriginalHex.size === 0 && scored.length > 0) {
+    scored.sort((a, b) => a.dist - b.dist);
+    matOriginalHex.set(scored[0].mat, scored[0].origHex);
+  }
+  return matOriginalHex;
+}
+
 export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandle {
   const group = new THREE.Group();
   group.name = 'PlayerVehicleRoot';
@@ -544,7 +600,19 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
   let currentId: VehicleId = initialVehicleId;
   let currentSpec: VehicleSpec = getVehicleSpec(currentId);
   let activeRig: VehicleModelRig = createVehicleRig(currentId);
+  let activeCustomColor: string | undefined;
+  let rigPaintOriginals = collectRigPaintMaterials(activeRig, currentSpec);
   group.add(activeRig.group);
+
+  const applyActiveColorToRig = () => {
+    rigPaintOriginals.forEach((origHex, mat) => {
+      if (activeCustomColor) {
+        mat.color.set(activeCustomColor);
+      } else {
+        mat.color.setHex(origHex);
+      }
+    });
+  };
 
   const state: CarKinematics = {
     x: 0,
@@ -553,9 +621,13 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
     heading: 0,
     speedMps: 0,
     steerAngle: 0,
+    altitudeAboveGround: 0,
+    verticalSpeedMps: 0,
   };
 
   let wheelSpin = 0;
+  let rotorSpin = 0;
+  let stuckTimer = 0;
 
   const syncTransform = (
     elevation: ElevationField | null,
@@ -567,6 +639,15 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
     group.position.set(state.x, state.y, state.z);
     group.rotation.order = 'YXZ';
     group.rotation.y = state.heading;
+
+    if (currentSpec.category === 'air') {
+      const airFactor = Math.min(1, state.altitudeAboveGround / 1.5);
+      const targetPitch = airFactor * THREE.MathUtils.clamp(-(state.speedMps / currentSpec.maxForwardSpeed) * 0.22, -0.24, 0.16);
+      const targetRoll = airFactor * THREE.MathUtils.clamp((state.steerAngle / Math.max(0.1, currentSpec.maxSteerAngle)) * 0.26, -0.28, 0.28);
+      group.rotation.x = THREE.MathUtils.damp(group.rotation.x, targetPitch, 6.5, dt);
+      group.rotation.z = THREE.MathUtils.damp(group.rotation.z, targetRoll, 6.5, dt);
+      return;
+    }
 
     if (elevation) {
       const fwdX = -Math.sin(state.heading);
@@ -633,6 +714,8 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
       currentId = nextId;
       currentSpec = getVehicleSpec(nextId);
       activeRig = createVehicleRig(nextId);
+      rigPaintOriginals = collectRigPaintMaterials(activeRig, currentSpec);
+      applyActiveColorToRig();
       group.add(activeRig.group);
       group.visible = prevVisible;
 
@@ -647,6 +730,14 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
         -currentSpec.maxSteerAngle,
         currentSpec.maxSteerAngle,
       );
+      if (currentSpec.category !== 'air') {
+        state.altitudeAboveGround = 0;
+        state.verticalSpeedMps = 0;
+      }
+    },
+    setVehicleColor: (hexColor?: string) => {
+      activeCustomColor = hexColor && /^#[0-9a-fA-F]{6}$/.test(hexColor) ? hexColor : undefined;
+      applyActiveColorToRig();
     },
     placeAt: (x: number, z: number, heading: number, groundY: number) => {
       state.x = x;
@@ -655,6 +746,8 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
       state.heading = heading;
       state.speedMps = 0;
       state.steerAngle = 0;
+      state.altitudeAboveGround = 0;
+      state.verticalSpeedMps = 0;
       syncTransform(null, []);
     },
     shiftOrigin: (dx: number, dz: number) => {
@@ -677,6 +770,7 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
       const prevY = state.y;
       const prevZ = state.z;
       const spec = currentSpec;
+      const isHeli = spec.category === 'air';
 
       const throttle = input.forward ? 1 : 0;
       const reverse = input.backward ? 1 : 0;
@@ -702,6 +796,26 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
         if (Math.abs(state.speedMps) < 0.05) state.speedMps = 0;
       }
 
+      // Helicopter collective vertical thrust & hover stabilization
+      if (isHeli) {
+        const targetVert = input.climb ? 11.5 : input.descend ? -9.5 : 0;
+        state.verticalSpeedMps = THREE.MathUtils.damp(state.verticalSpeedMps, targetVert, 5.2, dt);
+        state.altitudeAboveGround = THREE.MathUtils.clamp(
+          state.altitudeAboveGround + state.verticalSpeedMps * dt,
+          0,
+          120,
+        );
+        if (state.altitudeAboveGround <= 0.05) {
+          state.altitudeAboveGround = 0;
+          state.verticalSpeedMps = Math.max(0, state.verticalSpeedMps);
+          // On ground skids: helicopter slides gently or stays parked unless flying
+          if (Math.abs(state.speedMps) > 3.5 && throttle) {
+            // Auto gentle liftoff assist when holding throttle on ground
+            state.altitudeAboveGround = Math.min(120, state.altitudeAboveGround + 1.8 * dt);
+          }
+        }
+      }
+
       const brakingNow =
         input.brake ||
         (reverse && state.speedMps > 0.3) ||
@@ -709,14 +823,20 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
         state.speedMps < -0.2;
       activeRig.taillightMat.emissiveIntensity = brakingNow ? 2.4 : 0.75;
 
-      const targetSteer = (input.left ? 1 : 0) - (input.right ? 1 : 0);
+      const hasAnalog = typeof input.steerAnalog === 'number' && Math.abs(input.steerAnalog) > 0.02;
+      const targetSteer = hasAnalog
+        ? THREE.MathUtils.clamp(input.steerAnalog!, -1, 1)
+        : (input.left ? 1 : 0) - (input.right ? 1 : 0);
       state.steerAngle = THREE.MathUtils.damp(state.steerAngle, targetSteer * spec.maxSteerAngle, 12.0, dt);
 
       for (const pivot of activeRig.frontSteerPivots) {
         pivot.rotation.y = state.steerAngle;
       }
 
-      if (Math.abs(state.speedMps) > 0.08) {
+      if (isHeli) {
+        const yawFactor = state.altitudeAboveGround > 0.3 ? 1.0 : Math.min(1, Math.abs(state.speedMps) / 3.0);
+        state.heading += state.steerAngle * spec.turnRateScale * yawFactor * dt;
+      } else if (Math.abs(state.speedMps) > 0.08) {
         const dirSign = state.speedMps >= 0 ? 1 : -1;
         const speedFactor = Math.min(1, Math.abs(state.speedMps) / 4.2);
         const turnRate = state.steerAngle * spec.turnRateScale * dirSign * speedFactor;
@@ -728,72 +848,143 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
       let nextX = state.x + fwdX * state.speedMps * dt;
       let nextZ = state.z + fwdZ * state.speedMps * dt;
 
-      // Prevent driving deep offshore
-      if (elevation?.isCoastal && elevation.sampleRawElevation(nextX - chunkOffsetX, nextZ - chunkOffsetZ) <= 0.12) {
-        nextX = state.x;
-        nextZ = state.z;
-        state.speedMps *= 0.25;
+      // Ground vehicles smoothly slide along coastal shoreline instead of freezing hard,
+      // and can always reverse out cleanly if touching shallow surf.
+      if ((!isHeli || state.altitudeAboveGround < 0.8) && elevation?.isCoastal) {
+        const curRawE = elevation.sampleRawElevation(state.x - chunkOffsetX, state.z - chunkOffsetZ);
+        const nextRawE = elevation.sampleRawElevation(nextX - chunkOffsetX, nextZ - chunkOffsetZ);
+        if (nextRawE <= 0.16 && nextRawE <= curRawE) {
+          // Estimate shore normal by finite differences and keep only tangential motion
+          const eRight = elevation.sampleRawElevation(nextX - chunkOffsetX + 2.5, nextZ - chunkOffsetZ);
+          const eLeft = elevation.sampleRawElevation(nextX - chunkOffsetX - 2.5, nextZ - chunkOffsetZ);
+          const eDown = elevation.sampleRawElevation(nextX - chunkOffsetX, nextZ - chunkOffsetZ + 2.5);
+          const eUp = elevation.sampleRawElevation(nextX - chunkOffsetX, nextZ - chunkOffsetZ - 2.5);
+          const gx = eRight - eLeft;
+          const gz = eDown - eUp;
+          const gLen = Math.hypot(gx, gz) || 1;
+          const landNx = gx / gLen;
+          const landNz = gz / gLen;
+          const stepDx = nextX - state.x;
+          const stepDz = nextZ - state.z;
+          const intoWater = stepDx * landNx + stepDz * landNz;
+          if (intoWater < 0) {
+            nextX -= landNx * (intoWater - 0.12 * dt);
+            nextZ -= landNz * (intoWater - 0.12 * dt);
+          }
+          state.speedMps *= 0.72;
+        }
       }
 
-      // Fast spatial bounding-box collision with buildings, compound walls (gates passable), and AI traffic
-      const col = resolveVehicleCollision(
-        nextX,
-        nextZ,
-        state.heading,
-        state.speedMps,
-        spec.halfWidth,
-        spec.halfLength,
-        collisionIndex,
-        chunkOffsetX,
-        chunkOffsetZ,
-        trafficColliders,
-      );
+      // Skip building/traffic collisions when helicopter clears rooftops (~8.5m+)
+      const skipGroundCollisions = isHeli && state.altitudeAboveGround > 8.5;
+      const col = skipGroundCollisions
+        ? { x: nextX, z: nextZ, speedMps: state.speedMps, collided: false }
+        : resolveVehicleCollision(
+            nextX,
+            nextZ,
+            state.heading,
+            state.speedMps,
+            spec.halfWidth,
+            spec.halfLength,
+            collisionIndex,
+            chunkOffsetX,
+            chunkOffsetZ,
+            trafficColliders,
+          );
 
       state.x = col.x;
       state.z = col.z;
       state.speedMps = col.speedMps;
 
-      // Smooth ground elevation tracking
+      // Smooth anti-wedge recovery: if player actively drives/steers into a tight corner and displacement stalls,
+      // gently slide perpendicular/outward so the vehicle glides free instead of jamming.
+      const drivingIntent = throttle > 0 || reverse > 0;
+      const actualMove = Math.hypot(state.x - prevX, state.z - prevZ);
+      if (!skipGroundCollisions && drivingIntent && col.collided && actualMove < 0.025) {
+        stuckTimer += dt;
+        if (stuckTimer > 0.22) {
+          const rightX = Math.cos(state.heading);
+          const rightZ = -Math.sin(state.heading);
+          const slideSign = targetSteer >= 0 ? 1 : -1;
+          const escapeDir = reverse > 0 ? -1 : 1;
+          const candA = {
+            x: state.x + rightX * slideSign * 2.6 * dt - fwdX * escapeDir * 1.4 * dt,
+            z: state.z + rightZ * slideSign * 2.6 * dt - fwdZ * escapeDir * 1.4 * dt,
+          };
+          const colEscape = resolveVehicleCollision(
+            candA.x,
+            candA.z,
+            state.heading,
+            state.speedMps,
+            spec.halfWidth * 0.85,
+            spec.halfLength * 0.85,
+            collisionIndex,
+            chunkOffsetX,
+            chunkOffsetZ,
+            trafficColliders,
+          );
+          state.x = colEscape.x;
+          state.z = colEscape.z;
+          state.heading += slideSign * 0.9 * dt;
+        }
+      } else {
+        stuckTimer = 0;
+      }
+
+      // Smooth ground elevation + helicopter altitude tracking
       const hCenter = sampleDrivableGroundY(state.x, state.z, elevation, roads, chunkOffsetX, chunkOffsetZ);
-      const probeSpan = Math.max(1.2, spec.halfLength * 0.72);
-      const hFront = sampleDrivableGroundY(
-        state.x + fwdX * probeSpan,
-        state.z + fwdZ * probeSpan,
-        elevation,
-        roads,
-        chunkOffsetX,
-        chunkOffsetZ,
-      );
-      const hRear = sampleDrivableGroundY(
-        state.x - fwdX * probeSpan,
-        state.z - fwdZ * probeSpan,
-        elevation,
-        roads,
-        chunkOffsetX,
-        chunkOffsetZ,
-      );
-      const aheadSign = state.speedMps >= -0.2 ? 1 : -1;
-      const lookDist = 2.6 + Math.abs(state.speedMps) * 0.15;
-      const hAhead = sampleDrivableGroundY(
-        state.x + fwdX * aheadSign * lookDist,
-        state.z + fwdZ * aheadSign * lookDist,
-        elevation,
-        roads,
-        chunkOffsetX,
-        chunkOffsetZ,
-      );
+      if (isHeli) {
+        const targetY = hCenter + state.altitudeAboveGround;
+        state.y = THREE.MathUtils.damp(state.y, targetY, 8.5, dt);
+        const rotorRate = state.altitudeAboveGround > 0.25 || throttle || input.climb ? 26.0 : 9.5;
+        rotorSpin += dt * rotorRate;
+        if (activeRig.rotorMeshes) {
+          for (const rm of activeRig.rotorMeshes) rm.rotation.y = rotorSpin;
+        }
+        if (activeRig.tailRotorMeshes) {
+          for (const tm of activeRig.tailRotorMeshes) tm.rotation.x = rotorSpin * 1.45;
+        }
+      } else {
+        const probeSpan = Math.max(1.2, spec.halfLength * 0.72);
+        const hFront = sampleDrivableGroundY(
+          state.x + fwdX * probeSpan,
+          state.z + fwdZ * probeSpan,
+          elevation,
+          roads,
+          chunkOffsetX,
+          chunkOffsetZ,
+        );
+        const hRear = sampleDrivableGroundY(
+          state.x - fwdX * probeSpan,
+          state.z - fwdZ * probeSpan,
+          elevation,
+          roads,
+          chunkOffsetX,
+          chunkOffsetZ,
+        );
+        const aheadSign = state.speedMps >= -0.2 ? 1 : -1;
+        const lookDist = 2.6 + Math.abs(state.speedMps) * 0.15;
+        const hAhead = sampleDrivableGroundY(
+          state.x + fwdX * aheadSign * lookDist,
+          state.z + fwdZ * aheadSign * lookDist,
+          elevation,
+          roads,
+          chunkOffsetX,
+          chunkOffsetZ,
+        );
 
-      const targetSurfaceY = Math.max(
-        hCenter,
-        (hFront + hRear) * 0.5,
-        hCenter * 0.68 + hAhead * 0.32 - 0.03,
-      );
-      const smoothY = THREE.MathUtils.damp(state.y, targetSurfaceY, 10.5, dt);
-      state.y = Math.max(smoothY, hCenter - 0.04);
+        const targetSurfaceY = Math.max(
+          hCenter,
+          (hFront + hRear) * 0.5,
+          hCenter * 0.68 + hAhead * 0.32 - 0.03,
+        );
+        const smoothY = THREE.MathUtils.damp(state.y, targetSurfaceY, 10.5, dt);
+        state.y = Math.max(smoothY, hCenter - 0.04);
 
-      wheelSpin -= (state.speedMps * dt) / Math.max(0.2, activeRig.wheelRadius);
-      for (const wheel of activeRig.rollingMeshes) {
-        wheel.rotation.x = wheelSpin;
+        wheelSpin -= (state.speedMps * dt) / Math.max(0.2, activeRig.wheelRadius);
+        for (const wheel of activeRig.rollingMeshes) {
+          wheel.rotation.x = wheelSpin;
+        }
       }
 
       syncTransform(elevation, roads, chunkOffsetX, chunkOffsetZ, dt);

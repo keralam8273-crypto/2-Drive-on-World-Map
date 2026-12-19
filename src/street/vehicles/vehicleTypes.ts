@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { CountryVehicleZone } from '../regionProfile';
 
 export type VehicleId =
   | 'car'
@@ -7,16 +8,165 @@ export type VehicleId =
   | 'ksrtc-bus'
   | 'local-bus'
   | 'lorry'
-  | 'jcb';
+  | 'jcb'
+  | 'helicopter'
+  | 'motorbike'
+  | 'pickup'
+  | 'london-cab'
+  | 'double-decker'
+  | 'nyc-taxi'
+  | 'jdm-taxi'
+  | 'kei-van'
+  | 'supercar'
+  | 'tuk-tuk';
 
-export type HornKind = 'car' | 'auto' | 'heavy';
+export type VehicleCategory = 'car' | 'heavy' | 'two-wheeler' | 'three-wheeler' | 'air';
+
+export type HornKind = 'car' | 'auto' | 'heavy' | 'bike' | 'heli';
+
+export type SteeringControlMode = 'wheel' | 'buttons' | 'slider' | 'tilt' | 'joystick';
+export type SteeringSide = 'left' | 'right';
+export type DrivingSide = 'auto' | 'left' | 'right';
+export type SteeringWheelStyle = 'auto' | 'classic' | 'sport' | 'bus' | 'handlebar' | 'yoke';
+export type HeliControlMode = 'dual' | 'simple';
+export type HornToneProfile = 'auto' | 'twin' | 'air' | 'city';
+
+export interface VehicleControlSettings {
+  groundSteering: SteeringControlMode;
+  steeringSide: SteeringSide;
+  drivingSide: DrivingSide;
+  steeringScale: number; // 0.7 .. 1.65
+  steeringRimWidth: number; // 5 .. 15
+  steeringWheelStyle: SteeringWheelStyle;
+  airControl: HeliControlMode;
+  hornTone: HornToneProfile;
+  perVehicleSteering: Partial<Record<VehicleId, SteeringControlMode>>;
+  perVehicleWheelStyle: Partial<Record<VehicleId, SteeringWheelStyle>>;
+  perVehicleColor: Partial<Record<VehicleId, string>>;
+}
+
+const VEHICLE_CONTROL_STORAGE_KEY = 'terraosm_vehicle_controls_v1';
+
+export const DEFAULT_VEHICLE_CONTROL_SETTINGS: VehicleControlSettings = {
+  groundSteering: 'wheel',
+  steeringSide: 'left',
+  drivingSide: 'auto',
+  steeringScale: 1.08,
+  steeringRimWidth: 10,
+  steeringWheelStyle: 'auto',
+  airControl: 'dual',
+  hornTone: 'auto',
+  perVehicleSteering: {},
+  perVehicleWheelStyle: {},
+  perVehicleColor: {},
+};
+
+function isValidSteeringMode(val: unknown): val is SteeringControlMode {
+  return val === 'wheel' || val === 'buttons' || val === 'slider' || val === 'tilt' || val === 'joystick';
+}
+
+function isValidWheelStyle(val: unknown): val is SteeringWheelStyle {
+  return (
+    val === 'auto' ||
+    val === 'classic' ||
+    val === 'sport' ||
+    val === 'bus' ||
+    val === 'handlebar' ||
+    val === 'yoke'
+  );
+}
+
+export function loadVehicleControlSettings(): VehicleControlSettings {
+  try {
+    const raw = localStorage.getItem(VEHICLE_CONTROL_STORAGE_KEY);
+    if (!raw) {
+      return {
+        ...DEFAULT_VEHICLE_CONTROL_SETTINGS,
+        perVehicleSteering: {},
+        perVehicleWheelStyle: {},
+        perVehicleColor: {},
+      };
+    }
+    const parsed = JSON.parse(raw) as Partial<VehicleControlSettings>;
+    const hornTone: HornToneProfile =
+      parsed.hornTone === 'twin' || parsed.hornTone === 'air' || parsed.hornTone === 'city'
+        ? parsed.hornTone
+        : 'auto';
+    const steeringScale =
+      typeof parsed.steeringScale === 'number' && Number.isFinite(parsed.steeringScale)
+        ? Math.max(0.7, Math.min(1.65, parsed.steeringScale))
+        : DEFAULT_VEHICLE_CONTROL_SETTINGS.steeringScale;
+    const steeringRimWidth =
+      typeof parsed.steeringRimWidth === 'number' && Number.isFinite(parsed.steeringRimWidth)
+        ? Math.max(5, Math.min(15, parsed.steeringRimWidth))
+        : DEFAULT_VEHICLE_CONTROL_SETTINGS.steeringRimWidth;
+
+    return {
+      groundSteering: isValidSteeringMode(parsed.groundSteering) ? parsed.groundSteering : 'wheel',
+      steeringSide: parsed.steeringSide === 'right' ? 'right' : 'left',
+      drivingSide:
+        parsed.drivingSide === 'left' || parsed.drivingSide === 'right' ? parsed.drivingSide : 'auto',
+      steeringScale,
+      steeringRimWidth,
+      steeringWheelStyle: isValidWheelStyle(parsed.steeringWheelStyle) ? parsed.steeringWheelStyle : 'auto',
+      airControl: parsed.airControl === 'simple' ? 'simple' : 'dual',
+      hornTone,
+      perVehicleSteering:
+        parsed.perVehicleSteering && typeof parsed.perVehicleSteering === 'object'
+          ? parsed.perVehicleSteering
+          : {},
+      perVehicleWheelStyle:
+        parsed.perVehicleWheelStyle && typeof parsed.perVehicleWheelStyle === 'object'
+          ? parsed.perVehicleWheelStyle
+          : {},
+      perVehicleColor:
+        parsed.perVehicleColor && typeof parsed.perVehicleColor === 'object'
+          ? parsed.perVehicleColor
+          : {},
+    };
+  } catch {
+    return {
+      ...DEFAULT_VEHICLE_CONTROL_SETTINGS,
+      perVehicleSteering: {},
+      perVehicleWheelStyle: {},
+      perVehicleColor: {},
+    };
+  }
+}
+
+export function saveVehicleControlSettings(settings: VehicleControlSettings): void {
+  try {
+    localStorage.setItem(VEHICLE_CONTROL_STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // ignore storage quota / privacy failures
+  }
+}
+
+export function getSteeringModeForVehicle(
+  settings: VehicleControlSettings,
+  vehicleId: VehicleId,
+): SteeringControlMode {
+  return settings.perVehicleSteering[vehicleId] ?? settings.groundSteering;
+}
+
+export function getWheelStyleForVehicle(
+  settings: VehicleControlSettings,
+  vehicleId: VehicleId,
+): SteeringWheelStyle {
+  return settings.perVehicleWheelStyle[vehicleId] ?? settings.steeringWheelStyle;
+}
 
 export interface VehicleSpec {
   id: VehicleId;
+  category: VehicleCategory;
   name: string;
   shortName: string;
   tagline: string;
   badgeColor: string;
+  /** Restrict or associate vehicle with specific country zones; undefined means available worldwide */
+  regions?: CountryVehicleZone[];
+  /** Strict geographic lock (e.g. India Autorickshaw cannot spawn or appear outside listed zones) */
+  strictRegions?: boolean;
   maxForwardSpeed: number; // m/s
   maxReverseSpeed: number; // m/s
   accelRate: number; // m/s^2
@@ -38,6 +188,8 @@ export interface VehicleModelRig {
   group: THREE.Group;
   rollingMeshes: THREE.Group[];
   frontSteerPivots: THREE.Group[];
+  rotorMeshes?: THREE.Object3D[];
+  tailRotorMeshes?: THREE.Object3D[];
   wheelRadius: number;
   taillightMat: THREE.MeshStandardMaterial;
   dispose: () => void;

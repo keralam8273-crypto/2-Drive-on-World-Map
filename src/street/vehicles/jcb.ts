@@ -9,6 +9,7 @@ import {
 
 export const JCB_SPEC: VehicleSpec = {
   id: 'jcb',
+  category: 'heavy',
   name: 'JCB Backhoe Loader',
   shortName: 'JCB',
   tagline: 'Heavy yellow earthmover with front bucket & rear boom',

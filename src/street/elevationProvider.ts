@@ -406,6 +406,134 @@ export async function sampleLocalElevationGrid(
   };
 }
 
+/**
+ * Synchronous Frame-0 elevation field using already-loaded Terrarium tiles in memory
+ * or continuous global elevation fallback so 3D roads/palms ground immediately with zero wait.
+ */
+export function sampleLocalElevationSync(
+  centerLat: number,
+  centerLon: number,
+  halfExtentMeters = 680,
+  gridSegments = 76,
+  sessionBaseElev?: number,
+): ElevationField {
+  const gridSize = gridSegments + 1;
+  const rawGrid = new Float32Array(gridSize * gridSize);
+  const n = Math.pow(2, TERRARIUM_ZOOM);
+
+  const minGeo = localMetersToLatLon(-halfExtentMeters, halfExtentMeters, centerLat, centerLon);
+  const maxGeo = localMetersToLatLon(halfExtentMeters, -halfExtentMeters, centerLat, centerLon);
+  const txMin = Math.floor(((minGeo.lon + 180) / 360) * n);
+  const txMax = Math.floor(((maxGeo.lon + 180) / 360) * n);
+  const tyMin = Math.floor(latDegToMercatorY(maxGeo.lat) * n);
+  const tyMax = Math.floor(latDegToMercatorY(minGeo.lat) * n);
+
+  const memTiles = new Map<string, Uint8ClampedArray>();
+  for (let tx = txMin; tx <= txMax; tx++) {
+    for (let ty = tyMin; ty <= tyMax; ty++) {
+      const wrappedX = ((tx % n) + n) % n;
+      const clampedY = Math.max(0, Math.min(n - 1, ty));
+      const key = `${TERRARIUM_ZOOM}/${wrappedX}/${clampedY}`;
+      const px = tilePixelCache.get(key);
+      if (px) memTiles.set(key, px);
+    }
+  }
+  const usedTerrarium = memTiles.size > 0;
+
+  let minRaw = Infinity;
+  let maxRaw = -Infinity;
+  let sumRaw = 0;
+
+  for (let iz = 0; iz < gridSize; iz++) {
+    const zSouth = -halfExtentMeters + (iz / gridSegments) * (halfExtentMeters * 2);
+    for (let ix = 0; ix < gridSize; ix++) {
+      const xEast = -halfExtentMeters + (ix / gridSegments) * (halfExtentMeters * 2);
+      const { lat, lon } = localMetersToLatLon(xEast, zSouth, centerLat, centerLon);
+      let raw = 0;
+      if (usedTerrarium) {
+        const fx = ((lon + 180) / 360) * n;
+        const fy = latDegToMercatorY(lat) * n;
+        const tx = ((Math.floor(fx) % n) + n) % n;
+        const ty = Math.max(0, Math.min(n - 1, Math.floor(fy)));
+        const pixels = memTiles.get(`${TERRARIUM_ZOOM}/${tx}/${ty}`);
+        if (pixels) {
+          const u = (fx - Math.floor(fx)) * (TILE_SIZE - 1);
+          const v = (fy - Math.floor(fy)) * (TILE_SIZE - 1);
+          const px0 = Math.floor(u);
+          const py0 = Math.floor(v);
+          const px1 = Math.min(TILE_SIZE - 1, px0 + 1);
+          const py1 = Math.min(TILE_SIZE - 1, py0 + 1);
+          const wx = u - px0;
+          const wy = v - py0;
+          const e00 = decodeTerrariumPixel(pixels, px0, py0);
+          const e10 = decodeTerrariumPixel(pixels, px1, py0);
+          const e01 = decodeTerrariumPixel(pixels, px0, py1);
+          const e11 = decodeTerrariumPixel(pixels, px1, py1);
+          raw =
+            (e00 * (1 - wx) + e10 * wx) * (1 - wy) +
+            (e01 * (1 - wx) + e11 * wx) * wy;
+        } else {
+          raw = proceduralRawElevation(lat, lon);
+        }
+      } else {
+        raw = proceduralRawElevation(lat, lon);
+      }
+
+      rawGrid[iz * gridSize + ix] = raw;
+      if (raw < minRaw) minRaw = raw;
+      if (raw > maxRaw) maxRaw = raw;
+      sumRaw += raw;
+    }
+  }
+
+  const meanRaw = sumRaw / (gridSize * gridSize);
+  const baseElevUsed = sessionBaseElev !== undefined ? sessionBaseElev : minRaw;
+  const isCoastal = baseElevUsed <= 1.25 || minRaw <= 1.25;
+  const coastalFloorMode = baseElevUsed <= 1.25;
+  const heights = new Float32Array(gridSize * gridSize);
+
+  for (let i = 0; i < rawGrid.length; i++) {
+    const r = rawGrid[i];
+    if (coastalFloorMode) {
+      heights[i] = r <= 0.1 ? 0 : Math.min(85, r * 1.15);
+    } else {
+      heights[i] = Math.min(120, Math.max(0, (r - baseElevUsed) * 0.65 + 0.4));
+    }
+  }
+
+  const sampleGrid = (grid: Float32Array, xEast: number, zSouth: number): number => {
+    const u = ((xEast + halfExtentMeters) / (halfExtentMeters * 2)) * gridSegments;
+    const v = ((zSouth + halfExtentMeters) / (halfExtentMeters * 2)) * gridSegments;
+    const ix0 = Math.max(0, Math.min(gridSegments - 1, Math.floor(u)));
+    const iz0 = Math.max(0, Math.min(gridSegments - 1, Math.floor(v)));
+    const ix1 = Math.min(gridSegments, ix0 + 1);
+    const iz1 = Math.min(gridSegments, iz0 + 1);
+    const wx = Math.max(0, Math.min(1, u - ix0));
+    const wz = Math.max(0, Math.min(1, v - iz0));
+
+    const h00 = grid[iz0 * gridSize + ix0];
+    const h10 = grid[iz0 * gridSize + ix1];
+    const h01 = grid[iz1 * gridSize + ix0];
+    const h11 = grid[iz1 * gridSize + ix1];
+
+    return (h00 * (1 - wx) + h10 * wx) * (1 - wz) + (h01 * (1 - wx) + h11 * wx) * wz;
+  };
+
+  return {
+    halfExtent: halfExtentMeters,
+    gridSize,
+    heights,
+    minRawElev: minRaw,
+    maxRawElev: maxRaw,
+    meanRawElev: meanRaw,
+    baseElevUsed,
+    isCoastal,
+    source: usedTerrarium ? 'terrarium' : 'procedural',
+    sampleHeight: (xEast: number, zSouth: number) => sampleGrid(heights, xEast, zSouth),
+    sampleRawElevation: (xEast: number, zSouth: number) => sampleGrid(rawGrid, xEast, zSouth),
+  };
+}
+
 export function getTerrariumTileRequests(
   centerLat: number,
   centerLon: number,

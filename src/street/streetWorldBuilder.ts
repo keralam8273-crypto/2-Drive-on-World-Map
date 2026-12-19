@@ -1,17 +1,37 @@
 import * as THREE from 'three';
 import { LANDMARK_PRESETS, OsmLayerConfig } from '../globe/osmLayers';
+import { latLonToTile } from '../globe/projection';
 import { ElevationField, latLonToLocalMeters, localMetersToLatLon } from './elevationProvider';
 import {
   BuildingKind,
   BuildingSubKind,
+  BuildingSymbolKind,
+  clipNonBridgeRoadsOutOfWater,
+  deduplicateOverlappingRoads,
   StreetAeroway,
   StreetBuilding,
   StreetPlaceSign,
+  StreetRailway,
   StreetRoad,
+  StreetWindmill,
   StreetWorldData,
 } from './osmStreetData';
+import {
+  buildBordersAndWallsGeometry,
+  buildMapPropsMeshes,
+  createAnimatedTrainGroup,
+  createWindmillRig,
+  drawMapSymbol,
+} from './mapAssetLibrary';
 import { RegionProfile } from './regionProfile';
-import { createStreetTileUnderlay, TileImageLookup } from './streetTileUnderlay';
+import { getSignalStateForPhase, TrafficSignalStop } from './trafficSignals';
+import {
+  computeCoveringTiles,
+  createStreetTileUnderlay,
+  getLoadedStreetTileImage,
+  tileBoundsLocalMeters,
+  TileImageLookup,
+} from './streetTileUnderlay';
 
 export type GraphicsQuality = 'low' | 'medium' | 'high';
 
@@ -23,8 +43,10 @@ export function getQualityShaderDistances(quality: GraphicsQuality): { near: num
 
 export interface StreetWorldHandle {
   group: THREE.Group;
+  signalStops: TrafficSignalStop[];
   setRevealProgress?: (progress: number, isSwap: boolean) => void;
   setQualitySettings?: (quality: GraphicsQuality) => void;
+  updateAnimations?: (delta: number, elapsed: number) => void;
   dispose: () => void;
 }
 
@@ -40,7 +62,9 @@ export interface StreetBuildOptions {
   tileLookup: TileImageLookup | null;
   forceOffline: boolean;
   onTextureUpdate: () => void;
+  onDetailTilesReady?: () => void;
   beacons?: StreetBeaconSpec[];
+  startPlaceLabel?: string;
   quality?: GraphicsQuality;
 }
 
@@ -338,6 +362,7 @@ export function createProvisionalGround(
 
   return {
     group,
+    signalStops: [],
     dispose: () => {
       geom.dispose();
       mat.dispose();
@@ -365,15 +390,47 @@ function resamplePolyline(points: [number, number][], maxStep = 14): [number, nu
   return out;
 }
 
+function smoothCenterHeights(heights: number[], passes = 2): number[] {
+  if (heights.length <= 2) return heights;
+  let cur = [...heights];
+  for (let p = 0; p < passes; p++) {
+    const next = [...cur];
+    for (let i = 1; i < cur.length - 1; i++) {
+      next[i] = cur[i - 1] * 0.25 + cur[i] * 0.5 + cur[i + 1] * 0.25;
+    }
+    cur = next;
+  }
+  return cur;
+}
+
 function buildRibbonGeometry(
   rawPoints: [number, number][],
   width: number,
   elevation: ElevationField,
   yOffset: number,
   isBridge = false,
+  addEndCaps = false,
+  spineHeightPts?: [number, number][],
+  addSkirts = false,
 ): THREE.BufferGeometry | null {
-  const pts = resamplePolyline(rawPoints, 12);
+  const maxStep = isBridge ? 8 : 6.5;
+  const pts = resamplePolyline(rawPoints, maxStep);
   if (pts.length < 2) return null;
+
+  const refPts =
+    spineHeightPts && spineHeightPts.length >= 2 ? resamplePolyline(spineHeightPts, maxStep) : null;
+
+  const rawHeights: number[] = new Array(pts.length);
+  for (let i = 0; i < pts.length; i++) {
+    const [hx, hz] =
+      refPts && refPts.length > 0
+        ? refPts[Math.min(refPts.length - 1, Math.round((i / Math.max(1, pts.length - 1)) * (refPts.length - 1)))]
+        : pts[i];
+    const t = i / (pts.length - 1);
+    const bridgeLift = isBridge ? 1.3 + Math.sin(t * Math.PI) * 2.1 : 0;
+    rawHeights[i] = Math.max(0, elevation.sampleHeight(hx, hz)) + yOffset + bridgeLift;
+  }
+  const centerHeights = isBridge ? rawHeights : smoothCenterHeights(rawHeights, 2);
 
   const halfW = width * 0.5;
   const positions: number[] = [];
@@ -397,14 +454,10 @@ function buildRibbonGeometry(
     dx /= len;
     dz /= len;
 
-    // Perpendicular right vector in XZ
+    // Perpendicular right vector in XZ; BOTH left and right edges share the exact same y -> zero lateral bank
     const nx = -dz;
     const nz = dx;
-
-    const t = i / (pts.length - 1);
-    const bridgeLift = isBridge ? 1.3 + Math.sin(t * Math.PI) * 2.1 : 0;
-    const baseGround = Math.max(0, elevation.sampleHeight(x, z));
-    const y = baseGround + yOffset + bridgeLift;
+    const y = centerHeights[i];
 
     positions.push(x - nx * halfW, y, z - nz * halfW);
     positions.push(x + nx * halfW, y, z + nz * halfW);
@@ -417,6 +470,75 @@ function buildRibbonGeometry(
       indices.push(b, b + 1, b + 3);
       indices.push(b, b + 3, b + 2);
     }
+  }
+
+  // Vertical shoulder aprons on road edges so flat decks sit grounded even across hillside cuts
+  if (addSkirts && !isBridge) {
+    const skirtDepth = 0.42;
+    for (const side of [-1, 1]) {
+      const baseV = positions.length / 3;
+      for (let i = 0; i < pts.length; i++) {
+        const [x, z] = pts[i];
+        const prev = pts[Math.max(0, i - 1)];
+        const next = pts[Math.min(pts.length - 1, i + 1)];
+        let dx = next[0] - prev[0];
+        let dz = next[1] - prev[1];
+        const len = Math.hypot(dx, dz) || 1;
+        dx /= len;
+        dz /= len;
+        const nx = -dz * side;
+        const nz = dx * side;
+        const y = centerHeights[i];
+        const ex = x + nx * halfW;
+        const ez = z + nz * halfW;
+        positions.push(ex, y, ez);
+        positions.push(ex, y - skirtDepth, ez);
+        normals.push(nx, 0, nz, nx, 0, nz);
+        uvs.push(0, i / pts.length, 0, i / pts.length);
+        if (i > 0) {
+          const b = baseV + (i - 1) * 2;
+          if (side === 1) {
+            indices.push(b, b + 1, b + 3, b, b + 3, b + 2);
+          } else {
+            indices.push(b, b + 3, b + 1, b, b + 2, b + 3);
+          }
+        }
+      }
+    }
+  }
+
+  // Semicircular end caps at identical flat horizontal height
+  if (addEndCaps && !isBridge) {
+    const appendCap = (ptIdx: number, dirSign: number) => {
+      const [cx, cz] = pts[ptIdx];
+      const adj = pts[ptIdx === 0 ? 1 : pts.length - 2];
+      let dx = cx - adj[0];
+      let dz = cz - adj[1];
+      const len = Math.hypot(dx, dz) || 1;
+      dx = (dx / len) * dirSign;
+      dz = (dz / len) * dirSign;
+      const baseAngle = Math.atan2(dz, dx);
+      const baseY = centerHeights[ptIdx];
+      const centerVert = positions.length / 3;
+      positions.push(cx, baseY, cz);
+      normals.push(0, 1, 0);
+      uvs.push(0.5, 0.5);
+
+      const segs = 6;
+      for (let s = 0; s <= segs; s++) {
+        const a = baseAngle - Math.PI * 0.5 + (s / segs) * Math.PI;
+        const rx = cx + Math.cos(a) * halfW;
+        const rz = cz + Math.sin(a) * halfW;
+        positions.push(rx, baseY, rz);
+        normals.push(0, 1, 0);
+        uvs.push(0.5 + Math.cos(a) * 0.5, 0.5 + Math.sin(a) * 0.5);
+        if (s > 0) {
+          indices.push(centerVert, centerVert + s, centerVert + s + 1);
+        }
+      }
+    };
+    appendCap(0, 1);
+    appendCap(pts.length - 1, 1);
   }
 
   const geom = new THREE.BufferGeometry();
@@ -432,8 +554,16 @@ function buildHighwayCenterDashes(
   rawPoints: [number, number][],
   elevation: ElevationField,
   isBridge: boolean,
+  yOffset = 0.33,
 ): THREE.BufferGeometry[] {
-  const pts = resamplePolyline(rawPoints, 7);
+  const pts = resamplePolyline(rawPoints, 6.5);
+  const rawHeights = pts.map(([x, z], i) => {
+    const t = i / Math.max(1, pts.length - 1);
+    const lift = isBridge ? 1.3 + Math.sin(t * Math.PI) * 2.1 : 0;
+    return Math.max(0, elevation.sampleHeight(x, z)) + yOffset + lift;
+  });
+  const heights = isBridge ? rawHeights : smoothCenterHeights(rawHeights, 2);
+
   const dashes: THREE.BufferGeometry[] = [];
   let accum = 0;
 
@@ -442,19 +572,14 @@ function buildHighwayCenterDashes(
     const [x1, z1] = pts[i];
     const segLen = Math.hypot(x1 - x0, z1 - z0);
     accum += segLen;
-    if (segLen < 1.2 || Math.floor(accum / 7.5) % 2 === 1) continue;
+    if (segLen < 1.2 || Math.floor(accum / 6.8) % 2 === 1) continue;
 
     const dx = (x1 - x0) / segLen;
     const dz = (z1 - z0) / segLen;
     const nx = -dz * 0.13;
     const nz = dx * 0.13;
-
-    const t0 = (i - 1) / (pts.length - 1);
-    const t1 = i / (pts.length - 1);
-    const lift0 = isBridge ? 1.3 + Math.sin(t0 * Math.PI) * 2.1 : 0;
-    const lift1 = isBridge ? 1.3 + Math.sin(t1 * Math.PI) * 2.1 : 0;
-    const y0 = Math.max(0, elevation.sampleHeight(x0, z0)) + 0.18 + lift0;
-    const y1 = Math.max(0, elevation.sampleHeight(x1, z1)) + 0.18 + lift1;
+    const y0 = heights[i - 1];
+    const y1 = heights[i];
 
     const g = new THREE.BufferGeometry();
     g.setAttribute(
@@ -2028,7 +2153,11 @@ function createTreesInstanced(
   elevation: ElevationField,
   region: RegionProfile,
   revealUniforms: RevealUniforms,
-): { meshes: THREE.InstancedMesh[]; disposables: (THREE.BufferGeometry | THREE.Material)[] } {
+): {
+  meshes: THREE.InstancedMesh[];
+  disposables: (THREE.BufferGeometry | THREE.Material)[];
+  updateRegionalStage: (stage: number) => void;
+} {
   const buildingBoxes: [number, number, number, number][] = data.buildings.map((b) => {
     let minX = Infinity;
     let minZ = Infinity;
@@ -2097,6 +2226,18 @@ function createTreesInstanced(
       if (distToPolyline(x, z, ww.points, false) < ww.width * 0.65 + 4.2) return true;
     }
 
+    for (const rw of data.railways || []) {
+      if (distToPolyline(x, z, rw.points, false) < 4.8 + roadPad) return true;
+    }
+
+    for (const wm of data.windmills || []) {
+      if (Math.hypot(x - wm.x, z - wm.z) < 8.5) return true;
+    }
+
+    for (const br of data.borders || []) {
+      if (distToPolyline(x, z, br.points, false) < 2.2) return true;
+    }
+
     if (buildingBoxes.some((box) => pointInsideBox(x, z, box))) return true;
     if (pointNearRoad(x, z, data.roads, roadPad)) return true;
     for (const a of data.aeroways) {
@@ -2126,27 +2267,61 @@ function createTreesInstanced(
   const bushCandidates: [number, number][] = [];
   const grassCandidates: [number, number][] = [];
 
-  for (const r of data.roads) {
-    if (r.isBridge || r.tier === 'footpath') continue;
-    const treeOffset = r.width * 0.5 + 3.2;
+  for (let rIdx = 0; rIdx < data.roads.length; rIdx++) {
+    const r = data.roads[rIdx];
+    if (r.isBridge || r.tier === 'footpath' || r.points.length < 2) continue;
+    const treeOffset = r.width * 0.5 + 3.25;
     const vergeOffset = r.width * 0.5 + 1.85;
+    let nextTreeDist = 6;
+    let nextBushDist = 3;
+    let nextGrassDist = 2;
+    let accum = 0;
+    let treeStepCount = 0;
+    let bushStepCount = 0;
+    let grassStepCount = 0;
+
     for (let i = 1; i < r.points.length; i++) {
       const [x0, z0] = r.points[i - 1];
       const [x1, z1] = r.points[i];
-      const dist = Math.hypot(x1 - x0, z1 - z0);
-      if (dist < 14) continue;
-      const nx = -(z1 - z0) / dist;
-      const nz = (x1 - x0) / dist;
-      const count = Math.floor(dist / 22);
-      for (let k = 1; k <= count; k++) {
-        const t = k / (count + 1);
-        const side = k % 2 === 0 ? 1 : -1;
+      const segLen = Math.hypot(x1 - x0, z1 - z0);
+      if (segLen < 0.25) continue;
+      const nx = -(z1 - z0) / segLen;
+      const nz = (x1 - x0) / segLen;
+
+      while (nextTreeDist <= accum + segLen) {
+        const t = (nextTreeDist - accum) / segLen;
         const rx = x0 + (x1 - x0) * t;
         const rz = z0 + (z1 - z0) * t;
+        const side = (treeStepCount + rIdx) % 2 === 0 ? 1 : -1;
         roadsideTreeSlots.push([rx + nx * treeOffset * side, rz + nz * treeOffset * side]);
-        bushCandidates.push([rx - nx * vergeOffset * side, rz - nz * vergeOffset * side]);
-        grassCandidates.push([rx + nx * (vergeOffset + 0.5) * side, rz + nz * (vergeOffset + 0.5) * side]);
+        if (treeStepCount % 2 === 0) {
+          roadsideTreeSlots.push([rx - nx * (treeOffset + 4.8) * side, rz - nz * (treeOffset + 4.8) * side]);
+        }
+        treeStepCount++;
+        nextTreeDist += 15.5;
       }
+
+      while (nextBushDist <= accum + segLen) {
+        const t = (nextBushDist - accum) / segLen;
+        const rx = x0 + (x1 - x0) * t;
+        const rz = z0 + (z1 - z0) * t;
+        const side = (bushStepCount + rIdx) % 2 === 0 ? -1 : 1;
+        bushCandidates.push([rx + nx * vergeOffset * side, rz + nz * vergeOffset * side]);
+        bushStepCount++;
+        nextBushDist += 9.5;
+      }
+
+      while (nextGrassDist <= accum + segLen) {
+        const t = (nextGrassDist - accum) / segLen;
+        const rx = x0 + (x1 - x0) * t;
+        const rz = z0 + (z1 - z0) * t;
+        const side = grassStepCount % 2 === 0 ? 1 : -1;
+        grassCandidates.push([rx + nx * (vergeOffset + 0.55) * side, rz + nz * (vergeOffset + 0.55) * side]);
+        grassStepCount++;
+        nextGrassDist += 5.5;
+      }
+
+      accum += segLen;
     }
   }
   treeCandidates.push(...roadsideTreeSlots);
@@ -2187,10 +2362,10 @@ function createTreesInstanced(
   const grassClumps: PlacedProp[] = [];
 
   const boundLimit = elevation.halfExtent - 30;
-  const MAX_PRIMARY = 190;
-  const MAX_SHADE = 125;
-  const MAX_BUSHES = 300;
-  const MAX_GRASS = 460;
+  const MAX_PRIMARY = 240;
+  const MAX_SHADE = 150;
+  const MAX_BUSHES = 360;
+  const MAX_GRASS = 560;
 
   for (let i = 0; i < treeCandidates.length && primaryTrees.length + shadeTrees.length < MAX_PRIMARY + MAX_SHADE; i++) {
     const [x, z] = treeCandidates[i];
@@ -2207,12 +2382,14 @@ function createTreesInstanced(
     const hash = Math.abs(Math.sin(x * 0.37 + z * 0.71) * 43758.5453);
     const frac = hash - Math.floor(hash);
 
-    const isSecondaryShade =
+    // Always place universal green trees first so roadside foliage appears everywhere on Frame 0,
+    // while region-native trees (palms/conifers) grow smoothly in right after.
+    const isUniversalShade =
       region.treeType !== 'broadleaf' &&
       shadeTrees.length < MAX_SHADE &&
-      (frac > 0.62 || primaryTrees.length >= MAX_PRIMARY);
+      (shadeTrees.length < 48 || frac > 0.56 || primaryTrees.length >= MAX_PRIMARY);
 
-    if (isSecondaryShade) {
+    if (isUniversalShade) {
       shadeTrees.push({ x, y, z, yaw: frac * Math.PI * 2, scale: 0.78 + frac * 0.45 });
     } else if (primaryTrees.length < MAX_PRIMARY) {
       primaryTrees.push({ x, y, z, yaw: frac * Math.PI * 2, scale: 0.85 + frac * 0.34 });
@@ -2244,6 +2421,7 @@ function createTreesInstanced(
   }
 
   const meshes: THREE.InstancedMesh[] = [];
+  const regionalMeshes: THREE.InstancedMesh[] = [];
   const disposables: (THREE.BufferGeometry | THREE.Material)[] = [];
   const dummy = new THREE.Object3D();
   const tint = new THREE.Color();
@@ -2254,6 +2432,7 @@ function createTreesInstanced(
     trunkColor: number,
     crownColor: number,
     prefix: string,
+    isRegionalNative: boolean,
   ) => {
     if (items.length === 0) {
       geom.trunk.dispose();
@@ -2283,11 +2462,12 @@ function createTreesInstanced(
     crownInst.castShadow = true;
     crownInst.receiveShadow = true;
 
+    const initScaleMult = isRegionalNative ? 0.08 : 1.0;
     for (let i = 0; i < items.length; i++) {
       const p = items[i];
       dummy.position.set(p.x, p.y - 0.1, p.z);
       dummy.rotation.set(0, p.yaw, 0);
-      dummy.scale.setScalar(p.scale);
+      dummy.scale.setScalar(p.scale * initScaleMult);
       dummy.updateMatrix();
       trunkInst.setMatrixAt(i, dummy.matrix);
       crownInst.setMatrixAt(i, dummy.matrix);
@@ -2304,6 +2484,7 @@ function createTreesInstanced(
     crownInst.computeBoundingSphere();
 
     meshes.push(trunkInst, crownInst);
+    if (isRegionalNative) regionalMeshes.push(trunkInst, crownInst);
     disposables.push(geom.trunk, geom.crown, trunkMat, crownMat);
   };
 
@@ -2314,16 +2495,18 @@ function createTreesInstanced(
         ? createConiferGeometry()
         : createBroadleafGeometry();
 
+  const isNativeVariant = region.treeType !== 'broadleaf';
   populateTreeLayer(
     primaryTrees,
     primaryGeom,
     region.treeType === 'conifer' ? 0x5c4330 : 0x7c5d43,
     region.treeType === 'conifer' ? 0x2f643e : region.treeType === 'date-palm' ? 0x4f7d3a : 0x3f8b38,
     'PrimaryTree',
+    isNativeVariant,
   );
 
   if (shadeTrees.length > 0) {
-    populateTreeLayer(shadeTrees, createBroadleafGeometry(), 0x6b4e38, 0x357a38, 'ShadeTree');
+    populateTreeLayer(shadeTrees, createBroadleafGeometry(), 0x6b4e38, 0x357a38, 'ShadeTree', false);
   }
 
   if (bushes.length > 0) {
@@ -2393,7 +2576,23 @@ function createTreesInstanced(
     disposables.push(grassGeom, grassMat);
   }
 
-  return { meshes, disposables };
+  const updateRegionalStage = (stage: number) => {
+    if (!isNativeVariant || regionalMeshes.length < 2) return;
+    const sMult = THREE.MathUtils.clamp(stage, 0.08, 1.0);
+    for (let i = 0; i < primaryTrees.length; i++) {
+      const p = primaryTrees[i];
+      dummy.position.set(p.x, p.y - 0.1, p.z);
+      dummy.rotation.set(0, p.yaw, 0);
+      dummy.scale.setScalar(p.scale * sMult);
+      dummy.updateMatrix();
+      regionalMeshes[0].setMatrixAt(i, dummy.matrix);
+      regionalMeshes[1].setMatrixAt(i, dummy.matrix);
+    }
+    regionalMeshes[0].instanceMatrix.needsUpdate = true;
+    regionalMeshes[1].instanceMatrix.needsUpdate = true;
+  };
+
+  return { meshes, disposables, updateRegionalStage };
 }
 
 function createStreetBeacon(
@@ -2751,8 +2950,238 @@ function buildingBoardPriority(kind: BuildingKind, subKind?: BuildingSubKind): n
   }
 }
 
+interface BuildingBoxCache {
+  building: StreetBuilding;
+  minX: number;
+  minZ: number;
+  maxX: number;
+  maxZ: number;
+  cx: number;
+  cz: number;
+}
+
+function buildBuildingBoxCache(buildings: StreetBuilding[]): BuildingBoxCache[] {
+  return buildings
+    .filter((b) => b.points.length >= 3)
+    .map((b) => {
+      let minX = Infinity;
+      let minZ = Infinity;
+      let maxX = -Infinity;
+      let maxZ = -Infinity;
+      let cx = 0;
+      let cz = 0;
+      for (const [x, z] of b.points) {
+        if (x < minX) minX = x;
+        if (z < minZ) minZ = z;
+        if (x > maxX) maxX = x;
+        if (z > maxZ) maxZ = z;
+        cx += x;
+        cz += z;
+      }
+      return {
+        building: b,
+        minX,
+        minZ,
+        maxX,
+        maxZ,
+        cx: cx / b.points.length,
+        cz: cz / b.points.length,
+      };
+    });
+}
+
+function isSpotClearOfBuildings(
+  x: number,
+  z: number,
+  clearance: number,
+  cache: BuildingBoxCache[],
+): boolean {
+  for (const c of cache) {
+    if (
+      x < c.minX - clearance ||
+      x > c.maxX + clearance ||
+      z < c.minZ - clearance ||
+      z > c.maxZ + clearance
+    ) {
+      continue;
+    }
+    if (pointInPoly2D(x, z, c.building.points)) return false;
+    if (distToPolyline(x, z, c.building.points, true) < clearance) return false;
+  }
+  return true;
+}
+
+function maxBlockingRoofNearPoint(
+  x: number,
+  z: number,
+  radius: number,
+  cache: BuildingBoxCache[],
+  elevation: ElevationField,
+): number {
+  let maxTopY = -Infinity;
+  for (const c of cache) {
+    if (
+      x < c.minX - radius ||
+      x > c.maxX + radius ||
+      z < c.minZ - radius ||
+      z > c.maxZ + radius
+    ) {
+      continue;
+    }
+    if (pointInPoly2D(x, z, c.building.points) || distToPolyline(x, z, c.building.points, true) < radius) {
+      let minG = Infinity;
+      for (const [bx, bz] of c.building.points) {
+        const g = Math.max(0.05, elevation.sampleHeight(bx, bz));
+        if (g < minG) minG = g;
+      }
+      const roofTop = minG + c.building.height + 2.4;
+      if (roofTop > maxTopY) maxTopY = roofTop;
+    }
+  }
+  return maxTopY;
+}
+
+function findNearestRoadEdgeForSign(
+  x: number,
+  z: number,
+  roads: StreetRoad[],
+): { rx: number; rz: number; dist: number; halfWidth: number } | null {
+  let bestDist = Infinity;
+  let bestRx = x;
+  let bestRz = z;
+  let bestHalfW = 3.2;
+  for (const r of roads) {
+    if (r.tier === 'footpath' || r.points.length < 2) continue;
+    for (let i = 1; i < r.points.length; i++) {
+      const [x0, z0] = r.points[i - 1];
+      const [x1, z1] = r.points[i];
+      const dx = x1 - x0;
+      const dz = z1 - z0;
+      const lenSq = dx * dx + dz * dz || 1;
+      const t = Math.max(0, Math.min(1, ((x - x0) * dx + (z - z0) * dz) / lenSq));
+      const px = x0 + t * dx;
+      const pz = z0 + t * dz;
+      const d = Math.hypot(x - px, z - pz);
+      if (d < bestDist) {
+        bestDist = d;
+        bestRx = px;
+        bestRz = pz;
+        bestHalfW = r.width * 0.5;
+      }
+    }
+  }
+  return Number.isFinite(bestDist) ? { rx: bestRx, rz: bestRz, dist: bestDist, halfWidth: bestHalfW } : null;
+}
+
+function findRoadFacingEdge(
+  ccwPts: [number, number][],
+  cx: number,
+  cz: number,
+  dirX: number,
+  dirZ: number,
+): {
+  cx: number;
+  cz: number;
+  nx: number;
+  nz: number;
+  tx: number;
+  tz: number;
+  len: number;
+  yaw: number;
+} | null {
+  if (ccwPts.length < 3) return null;
+  let bestEdge: {
+    cx: number;
+    cz: number;
+    nx: number;
+    nz: number;
+    tx: number;
+    tz: number;
+    len: number;
+    yaw: number;
+  } | null = null;
+  let bestScore = -Infinity;
+
+  for (let i = 0; i < ccwPts.length; i++) {
+    const [ax, az] = ccwPts[i];
+    const [bx, bz] = ccwPts[(i + 1) % ccwPts.length];
+    const dx = bx - ax;
+    const dz = bz - az;
+    const len = Math.hypot(dx, dz);
+    if (len < 1.5) continue;
+    const tx = dx / len;
+    const tz = dz / len;
+    let nx = -tz;
+    let nz = tx;
+    const mx = (ax + bx) * 0.5;
+    const mz = (az + bz) * 0.5;
+    if (nx * (mx - cx) + nz * (mz - cz) < 0) {
+      nx = -nx;
+      nz = -nz;
+    }
+    const score = nx * dirX + nz * dirZ + Math.min(len, 12) * 0.03;
+    if (score > bestScore) {
+      bestScore = score;
+      bestEdge = {
+        cx: mx,
+        cz: mz,
+        nx,
+        nz,
+        tx,
+        tz,
+        len,
+        yaw: Math.atan2(nx, nz),
+      };
+    }
+  }
+  return bestEdge;
+}
+
+function createOverheadSymbolSpriteMaterial(
+  symbol: BuildingSymbolKind | 'place',
+  titleText: string,
+  borderColor: string,
+  bgColor: string,
+  textColor: string,
+): { mat: THREE.SpriteMaterial; tex: THREE.CanvasTexture } {
+  const canvas = document.createElement('canvas');
+  canvas.width = 288;
+  canvas.height = 84;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.clearRect(0, 0, 288, 84);
+  ctx.fillStyle = bgColor;
+  ctx.beginPath();
+  ctx.roundRect(6, 6, 276, 72, 12);
+  ctx.fill();
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = borderColor;
+  ctx.stroke();
+
+  drawMapSymbol(ctx, symbol, 42, 42, 24);
+
+  ctx.fillStyle = textColor;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  drawFittedText(ctx, titleText, 76, 43, 196, 22, 13, '800');
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+
+  const mat = new THREE.SpriteMaterial({
+    map: tex,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+  });
+  return { mat, tex };
+}
+
 function createBuildingNameBoards(
   buildings: StreetBuilding[],
+  roads: StreetRoad[],
   elevation: ElevationField,
   mosqueGates: Map<StreetBuilding, MosqueGateAnchor>,
   gateSignAnchors: Map<StreetBuilding, GateSignAnchor>,
@@ -2762,18 +3191,21 @@ function createBuildingNameBoards(
   group.name = 'BuildingNameBoards';
   const disposables: (THREE.BufferGeometry | THREE.Material | THREE.Texture)[] = [];
 
-  const named = buildings
-    .filter((b) => b.name && b.name.trim().length > 0)
+  const targetBuildings = buildings
+    .filter((b) => b.points.length >= 3)
     .sort((a, b) => {
-      const pDiff = buildingBoardPriority(b.kind, b.subKind) - buildingBoardPriority(a.kind, a.subKind);
-      if (pDiff !== 0) return pDiff;
+      const aScore = buildingBoardPriority(a.kind, a.subKind) + (a.name ? 2 : 0);
+      const bScore = buildingBoardPriority(b.kind, b.subKind) + (b.name ? 2 : 0);
+      if (bScore !== aScore) return bScore - aScore;
       const aDist = a.points[0] ? Math.hypot(a.points[0][0], a.points[0][1]) : 999;
       const bDist = b.points[0] ? Math.hypot(b.points[0][0], b.points[0][1]) : 999;
       return aDist - bDist;
     })
-    .slice(0, 64);
+    .slice(0, 320);
 
-  if (named.length === 0) return { group, disposables };
+  if (targetBuildings.length === 0) return { group, disposables };
+
+  const boxCache = buildBuildingBoxCache(buildings);
 
   const postMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.65, roughness: 0.35 });
   const frameMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.55, metalness: 0.3 });
@@ -2795,8 +3227,14 @@ function createBuildingNameBoards(
   applyGtaRevealShader(policeRedMat, revealUniforms);
   disposables.push(postMat, frameMat, policeBlueMat, policeRedMat);
 
-  for (const b of named) {
-    if (!b.name || b.points.length < 3) continue;
+  // Share texture & materials across identical building types (e.g. unnamed House / Apartments / Shop)
+  const assetCache = new Map<
+    string,
+    { faceMat: THREE.MeshStandardMaterial; spriteMat: THREE.SpriteMaterial }
+  >();
+
+  for (const b of targetBuildings) {
+    if (b.points.length < 3) continue;
 
     let minGround = Infinity;
     let cx = 0;
@@ -2820,10 +3258,24 @@ function createBuildingNameBoards(
     cz /= b.points.length;
 
     const ccwPts = ensureCounterClockwise(b.points);
-    const facade = ccwPts.length >= 3 ? findFrontFacadeEdge(ccwPts) : null;
-    const yaw = facade ? Math.atan2(facade.tx, -facade.tz) : 0;
+    const roadNear = findNearestRoadEdgeForSign(cx, cz, roads);
+    const toRoadDirX = roadNear && roadNear.dist > 0.2 ? (roadNear.rx - cx) / roadNear.dist : 0;
+    const toRoadDirZ = roadNear && roadNear.dist > 0.2 ? (roadNear.rz - cz) / roadNear.dist : 1;
+
+    const frontFacade = ccwPts.length >= 3 ? findFrontFacadeEdge(ccwPts) : null;
+    const roadFacade =
+      roadNear && ccwPts.length >= 3
+        ? findRoadFacingEdge(ccwPts, cx, cz, toRoadDirX, toRoadDirZ)
+        : null;
+    const facade = roadFacade || frontFacade;
+    const yaw = facade ? facade.yaw : Math.atan2(toRoadDirX, toRoadDirZ);
 
     const style = resolveBuildingBoardStyle(b);
+    const sym: BuildingSymbolKind = b.symbolKind || 'house';
+    const rawName = b.name?.trim() || '';
+    const displayName = rawName || b.osmTypeLabel || style.tag;
+    const isUnnamedResidential = !rawName && (b.kind === 'house' || b.kind === 'apartments');
+
     const mosqueGate = b.kind === 'mosque' ? mosqueGates.get(b) : undefined;
     const gateAnchor = !mosqueGate ? gateSignAnchors.get(b) : undefined;
     const isInstitutionKind =
@@ -2836,122 +3288,250 @@ function createBuildingNameBoards(
       b.subKind === 'bank';
     const isRoadsideGateSign = Boolean(gateAnchor) || (isInstitutionKind && Boolean(facade));
 
-    const span = Math.max(4.6, Math.min(10, Math.min(maxX - minX, maxZ - minZ) * 0.85));
-    const boardW = mosqueGate
-      ? Math.min(5.2, Math.max(3.6, mosqueGate.archWidth * 0.92))
-      : isRoadsideGateSign
-        ? 3.1
-        : b.kind === 'commercial'
-          ? Math.min(6.4, Math.max(3.6, facade ? facade.len * 0.72 : span))
-          : Math.min(8.2, Math.max(4.6, span));
-    const boardH = mosqueGate ? 1.15 : isRoadsideGateSign ? 1.02 : b.kind === 'commercial' ? 1.25 : 1.65;
+    const span = Math.max(4.2, Math.min(9.5, Math.min(maxX - minX, maxZ - minZ) * 0.85));
+    const boardW = isUnnamedResidential
+      ? 2.15
+      : mosqueGate
+        ? Math.min(5.2, Math.max(3.6, mosqueGate.archWidth * 0.92))
+        : isRoadsideGateSign
+          ? 3.1
+          : b.kind === 'commercial'
+            ? Math.min(6.4, Math.max(3.4, facade ? facade.len * 0.72 : span))
+            : Math.min(7.8, Math.max(4.2, span));
+    const boardH = isUnnamedResidential
+      ? 0.74
+      : mosqueGate
+        ? 1.15
+        : isRoadsideGateSign
+          ? 1.02
+          : b.kind === 'commercial'
+            ? 1.25
+            : 1.62;
 
-    const canvas = document.createElement('canvas');
-    canvas.width = 512;
-    canvas.height = 144;
-    const ctx = canvas.getContext('2d')!;
+    const cacheKey = `${style.tag}|${sym}|${displayName}|${style.isPoliceDual ? 1 : 0}|${style.isRationThemed ? 1 : 0}`;
+    let cached = assetCache.get(cacheKey);
+    if (!cached) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 512;
+      canvas.height = 144;
+      const ctx = canvas.getContext('2d')!;
 
-    ctx.fillStyle = style.bg;
-    ctx.fillRect(0, 0, 512, 144);
+      ctx.fillStyle = style.bg;
+      ctx.fillRect(0, 0, 512, 144);
 
-    if (style.isPoliceDual) {
-      // Split blue & red header + dual-color bottom accent band
-      ctx.fillStyle = style.headerBg;
-      ctx.fillRect(10, 10, 246, 30);
-      ctx.fillStyle = style.headerBgSecondary || '#dc2626';
-      ctx.fillRect(256, 10, 246, 30);
-      ctx.fillStyle = '#2563eb';
-      ctx.fillRect(10, 126, 246, 8);
-      ctx.fillStyle = '#dc2626';
-      ctx.fillRect(256, 126, 246, 8);
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 4;
-      ctx.strokeRect(4, 4, 504, 136);
-    } else if (style.isRationThemed) {
-      // Distinct ration theme: green border, saffron-orange left header + green right stripe
-      ctx.strokeStyle = style.border;
-      ctx.lineWidth = 7;
-      ctx.strokeRect(5, 5, 502, 134);
-      ctx.fillStyle = style.headerBg;
-      ctx.fillRect(12, 12, 332, 28);
-      ctx.fillStyle = style.headerBgSecondary || '#15803d';
-      ctx.fillRect(344, 12, 156, 28);
-    } else {
-      ctx.strokeStyle = style.border;
-      ctx.lineWidth = 7;
-      ctx.strokeRect(5, 5, 502, 134);
-      if (style.headerBgSecondary) {
+      if (style.isPoliceDual) {
         ctx.fillStyle = style.headerBg;
-        ctx.fillRect(14, 14, 242, 26);
-        ctx.fillStyle = style.headerBgSecondary;
-        ctx.fillRect(256, 14, 242, 26);
+        ctx.fillRect(10, 10, 246, 30);
+        ctx.fillStyle = style.headerBgSecondary || '#dc2626';
+        ctx.fillRect(256, 10, 246, 30);
+        ctx.fillStyle = '#2563eb';
+        ctx.fillRect(10, 126, 246, 8);
+        ctx.fillStyle = '#dc2626';
+        ctx.fillRect(256, 126, 246, 8);
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 4;
+        ctx.strokeRect(4, 4, 504, 136);
+      } else if (style.isRationThemed) {
+        ctx.strokeStyle = style.border;
+        ctx.lineWidth = 7;
+        ctx.strokeRect(5, 5, 502, 134);
+        ctx.fillStyle = style.headerBg;
+        ctx.fillRect(12, 12, 332, 28);
+        ctx.fillStyle = style.headerBgSecondary || '#15803d';
+        ctx.fillRect(344, 12, 156, 28);
       } else {
-        ctx.fillStyle = style.headerBg;
-        ctx.fillRect(14, 14, 484, 26);
+        ctx.strokeStyle = style.border;
+        ctx.lineWidth = 7;
+        ctx.strokeRect(5, 5, 502, 134);
+        if (style.headerBgSecondary) {
+          ctx.fillStyle = style.headerBg;
+          ctx.fillRect(14, 14, 242, 26);
+          ctx.fillStyle = style.headerBgSecondary;
+          ctx.fillRect(256, 14, 242, 26);
+        } else {
+          ctx.fillStyle = style.headerBg;
+          ctx.fillRect(14, 14, 484, 26);
+        }
+      }
+
+      ctx.fillStyle = style.headerText;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = '800 16px "Plus Jakarta Sans", sans-serif';
+      ctx.fillText(style.tag, 256, 27);
+
+      // Draw crisp vector map symbol badge on left side + exact name/type on right
+      drawMapSymbol(ctx, sym, 66, 88, 34);
+      ctx.fillStyle = style.bodyText;
+      ctx.textAlign = 'center';
+      drawFittedText(ctx, displayName, 294, 88, 384, 34, 17, '700');
+
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      const faceMat = new THREE.MeshStandardMaterial({
+        map: tex,
+        roughness: 0.4,
+        metalness: 0.08,
+      });
+      applyGtaRevealShader(faceMat, revealUniforms);
+
+      const overhead = createOverheadSymbolSpriteMaterial(sym, displayName, style.border, style.bg, style.bodyText);
+      disposables.push(tex, faceMat, overhead.tex, overhead.mat);
+      cached = { faceMat, spriteMat: overhead.mat };
+      assetCache.set(cacheKey, cached);
+    }
+
+    const findClearRoadsideSignSpot = (
+      baseX: number,
+      baseZ: number,
+      outX: number,
+      outZ: number,
+      tanX: number,
+      tanZ: number,
+    ): { x: number; z: number; clear: boolean } => {
+      const forwardSteps = [1.85, 2.75, 3.8, 1.25];
+      const lateralSteps = [0, 1.8, -1.8, 3.2, -3.2];
+      for (const f of forwardSteps) {
+        for (const l of lateralSteps) {
+          const tx = baseX + outX * f + tanX * l;
+          const tz = baseZ + outZ * f + tanZ * l;
+          if (pointNearRoad(tx, tz, roads, 0.85)) continue;
+          if (isSpotClearOfBuildings(tx, tz, 1.35, boxCache)) {
+            return { x: tx, z: tz, clear: true };
+          }
+        }
+      }
+      return { x: baseX + outX * 2.1, z: baseZ + outZ * 2.1, clear: false };
+    };
+
+    const holder = new THREE.Group();
+    let elevatedPylon = false;
+
+    if (isUnnamedResidential && facade) {
+      const fx = facade.cx + facade.nx * 0.65;
+      const fz = facade.cz + facade.nz * 0.65;
+      const clearFront = isSpotClearOfBuildings(fx, fz, 0.45, boxCache);
+      const mountY = clearFront
+        ? minGround + Math.min(2.45, b.height * 0.72)
+        : minGround + b.height + 0.95;
+      holder.position.set(fx, mountY, fz);
+      holder.rotation.y = facade.yaw;
+    } else if (mosqueGate) {
+      let mx = mosqueGate.x;
+      let mz = mosqueGate.z;
+      const outX = Math.sin(mosqueGate.yaw);
+      const outZ = Math.cos(mosqueGate.yaw);
+      if (!isSpotClearOfBuildings(mx, mz, 0.8, boxCache)) {
+        mx += outX * 1.1;
+        mz += outZ * 1.1;
+      }
+      holder.position.set(mx, mosqueGate.y, mz);
+      holder.rotation.y = mosqueGate.yaw;
+    } else if (gateAnchor) {
+      const outX = Math.sin(gateAnchor.yaw);
+      const outZ = Math.cos(gateAnchor.yaw);
+      const tanX = -outZ;
+      const tanZ = outX;
+      const clearCheck =
+        isSpotClearOfBuildings(gateAnchor.x, gateAnchor.z, 1.1, boxCache) &&
+        !pointNearRoad(gateAnchor.x, gateAnchor.z, roads, 0.7);
+      if (clearCheck) {
+        holder.position.set(gateAnchor.x, gateAnchor.y + 1.95, gateAnchor.z);
+      } else {
+        const spot = findClearRoadsideSignSpot(gateAnchor.x, gateAnchor.z, outX, outZ, tanX, tanZ);
+        const sy = Math.max(0.08, elevation.sampleHeight(spot.x, spot.z));
+        if (spot.clear) {
+          holder.position.set(spot.x, sy + 1.95, spot.z);
+        } else {
+          const roofClearY = Math.max(
+            sy + 2.4,
+            maxBlockingRoofNearPoint(spot.x, spot.z, boardW * 0.5 + 1.5, boxCache, elevation),
+          );
+          holder.position.set(spot.x, roofClearY, spot.z);
+          elevatedPylon = true;
+        }
+      }
+      holder.rotation.y = gateAnchor.yaw;
+    } else if (isRoadsideGateSign && facade) {
+      const spot = findClearRoadsideSignSpot(facade.cx, facade.cz, facade.nx, facade.nz, facade.tx, facade.tz);
+      const sy = Math.max(0.08, elevation.sampleHeight(spot.x, spot.z));
+      if (spot.clear) {
+        holder.position.set(spot.x, sy + 1.92, spot.z);
+      } else {
+        const roofClearY = Math.max(
+          minGround + b.height + 2.1,
+          maxBlockingRoofNearPoint(
+            facade.cx + facade.nx * 1.1,
+            facade.cz + facade.nz * 1.1,
+            boardW * 0.5 + 1.5,
+            boxCache,
+            elevation,
+          ),
+        );
+        holder.position.set(facade.cx + facade.nx * 1.1, roofClearY, facade.cz + facade.nz * 1.1);
+        elevatedPylon = true;
+      }
+      holder.rotation.y = facade.yaw;
+    } else if (b.kind === 'commercial' && facade) {
+      const fx = facade.cx + facade.nx * 1.35;
+      const fz = facade.cz + facade.nz * 1.35;
+      const clearFront = isSpotClearOfBuildings(fx, fz, 1.0, boxCache);
+      const mountY = clearFront
+        ? minGround + Math.min(3.65, b.height) + 0.72
+        : Math.max(
+            minGround + b.height + 1.95,
+            maxBlockingRoofNearPoint(fx, fz, boardW * 0.5 + 1.2, boxCache, elevation),
+          );
+      holder.position.set(fx, mountY, fz);
+      holder.rotation.y = facade.yaw;
+    } else {
+      const edgePt = facade || {
+        cx: cx + Math.sin(yaw) * Math.max(2.5, Math.min(maxX - minX, maxZ - minZ) * 0.45),
+        cz: cz + Math.cos(yaw) * Math.max(2.5, Math.min(maxX - minX, maxZ - minZ) * 0.45),
+        nx: Math.sin(yaw),
+        nz: Math.cos(yaw),
+        tx: -Math.cos(yaw),
+        tz: Math.sin(yaw),
+        yaw,
+      };
+      const spot = findClearRoadsideSignSpot(edgePt.cx, edgePt.cz, edgePt.nx, edgePt.nz, edgePt.tx, edgePt.tz);
+      if (spot.clear) {
+        const sy = Math.max(0.08, elevation.sampleHeight(spot.x, spot.z));
+        holder.position.set(spot.x, sy + 2.25, spot.z);
+        holder.rotation.y = edgePt.yaw;
+      } else {
+        const px = edgePt.cx + edgePt.nx * 1.05;
+        const pz = edgePt.cz + edgePt.nz * 1.05;
+        const roofClearY = Math.max(
+          minGround + b.height + 2.45,
+          maxBlockingRoofNearPoint(px, pz, boardW * 0.5 + 1.6, boxCache, elevation),
+        );
+        holder.position.set(px, roofClearY, pz);
+        holder.rotation.y = edgePt.yaw;
+        elevatedPylon = true;
       }
     }
 
-    ctx.fillStyle = style.headerText;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.font = '800 16px "Plus Jakarta Sans", sans-serif';
-    ctx.fillText(style.tag, 256, 27);
-
-    ctx.fillStyle = style.bodyText;
-    drawFittedText(ctx, b.name, 256, 86, 464, 34, 17, '700');
-
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    const faceMat = new THREE.MeshStandardMaterial({
-      map: tex,
-      roughness: 0.4,
-      metalness: 0.08,
-    });
-    applyGtaRevealShader(faceMat, revealUniforms);
-    disposables.push(tex, faceMat);
-
-    const holder = new THREE.Group();
-    if (mosqueGate) {
-      holder.position.set(mosqueGate.x, mosqueGate.y, mosqueGate.z);
-      holder.rotation.y = mosqueGate.yaw;
-    } else if (gateAnchor) {
-      holder.position.set(gateAnchor.x, gateAnchor.y + 1.82, gateAnchor.z);
-      holder.rotation.y = gateAnchor.yaw;
-    } else if (isRoadsideGateSign && facade) {
-      // Roadside office / institution / ration shop without compound wall: neat small signboard in front beside entrance
-      const sideShift = Math.min(1.9, facade.len * 0.28);
-      const sx = facade.cx + facade.nx * 1.15 + facade.tx * sideShift;
-      const sz = facade.cz + facade.nz * 1.15 + facade.tz * sideShift;
-      const sy = Math.max(0.08, elevation.sampleHeight(sx, sz));
-      holder.position.set(sx, sy + 1.78, sz);
-      holder.rotation.y = facade.yaw;
-    } else if (b.kind === 'commercial' && facade) {
-      const mountY = minGround + Math.min(3.55, b.height) + 0.55;
-      holder.position.set(facade.cx + facade.nx * 0.55, mountY, facade.cz + facade.nz * 0.55);
-      holder.rotation.y = facade.yaw;
-    } else {
-      const mountY =
-        b.kind === 'temple'
-          ? minGround + b.height + 0.95
-          : b.roofStyle === 'flat' || b.roofStyle === 'industrial'
-            ? minGround + b.height + 1.05
-            : minGround + b.height + 2.35;
-      const facadeOffset =
-        b.kind === 'temple' || b.kind === 'church'
-          ? Math.min(5.2, Math.max(2.5, Math.min(maxX - minX, maxZ - minZ) * 0.42))
-          : 0;
-      const facingYaw = facade ? facade.yaw : yaw;
-      holder.position.set(cx + Math.sin(facingYaw) * facadeOffset, mountY, cz + Math.cos(facingYaw) * facadeOffset);
-      holder.rotation.y = facingYaw;
+    if (!mosqueGate && !isUnnamedResidential) {
+      const checkBlockingY = maxBlockingRoofNearPoint(
+        holder.position.x,
+        holder.position.z,
+        boardW * 0.45 + 0.8,
+        boxCache,
+        elevation,
+      );
+      if (checkBlockingY > holder.position.y - boardH * 0.5) {
+        holder.position.y = Math.max(holder.position.y, checkBlockingY + 0.35);
+        elevatedPylon = true;
+      }
     }
 
-    const boardGeom = new THREE.BoxGeometry(boardW, boardH, 0.2);
-    const boardMesh = new THREE.Mesh(boardGeom, [frameMat, frameMat, frameMat, frameMat, faceMat, faceMat]);
-    boardMesh.castShadow = true;
+    const boardGeom = new THREE.BoxGeometry(boardW, boardH, isUnnamedResidential ? 0.12 : 0.2);
+    const boardMesh = new THREE.Mesh(boardGeom, [frameMat, frameMat, frameMat, frameMat, cached.faceMat, cached.faceMat]);
+    boardMesh.castShadow = !isUnnamedResidential;
     holder.add(boardMesh);
     disposables.push(boardGeom);
 
-    // Police stations get blue & red marker beacons atop the gate signboard
     if (style.isPoliceDual) {
       const beaconGeom = new THREE.BoxGeometry(0.45, 0.16, 0.22);
       disposables.push(beaconGeom);
@@ -2963,23 +3543,14 @@ function createBuildingNameBoards(
       holder.add(rightBeacon);
     }
 
-    // Dual support stanchions (skip for fascia-mounted commercial shop signs & mosque arch lintel signs)
-    if (mosqueGate) {
-      // Mounted atop mosque arch beam
-    } else if (isRoadsideGateSign) {
-      const legGeom = new THREE.CylinderGeometry(0.06, 0.07, 1.95, 6);
+    if (!isUnnamedResidential && !mosqueGate && (isRoadsideGateSign || elevatedPylon || b.kind !== 'commercial')) {
+      const baseGroundY = Math.max(0.05, elevation.sampleHeight(holder.position.x, holder.position.z));
+      const legLen = Math.max(1.35, Math.min(8.5, holder.position.y - baseGroundY - boardH * 0.35));
+      const legGeom = new THREE.CylinderGeometry(0.07, 0.09, legLen, 6);
       disposables.push(legGeom);
       for (const side of [-1, 1]) {
         const leg = new THREE.Mesh(legGeom, postMat);
-        leg.position.set(side * (boardW * 0.36), -boardH * 0.5 - 0.85, 0);
-        holder.add(leg);
-      }
-    } else if (b.kind !== 'commercial') {
-      const legGeom = new THREE.CylinderGeometry(0.08, 0.09, 1.35, 6);
-      disposables.push(legGeom);
-      for (const side of [-1, 1]) {
-        const leg = new THREE.Mesh(legGeom, postMat);
-        leg.position.set(side * (boardW * 0.34), -boardH * 0.5 - 0.5, 0);
+        leg.position.set(side * (boardW * 0.35), -boardH * 0.5 - legLen * 0.5 + 0.08, 0);
         holder.add(leg);
       }
     }
@@ -2993,13 +3564,17 @@ function createBuildingNameBoards(
 function snapPlaceToRoadShoulder(
   place: StreetPlaceSign,
   roads: StreetRoad[],
-): { x: number; z: number; yaw: number } {
-  let bestDist = Infinity;
-  let bestPtX = place.x;
-  let bestPtZ = place.z;
-  let bestTx = 0;
-  let bestTz = -1;
-  let bestWidth = 6.5;
+  boxCache: BuildingBoxCache[],
+  elevation: ElevationField,
+): { x: number; z: number; yaw: number; valid: boolean } {
+  const candidates: {
+    px: number;
+    pz: number;
+    tx: number;
+    tz: number;
+    width: number;
+    dist: number;
+  }[] = [];
 
   for (const r of roads) {
     if (r.tier === 'footpath' || r.isBridge || r.points.length < 2) continue;
@@ -3009,74 +3584,84 @@ function snapPlaceToRoadShoulder(
       const dx = x1 - x0;
       const dz = z1 - z0;
       const lenSq = dx * dx + dz * dz;
-      if (lenSq < 4) continue;
-      const t = Math.max(0, Math.min(1, ((place.x - x0) * dx + (place.z - z0) * dz) / lenSq));
-      const px = x0 + t * dx;
-      const pz = z0 + t * dz;
-      const dist = Math.hypot(place.x - px, place.z - pz);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestPtX = px;
-        bestPtZ = pz;
-        const len = Math.sqrt(lenSq);
-        bestTx = dx / len;
-        bestTz = dz / len;
-        bestWidth = r.width;
+      if (lenSq < 9) continue;
+      const baseT = Math.max(0, Math.min(1, ((place.x - x0) * dx + (place.z - z0) * dz) / lenSq));
+      const len = Math.sqrt(lenSq);
+      for (const shiftT of [baseT, Math.max(0.1, baseT - 0.18), Math.min(0.9, baseT + 0.18)]) {
+        const px = x0 + shiftT * dx;
+        const pz = z0 + shiftT * dz;
+        const dist = Math.hypot(place.x - px, place.z - pz);
+        candidates.push({
+          px,
+          pz,
+          tx: dx / len,
+          tz: dz / len,
+          width: r.width,
+          dist,
+        });
       }
     }
   }
 
-  if (!Number.isFinite(bestDist)) {
-    return { x: place.x, z: place.z, yaw: 0 };
+  if (candidates.length === 0) {
+    const clear = isSpotClearOfBuildings(place.x, place.z, 2.5, boxCache);
+    return { x: place.x, z: place.z, yaw: 0, valid: clear };
   }
 
-  // Offset neatly onto road shoulder perpendicular to road tangent
-  const nx = -bestTz;
-  const nz = bestTx;
-  const shoulder = bestWidth * 0.5 + 3.1;
-  const yaw = Math.atan2(bestTx, bestTz);
+  candidates.sort((a, b) => a.dist - b.dist);
 
-  return {
-    x: bestPtX + nx * shoulder,
-    z: bestPtZ + nz * shoulder,
-    yaw,
-  };
+  for (const cand of candidates.slice(0, 18)) {
+    const nx = -cand.tz;
+    const nz = cand.tx;
+    const yaw = Math.atan2(cand.tx, cand.tz);
+    for (const shoulderExtra of [3.2, 4.4]) {
+      const shoulder = cand.width * 0.5 + shoulderExtra;
+      for (const side of [1, -1]) {
+        const sx = cand.px + nx * shoulder * side;
+        const sz = cand.pz + nz * shoulder * side;
+        if (elevation.isCoastal && elevation.sampleRawElevation(sx, sz) <= 0.15) continue;
+        if (pointNearRoad(sx, sz, roads, 1.25)) continue;
+        if (isSpotClearOfBuildings(sx, sz, 2.4, boxCache)) {
+          return { x: sx, z: sz, yaw, valid: true };
+        }
+      }
+    }
+  }
+
+  return { x: place.x, z: place.z, yaw: 0, valid: false };
 }
 
-function renderSignFaceCanvas(topGreeting: string, topColor: string, placeName: string): THREE.CanvasTexture {
+function renderSignFaceCanvas(headerText: string, headerColor: string, placeName: string): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 512;
   canvas.height = 256;
   const ctx = canvas.getContext('2d')!;
 
-  // Authentic highway directional green plate
   const grad = ctx.createLinearGradient(0, 0, 0, 256);
   grad.addColorStop(0, '#065f46');
   grad.addColorStop(1, '#064e3b');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 512, 256);
 
-  // Crisp reflective outer white border
   ctx.strokeStyle = '#f8fafc';
   ctx.lineWidth = 8;
   ctx.beginPath();
   ctx.roundRect(10, 10, 492, 236, 16);
   ctx.stroke();
 
-  // Subtle horizontal divider rule
+  drawMapSymbol(ctx, 'place', 68, 62, 28);
+
   ctx.fillStyle = 'rgba(255,255,255,0.22)';
   ctx.fillRect(42, 114, 428, 2);
 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
-  // Top Welcome / Farewell line
-  ctx.fillStyle = topColor;
-  drawFittedText(ctx, topGreeting, 256, 66, 444, 40, 22, '700');
+  ctx.fillStyle = headerColor;
+  drawFittedText(ctx, headerText, 276, 66, 360, 32, 18, '700');
 
-  // Bottom Place / Grama Panchayat Name
   ctx.fillStyle = '#ffffff';
-  drawFittedText(ctx, placeName, 256, 174, 448, 36, 19, '800');
+  drawFittedText(ctx, placeName, 256, 178, 454, 40, 20, '800');
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -3086,65 +3671,105 @@ function renderSignFaceCanvas(topGreeting: string, topColor: string, placeName: 
 function createPlaceWelcomeSignboards(
   places: StreetPlaceSign[],
   roads: StreetRoad[],
+  buildings: StreetBuilding[],
   elevation: ElevationField,
+  _region: RegionProfile,
   revealUniforms: RevealUniforms,
+  startPlaceLabel?: string,
 ): { group: THREE.Group; disposables: (THREE.BufferGeometry | THREE.Material | THREE.Texture)[] } {
   const group = new THREE.Group();
   group.name = 'PlaceSignboards';
   const disposables: (THREE.BufferGeometry | THREE.Material | THREE.Texture)[] = [];
 
-  if (places.length === 0) return { group, disposables };
+  const candidatePlaces: StreetPlaceSign[] = [...places];
+  const hasNearOriginPlace = candidatePlaces.some((p) => Math.hypot(p.x, p.z) < 75);
+  if (!hasNearOriginPlace) {
+    const firstNamedRoad = roads.find((r) => r.name && r.tier !== 'footpath' && r.points.length >= 2);
+    const fallbackLabel =
+      startPlaceLabel?.trim() ||
+      places[0]?.name?.trim() ||
+      firstNamedRoad?.name?.trim() ||
+      'Main Road';
+    if (fallbackLabel) {
+      candidatePlaces.unshift({
+        name: fallbackLabel,
+        x: 0,
+        z: 0,
+        isPanchayat: true,
+        placeKind: 'area',
+      });
+    }
+  }
+  if (candidatePlaces.length === 0) {
+    for (const r of roads) {
+      if (r.name && r.tier !== 'footpath' && r.points.length >= 2) {
+        const mid = r.points[Math.floor(r.points.length * 0.5)];
+        candidatePlaces.push({ name: r.name, x: mid[0], z: mid[1], isPanchayat: false, placeKind: 'street' });
+      }
+    }
+  }
+  if (candidatePlaces.length === 0) return { group, disposables };
 
-  // Deduplicate overlapping place pins within 170m, keeping max 4 signboards per chunk
+  // Keep ALL named places in the area as-is in native language (only dedupe exact overlaps within 24m)
   const selected: StreetPlaceSign[] = [];
-  for (const p of places) {
-    if (!p.name.trim()) continue;
-    if (selected.some((s) => Math.hypot(s.x - p.x, s.z - p.z) < 170 || s.name === p.name)) continue;
+  for (const p of candidatePlaces) {
+    const clean = p.name.trim();
+    if (!clean) continue;
+    if (selected.some((s) => Math.hypot(s.x - p.x, s.z - p.z) < 24)) continue;
+    if (selected.some((s) => s.name === clean && Math.hypot(s.x - p.x, s.z - p.z) < 110)) continue;
     selected.push(p);
-    if (selected.length >= 4) break;
   }
 
   if (selected.length === 0) return { group, disposables };
 
-  const poleMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.72, roughness: 0.28 });
+  const boxCache = buildBuildingBoxCache(buildings);
+
+  const poleMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.72, roughness: 0.3 });
+  const footMat = new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.25, roughness: 0.75 });
   const trimMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.55, roughness: 0.35 });
   applyGtaRevealShader(poleMat, revealUniforms);
+  applyGtaRevealShader(footMat, revealUniforms);
   applyGtaRevealShader(trimMat, revealUniforms);
-  const poleGeom = new THREE.CylinderGeometry(0.11, 0.14, 5.2, 8);
-  const footGeom = new THREE.CylinderGeometry(0.28, 0.34, 0.35, 10);
-  const plateGeom = new THREE.BoxGeometry(6.0, 2.75, 0.18);
-  disposables.push(poleMat, trimMat, poleGeom, footGeom, plateGeom);
+  const poleGeom = new THREE.CylinderGeometry(0.11, 0.14, 4.4, 8);
+  const footGeom = new THREE.BoxGeometry(0.62, 0.38, 0.62);
+  const plateGeom = new THREE.BoxGeometry(6.2, 2.75, 0.2);
+  disposables.push(poleMat, footMat, trimMat, poleGeom, footGeom, plateGeom);
 
   for (const p of selected) {
-    const snapped = snapPlaceToRoadShoulder(p, roads);
-    if (elevation.isCoastal && elevation.sampleRawElevation(snapped.x, snapped.z) <= 0.15) continue;
+    const snapped = snapPlaceToRoadShoulder(p, roads, boxCache, elevation);
+    const sx = snapped.valid ? snapped.x : p.x;
+    const sz = snapped.valid ? snapped.z : p.z;
+    const syaw = snapped.valid ? snapped.yaw : 0;
 
-    const groundY = Math.max(0.08, elevation.sampleHeight(snapped.x, snapped.z));
+    if (elevation.isCoastal && elevation.sampleRawElevation(sx, sz) <= 0.15) continue;
 
-    // Double-sided signboard:
-    // +Z (index 4, incoming traffic): "സ്വാഗതം" / "<Place Name>"
-    // -Z (index 5, outgoing traffic): "നന്ദി, വീണ്ടും വരിക" / "<Place Name>"
-    const welcomeTex = renderSignFaceCanvas('സ്വാഗതം', '#fde68a', p.name);
-    const farewellTex = renderSignFaceCanvas('നന്ദി, വീണ്ടും വരിക', '#bae6fd', p.name);
+    const rawGroundY = Math.max(0.08, elevation.sampleHeight(sx, sz));
+    const blockingY = maxBlockingRoofNearPoint(sx, sz, 3.2, boxCache, elevation);
+    const groundY = blockingY > rawGroundY ? blockingY : rawGroundY;
 
-    const welcomeMat = new THREE.MeshStandardMaterial({ map: welcomeTex, roughness: 0.38, metalness: 0.1 });
-    const farewellMat = new THREE.MeshStandardMaterial({ map: farewellTex, roughness: 0.38, metalness: 0.1 });
-    applyGtaRevealShader(welcomeMat, revealUniforms);
-    applyGtaRevealShader(farewellMat, revealUniforms);
-    disposables.push(welcomeTex, farewellTex, welcomeMat, farewellMat);
+    const headerTag = p.placeKind ? p.placeKind.toUpperCase() : 'PLACE';
+    const frontTex = renderSignFaceCanvas(headerTag, '#fde68a', p.name);
+    const backTex = renderSignFaceCanvas(headerTag, '#bae6fd', p.name);
 
+    const frontMat = new THREE.MeshStandardMaterial({ map: frontTex, roughness: 0.38, metalness: 0.1 });
+    const backMat = new THREE.MeshStandardMaterial({ map: backTex, roughness: 0.38, metalness: 0.1 });
+    applyGtaRevealShader(frontMat, revealUniforms);
+    applyGtaRevealShader(backMat, revealUniforms);
+    disposables.push(frontTex, backTex, frontMat, backMat);
+
+    // Grounded Main Signboard anchored firmly on twin steel poles & concrete footings (zero sky-floating sprites)
     const signRoot = new THREE.Group();
-    signRoot.position.set(snapped.x, groundY, snapped.z);
-    signRoot.rotation.y = snapped.yaw;
+    signRoot.position.set(sx, groundY, sz);
+    signRoot.rotation.y = syaw;
 
     for (const side of [-1, 1]) {
       const pole = new THREE.Mesh(poleGeom, poleMat);
-      pole.position.set(side * 2.2, 2.55, 0);
+      pole.position.set(side * 2.15, 2.15, 0);
       pole.castShadow = true;
       signRoot.add(pole);
 
-      const foot = new THREE.Mesh(footGeom, poleMat);
-      foot.position.set(side * 2.2, 0.12, 0);
+      const foot = new THREE.Mesh(footGeom, footMat);
+      foot.position.set(side * 2.15, 0.16, 0);
       signRoot.add(foot);
     }
 
@@ -3153,10 +3778,10 @@ function createPlaceWelcomeSignboards(
       trimMat,
       trimMat,
       trimMat,
-      welcomeMat,  // +Z incoming side
-      farewellMat, // -Z outgoing side
+      frontMat,
+      backMat,
     ]);
-    plate.position.set(0, 3.85, 0);
+    plate.position.set(0, 3.35, 0);
     plate.castShadow = true;
     signRoot.add(plate);
 
@@ -3343,27 +3968,83 @@ function buildAerowaysBatched(
   return { meshes, disposables };
 }
 
+function renderJunctionDirectionBoardTexture(
+  junctionTitle: string,
+  branches: { arrow: string; label: string; distText: string }[],
+): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 280;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#065f46';
+  ctx.fillRect(0, 0, 512, 280);
+  ctx.strokeStyle = '#f8fafc';
+  ctx.lineWidth = 7;
+  ctx.beginPath();
+  ctx.roundRect(10, 10, 492, 260, 14);
+  ctx.stroke();
+
+  ctx.fillStyle = '#047857';
+  ctx.fillRect(16, 16, 480, 56);
+  ctx.fillStyle = '#fde68a';
+  drawFittedText(ctx, junctionTitle, 256, 44, 456, 22, 14, '800');
+
+  const rows = branches.slice(0, 3);
+  rows.forEach((row, i) => {
+    const ry = 104 + i * 58;
+    ctx.fillStyle = 'rgba(255,255,255,0.12)';
+    ctx.fillRect(24, ry - 24, 464, 44);
+    ctx.fillStyle = '#fef08a';
+    ctx.font = '800 28px "Plus Jakarta Sans", sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(row.arrow, 36, ry + 8);
+    ctx.fillStyle = '#ffffff';
+    drawFittedText(ctx, row.label, 84, ry + 4, 290, 23, 15, '700');
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#bae6fd';
+    ctx.font = '800 22px "Plus Jakarta Sans", sans-serif';
+    ctx.fillText(row.distText, 474, ry + 6);
+    ctx.textAlign = 'left';
+  });
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 function buildRoadDetailsAndSignals(
+  data: StreetWorldData,
   roads: StreetRoad[],
   elevation: ElevationField,
   revealUniforms: RevealUniforms,
 ): {
   meshes: THREE.Mesh[];
-  disposables: (THREE.BufferGeometry | THREE.Material)[];
+  disposables: (THREE.BufferGeometry | THREE.Material | THREE.Texture)[];
+  signalStops: TrafficSignalStop[];
+  updateSignals: (elapsedSec: number) => void;
 } {
   const sidewalkGeoms: THREE.BufferGeometry[] = [];
   const edgeLineGeoms: THREE.BufferGeometry[] = [];
+  const guardrailGeoms: THREE.BufferGeometry[] = [];
+  const barricadeHazardGeoms: THREE.BufferGeometry[] = [];
   const zebraGeoms: THREE.BufferGeometry[] = [];
   const poleGeoms: THREE.BufferGeometry[] = [];
-  const greenLampGeoms: THREE.BufferGeometry[] = [];
-  const redLampGeoms: THREE.BufferGeometry[] = [];
+  const lampGreenAGeoms: THREE.BufferGeometry[] = [];
+  const lampYellowAGeoms: THREE.BufferGeometry[] = [];
+  const lampRedAGeoms: THREE.BufferGeometry[] = [];
+  const lampGreenBGeoms: THREE.BufferGeometry[] = [];
+  const lampYellowBGeoms: THREE.BufferGeometry[] = [];
+  const lampRedBGeoms: THREE.BufferGeometry[] = [];
+  const signalStops: TrafficSignalStop[] = [];
 
   for (const r of roads) {
     if (r.isBridge || r.points.length < 2) continue;
     if (r.tier === 'highway' || r.tier === 'secondary') {
-      const pts = resamplePolyline(r.points, 12);
-      const curbOff = r.width * 0.5 + 0.82;
+      const pts = resamplePolyline(r.points, 6.5);
+      const curbOff = r.width * 0.5 + 0.72;
       const lineOff = r.width * 0.44;
+      const roadY = r.tier === 'highway' ? 0.31 : 0.26;
       for (const side of [-1, 1]) {
         const curbPts: [number, number][] = [];
         const linePts: [number, number][] = [];
@@ -3380,18 +4061,79 @@ function buildRoadDetailsAndSignals(
             linePts.push([pts[i][0] + nx * lineOff * side, pts[i][1] + nz * lineOff * side]);
           }
         }
-        const curbRib = buildRibbonGeometry(curbPts, 1.35, elevation, 0.21, false);
+        // Sample sidewalk & edge line heights at road centerline `pts` so curbs stay level with the road
+        const curbRib = buildRibbonGeometry(curbPts, 1.32, elevation, roadY + 0.035, false, false, pts, true);
         if (curbRib) sidewalkGeoms.push(curbRib);
         if (r.tier === 'highway' && linePts.length >= 2) {
-          const lineRib = buildRibbonGeometry(linePts, 0.16, elevation, 0.175, false);
+          const lineRib = buildRibbonGeometry(linePts, 0.16, elevation, roadY + 0.022, false, false, pts);
           if (lineRib) edgeLineGeoms.push(lineRib);
+        }
+      }
+    }
+
+    // Roadside W-beam steel guardrails & hazard barricades along sharp turns, coastal embankments, and major bends
+    if ((r.tier === 'highway' || r.tier === 'secondary') && r.points.length >= 3) {
+      for (let i = 1; i < r.points.length - 1 && guardrailGeoms.length < 360; i++) {
+        const [px, pz] = r.points[i - 1];
+        const [cx, cz] = r.points[i];
+        const [nxPt, nzPt] = r.points[i + 1];
+        const v1x = cx - px;
+        const v1z = cz - pz;
+        const v2x = nxPt - cx;
+        const v2z = nzPt - cz;
+        const l1 = Math.hypot(v1x, v1z);
+        const l2 = Math.hypot(v2x, v2z);
+        if (l1 < 3 || l2 < 3) continue;
+        const dot = (v1x * v2x + v1z * v2z) / (l1 * l2);
+        const rawCoast = elevation.isCoastal ? elevation.sampleRawElevation(cx, cz) < 1.3 : false;
+        const isCurve = dot < 0.93;
+        if (!isCurve && !rawCoast) continue;
+
+        const ux = v2x / l2;
+        const uz = v2z / l2;
+        const perpX = -uz;
+        const perpZ = ux;
+        const cross = v1x * v2z - v1z * v2x;
+        const outerSide = cross >= 0 ? -1 : 1;
+        const barX = cx + perpX * (r.width * 0.5 + 0.65) * outerSide;
+        const barZ = cz + perpZ * (r.width * 0.5 + 0.65) * outerSide;
+        const barY = Math.max(0.08, elevation.sampleHeight(barX, barZ));
+        const yaw = Math.atan2(ux, uz);
+
+        const railBeam = new THREE.BoxGeometry(0.14, 0.24, Math.min(7.5, l2 * 0.65));
+        railBeam.rotateY(yaw);
+        railBeam.translate(barX, barY + 0.68, barZ);
+        guardrailGeoms.push(railBeam);
+
+        for (const pOff of [-2.2, 0, 2.2]) {
+          const post = new THREE.BoxGeometry(0.12, 0.88, 0.12);
+          post.rotateY(yaw);
+          post.translate(barX + ux * pOff, barY + 0.42, barZ + uz * pOff);
+          poleGeoms.push(post);
+        }
+
+        if (dot < 0.82 && barricadeHazardGeoms.length < 140) {
+          const haz = new THREE.BoxGeometry(0.2, 0.28, 1.35);
+          haz.rotateY(yaw);
+          haz.translate(barX, barY + 0.92, barZ);
+          barricadeHazardGeoms.push(haz);
         }
       }
     }
   }
 
-  // Detect road intersections -> zebra crosswalks & corner traffic lights on major junctions
-  const junctions: { x: number; z: number; yawA: number; yawB: number; major: boolean; widthA: number; widthB: number }[] = [];
+  // Detect road intersections -> zebra crosswalks, stop lines, dynamic Green/Yellow/Red signals, and Junction Boards
+  const junctions: {
+    x: number;
+    z: number;
+    yawA: number;
+    yawB: number;
+    major: boolean;
+    widthA: number;
+    widthB: number;
+    roadA: StreetRoad;
+    roadB: StreetRoad;
+  }[] = [];
   const candidates = roads.filter((r) => !r.isBridge && r.tier !== 'footpath' && r.points.length >= 2);
   for (let a = 0; a < candidates.length && junctions.length < 18; a++) {
     const rA = candidates[a];
@@ -3432,6 +4174,8 @@ function buildRoadDetailsAndSignals(
               major: rA.tier === 'highway' || rB.tier === 'highway' || (rA.tier === 'secondary' && rB.tier === 'secondary'),
               widthA: rA.width,
               widthB: rB.width,
+              roadA: rA,
+              roadB: rB,
             });
             break;
           }
@@ -3440,97 +4184,160 @@ function buildRoadDetailsAndSignals(
     }
   }
 
+  const placedSignalPoles: [number, number][] = [];
+  const hasRoadExtension = (road: StreetRoad, jx: number, jz: number, dirX: number, dirZ: number): boolean => {
+    for (const [rx, rz] of road.points) {
+      const vx = rx - jx;
+      const vz = rz - jz;
+      const proj = vx * dirX + vz * dirZ;
+      if (proj > 12) return true;
+    }
+    return false;
+  };
+
   for (const j of junctions) {
-    const jy = Math.max(0.08, elevation.sampleHeight(j.x, j.z)) + 0.19;
-    // Zebra crosswalk stripes on two approaches
-    for (const approach of [
-      { yaw: j.yawA, roadW: j.widthA, offset: j.widthB * 0.65 + 2.2 },
-      { yaw: j.yawB, roadW: j.widthB, offset: j.widthA * 0.65 + 2.2 },
-    ]) {
-      const fx = Math.sin(approach.yaw);
-      const fz = Math.cos(approach.yaw);
-      const stripes = Math.max(3, Math.floor(approach.roadW / 1.1));
+    const jy = Math.max(0.08, elevation.sampleHeight(j.x, j.z)) + 0.34;
+
+    const approaches = [
+      { yaw: j.yawA, roadW: j.widthA, crossW: j.widthB, road: j.roadA, phase: 'A' as const },
+      { yaw: j.yawA + Math.PI, roadW: j.widthA, crossW: j.widthB, road: j.roadA, phase: 'A' as const },
+      { yaw: j.yawB, roadW: j.widthB, crossW: j.widthA, road: j.roadB, phase: 'B' as const },
+      { yaw: j.yawB + Math.PI, roadW: j.widthB, crossW: j.widthA, road: j.roadB, phase: 'B' as const },
+    ];
+
+    for (const app of approaches) {
+      const fx = Math.sin(app.yaw);
+      const fz = Math.cos(app.yaw);
+      if (!hasRoadExtension(app.road, j.x, j.z, fx, fz)) continue;
+
+      // Crosswalk set cleanly outside cross-street width
+      const crossOff = app.crossW * 0.58 + 2.3;
+      const stripes = Math.max(3, Math.floor(app.roadW / 1.1));
       const startS = -(stripes - 1) * 0.45;
       for (let s = 0; s < stripes; s++) {
-        const stripe = new THREE.BoxGeometry(0.45, 0.04, 2.6);
+        const stripe = new THREE.BoxGeometry(0.45, 0.04, 2.5);
         stripe.translate(startS + s * 0.9, 0, 0);
-        stripe.rotateY(approach.yaw);
-        stripe.translate(j.x + fx * approach.offset, jy, j.z + fz * approach.offset);
+        stripe.rotateY(app.yaw);
+        stripe.translate(j.x + fx * crossOff, jy, j.z + fz * crossOff);
         zebraGeoms.push(stripe);
       }
-    }
 
-    // 3D traffic light posts on diagonal corners of major junctions with protruding dual-face lenses
-    if (j.major) {
-      const fx = Math.sin(j.yawA);
-      const fz = Math.cos(j.yawA);
-      for (const corner of [1, -1]) {
-        const px = j.x + Math.cos(j.yawA) * (j.widthA * 0.65 + 2.2) * corner;
-        const pz = j.z - Math.sin(j.yawA) * (j.widthA * 0.65 + 2.2) * corner;
-        const py = Math.max(0.08, elevation.sampleHeight(px, pz));
+      if (!j.major) continue;
 
-        const post = new THREE.CylinderGeometry(0.11, 0.15, 4.8, 8);
-        post.translate(px, py + 2.4, pz);
-        poleGeoms.push(post);
+      // White Stop Line BEFORE the zebra crossing where approaching vehicles must stop
+      const stopLineDist = crossOff + 2.55;
+      const stopLineX = j.x + fx * stopLineDist;
+      const stopLineZ = j.z + fz * stopLineDist;
+      const stopLineY = Math.max(0.08, elevation.sampleHeight(stopLineX, stopLineZ)) + 0.345;
 
-        const armYaw = j.yawA + (corner > 0 ? 0 : Math.PI);
-        const arm = new THREE.BoxGeometry(2.4, 0.15, 0.15);
-        arm.translate(-1.1, 0, 0);
-        arm.rotateY(armYaw);
-        arm.translate(px, py + 4.65, pz);
-        poleGeoms.push(arm);
+      signalStops.push({
+        x: stopLineX,
+        z: stopLineZ,
+        approachX: -fx,
+        approachZ: -fz,
+        phase: app.phase,
+        intersectionX: j.x,
+        intersectionZ: j.z,
+        roadName: app.road.name,
+      });
 
-        // Signal head near pole + cantilever head over lane
-        const headOffsets: [number, number, number][] = [
-          [px, py + 4.05, pz],
-          [
-            px - Math.cos(armYaw) * 1.9,
-            py + 4.45,
-            pz + Math.sin(armYaw) * 1.9,
-          ],
-        ];
-        for (const [hx, hy, hz] of headOffsets) {
-          const head = new THREE.BoxGeometry(0.42, 1.15, 0.34);
-          head.rotateY(j.yawA);
-          head.translate(hx, hy, hz);
-          poleGeoms.push(head);
+      const rightX = Math.cos(app.yaw);
+      const rightZ = -Math.sin(app.yaw);
 
-          for (const faceSign of [-1, 1]) {
-            const gx = hx + fx * 0.18 * faceSign;
-            const gz = hz + fz * 0.18 * faceSign;
-            const greenLens = new THREE.SphereGeometry(0.13, 8, 8);
-            greenLens.translate(gx, hy - 0.3, gz);
-            const redLens = new THREE.SphereGeometry(0.13, 8, 8);
-            redLens.translate(gx, hy + 0.3, gz);
-            if (corner > 0) greenLampGeoms.push(greenLens);
-            else redLampGeoms.push(redLens);
-          }
+      const stopBar = new THREE.BoxGeometry(Math.max(2.2, app.roadW * 0.86), 0.04, 0.42);
+      stopBar.rotateY(app.yaw);
+      stopBar.translate(stopLineX, stopLineY, stopLineZ);
+      zebraGeoms.push(stopBar);
+
+      // Signal mast placed right before/alongside the zebra crossing stop line, facing approaching drivers
+      const poleSideDist = app.roadW * 0.5 + 1.15;
+      const px = j.x + fx * (stopLineDist - 0.15) + rightX * poleSideDist;
+      const pz = j.z + fz * (stopLineDist - 0.15) + rightZ * poleSideDist;
+      if (placedSignalPoles.some(([ox, oz]) => Math.hypot(ox - px, oz - pz) < 2.6)) continue;
+      placedSignalPoles.push([px, pz]);
+
+      const py = Math.max(0.08, elevation.sampleHeight(px, pz));
+
+      const post = new THREE.CylinderGeometry(0.11, 0.15, 5.1, 8);
+      post.translate(px, py + 2.55, pz);
+      poleGeoms.push(post);
+
+      // Horizontal cantilever arm reaching inward over approaching traffic lane
+      const armReach = Math.min(3.4, app.roadW * 0.45 + 0.95);
+      const arm = new THREE.BoxGeometry(armReach, 0.15, 0.15);
+      arm.translate(-armReach * 0.5, 0, 0);
+      arm.rotateY(app.yaw);
+      arm.translate(px, py + 4.95, pz);
+      poleGeoms.push(arm);
+
+      const heads: [number, number, number][] = [
+        [px - rightX * 0.25, py + 3.65, pz - rightZ * 0.25],
+        [px - rightX * (armReach * 0.82), py + 4.55, pz - rightZ * (armReach * 0.82)],
+      ];
+
+      for (const [hx, hy, hz] of heads) {
+        const box = new THREE.BoxGeometry(0.48, 1.32, 0.36);
+        box.rotateY(app.yaw);
+        box.translate(hx, hy, hz);
+        poleGeoms.push(box);
+
+        for (const hoodY of [0.44, 0.04, -0.36]) {
+          const hood = new THREE.BoxGeometry(0.32, 0.07, 0.24);
+          hood.translate(0, hoodY, 0.24);
+          hood.rotateY(app.yaw);
+          hood.translate(hx, hy, hz);
+          poleGeoms.push(hood);
+        }
+
+        // All 3 signal aspect bulbs (Top Red, Middle Yellow/Amber, Bottom Green) wired to live cycling phases
+        const lensRadius = 0.13;
+        const gx = hx + fx * 0.2;
+        const gz = hz + fz * 0.2;
+
+        const rBulb = new THREE.SphereGeometry(lensRadius, 8, 8);
+        rBulb.translate(gx, hy + 0.38, gz);
+        const yBulb = new THREE.SphereGeometry(lensRadius, 8, 8);
+        yBulb.translate(gx, hy, gz);
+        const gBulb = new THREE.SphereGeometry(lensRadius, 8, 8);
+        gBulb.translate(gx, hy - 0.38, gz);
+
+        if (app.phase === 'A') {
+          lampRedAGeoms.push(rBulb);
+          lampYellowAGeoms.push(yBulb);
+          lampGreenAGeoms.push(gBulb);
+        } else {
+          lampRedBGeoms.push(rBulb);
+          lampYellowBGeoms.push(yBulb);
+          lampGreenBGeoms.push(gBulb);
         }
       }
     }
   }
 
   const meshes: THREE.Mesh[] = [];
-  const disposables: (THREE.BufferGeometry | THREE.Material)[] = [];
+  const disposables: (THREE.BufferGeometry | THREE.Material | THREE.Texture)[] = [];
 
   const pushDetail = (
     geoms: THREE.BufferGeometry[],
     color: number,
     name: string,
     emissive?: number,
-  ) => {
+    metalness = 0.12,
+    roughness = 0.78,
+    polyFactor = -3,
+  ): THREE.MeshStandardMaterial | null => {
     const merged = mergeSimpleGeometries(geoms);
     geoms.forEach((g) => g.dispose());
-    if (!merged) return;
+    if (!merged) return null;
     const mat = new THREE.MeshStandardMaterial({
       color,
-      roughness: emissive ? 0.25 : 0.78,
-      metalness: emissive ? 0.1 : 0.12,
+      roughness: emissive ? 0.25 : roughness,
+      metalness: emissive ? 0.1 : metalness,
       emissive: emissive ?? 0x000000,
-      emissiveIntensity: emissive ? 1.1 : 0,
+      emissiveIntensity: emissive ? 1.15 : 0,
       polygonOffset: !emissive,
-      polygonOffsetFactor: -3,
-      polygonOffsetUnits: -3,
+      polygonOffsetFactor: polyFactor,
+      polygonOffsetUnits: polyFactor,
     });
     applyGtaRevealShader(mat, revealUniforms);
     const mesh = new THREE.Mesh(merged, mat);
@@ -3539,16 +4346,148 @@ function buildRoadDetailsAndSignals(
     mesh.castShadow = Boolean(emissive);
     meshes.push(mesh);
     disposables.push(merged, mat);
+    return mat;
   };
 
-  pushDetail(sidewalkGeoms, 0xb8b2a6, 'RoadSidewalks');
-  pushDetail(edgeLineGeoms, 0xe2e8f0, 'HighwayEdgeMarkings');
-  pushDetail(zebraGeoms, 0xf8fafc, 'ZebraCrossings');
-  pushDetail(poleGeoms, 0x334155, 'TrafficLightPosts');
-  pushDetail(greenLampGeoms, 0x22c55e, 'TrafficLightsGreen', 0x16a34a);
-  pushDetail(redLampGeoms, 0xef4444, 'TrafficLightsRed', 0xdc2626);
+  pushDetail(sidewalkGeoms, 0x9ca3af, 'RoadSidewalks', undefined, 0.08, 0.85, -2);
+  pushDetail(edgeLineGeoms, 0xf1f5f9, 'HighwayEdgeMarkings', undefined, 0.05, 0.6, -6);
+  pushDetail(guardrailGeoms, 0xcbd5e1, 'RoadGuardrails', undefined, 0.75, 0.35, 0);
+  pushDetail(barricadeHazardGeoms, 0xfacc15, 'RoadHazardBarricades', undefined, 0.18, 0.55, 0);
+  pushDetail(zebraGeoms, 0xf8fafc, 'ZebraCrossings', undefined, 0.05, 0.6, -7);
+  pushDetail(poleGeoms, 0x334155, 'TrafficLightPosts', undefined, 0.25, 0.6, 0);
 
-  return { meshes, disposables };
+  const matGreenA = pushDetail(lampGreenAGeoms, 0x22c55e, 'TrafficLightsGreenA', 0x16a34a);
+  const matYellowA = pushDetail(lampYellowAGeoms, 0xfacc15, 'TrafficLightsYellowA', 0xeab308);
+  const matRedA = pushDetail(lampRedAGeoms, 0xef4444, 'TrafficLightsRedA', 0xdc2626);
+  const matGreenB = pushDetail(lampGreenBGeoms, 0x22c55e, 'TrafficLightsGreenB', 0x16a34a);
+  const matYellowB = pushDetail(lampYellowBGeoms, 0xfacc15, 'TrafficLightsYellowB', 0xeab308);
+  const matRedB = pushDetail(lampRedBGeoms, 0xef4444, 'TrafficLightsRedB', 0xdc2626);
+
+  // Build Grounded Corner Junction Name & Directional Arrow/Distance Boards where two roads intersect
+  const destPool: { name: string; x: number; z: number }[] = [];
+  for (const p of data.places) {
+    if (p.name?.trim()) destPool.push({ name: p.name.trim(), x: p.x, z: p.z });
+  }
+  for (const t of DISTANCE_TOWNS) {
+    const km = haversineKm(data.centerLat, data.centerLon, t.lat, t.lon);
+    if (km >= 0.45 && km <= 165) {
+      const [lx, lz] = latLonToLocalMeters(t.lat, t.lon, data.centerLat, data.centerLon);
+      destPool.push({ name: t.name, x: lx, z: lz });
+    }
+  }
+
+  const boxCache = buildBuildingBoxCache(data.buildings);
+  const jPoleMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.72, roughness: 0.3 });
+  const jFrameMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.45, metalness: 0.28 });
+  applyGtaRevealShader(jPoleMat, revealUniforms);
+  applyGtaRevealShader(jFrameMat, revealUniforms);
+  const jPoleGeom = new THREE.CylinderGeometry(0.09, 0.12, 4.1, 8);
+  const jPlateGeom = new THREE.BoxGeometry(5.0, 2.75, 0.18);
+  disposables.push(jPoleMat, jFrameMat, jPoleGeom, jPlateGeom);
+
+  const placedJuncBoards: [number, number][] = [];
+  for (const j of junctions) {
+    if (placedJuncBoards.length >= 6) break;
+    if (!j.roadA.name && !j.roadB.name) continue;
+    if (placedJuncBoards.some(([ox, oz]) => Math.hypot(ox - j.x, oz - j.z) < 75)) continue;
+
+    const fxA = Math.sin(j.yawA);
+    const fzA = Math.cos(j.yawA);
+    const fxB = Math.sin(j.yawB);
+    const fzB = Math.cos(j.yawB);
+    const bx = j.x + (fxA + fxB) * (Math.max(j.widthA, j.widthB) * 0.6 + 4.4);
+    const bz = j.z + (fzA + fzB) * (Math.max(j.widthA, j.widthB) * 0.6 + 4.4);
+
+    if (elevation.isCoastal && elevation.sampleRawElevation(bx, bz) <= 0.18) continue;
+    if (pointNearRoad(bx, bz, roads, 1.35)) continue;
+    if (!isSpotClearOfBuildings(bx, bz, 2.4, boxCache)) continue;
+
+    const pickForVec = (vx: number, vz: number, arrow: string, fallbackRoad?: string) => {
+      let best: { name: string; km: number } | null = null;
+      for (const d of destPool) {
+        const dx = d.x - j.x;
+        const dz = d.z - j.z;
+        const distM = Math.hypot(dx, dz);
+        if (distM < 180) continue;
+        const align = (dx * vx + dz * vz) / distM;
+        if (align > 0.35 && (!best || distM / 1000 < best.km)) {
+          best = { name: d.name, km: distM / 1000 };
+        }
+      }
+      if (best) {
+        const distText =
+          best.km < 1 ? `${Math.round(best.km * 1000)} m` : `${best.km.toFixed(best.km < 10 ? 1 : 0)} km`;
+        return { arrow, label: best.name, distText };
+      }
+      return fallbackRoad ? { arrow, label: fallbackRoad, distText: 'Ahead' } : null;
+    };
+
+    const branches = [
+      pickForVec(fxA, fzA, '↑', j.roadA.name),
+      pickForVec(-fxB, -fzB, '←', j.roadB.name),
+      pickForVec(fxB, fzB, '→', j.roadB.name),
+    ].filter((row): row is { arrow: string; label: string; distText: string } => Boolean(row));
+
+    if (branches.length === 0) continue;
+    placedJuncBoards.push([j.x, j.z]);
+
+    const nameA = j.roadA.name || 'Main Road';
+    const nameB = j.roadB.name || 'Cross Road';
+    const jTitle = `${nameA} × ${nameB}`;
+    const tex = renderJunctionDirectionBoardTexture(jTitle, branches);
+    const faceMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.38, metalness: 0.1 });
+    applyGtaRevealShader(faceMat, revealUniforms);
+    disposables.push(tex, faceMat);
+
+    const by = Math.max(0.08, elevation.sampleHeight(bx, bz));
+    const signMesh = new THREE.Mesh(jPlateGeom, [jFrameMat, jFrameMat, jFrameMat, jFrameMat, faceMat, faceMat]);
+    signMesh.position.set(bx, by + 3.05, bz);
+    signMesh.rotation.y = j.yawA;
+    signMesh.castShadow = true;
+    meshes.push(signMesh);
+
+    for (const side of [-1.75, 1.75]) {
+      const pMesh = new THREE.Mesh(jPoleGeom, jPoleMat);
+      pMesh.position.set(
+        bx + Math.cos(j.yawA) * side,
+        by + 2.05,
+        bz - Math.sin(j.yawA) * side,
+      );
+      pMesh.castShadow = true;
+      meshes.push(pMesh);
+    }
+  }
+
+  const updateSignals = (elapsedSec: number) => {
+    const stateA = getSignalStateForPhase(elapsedSec, 'A');
+    const stateB = getSignalStateForPhase(elapsedSec, 'B');
+
+    const applyPhase = (
+      state: 'green' | 'yellow' | 'red',
+      mG: THREE.MeshStandardMaterial | null,
+      mY: THREE.MeshStandardMaterial | null,
+      mR: THREE.MeshStandardMaterial | null,
+    ) => {
+      if (mG) {
+        mG.emissiveIntensity = state === 'green' ? 2.1 : 0.05;
+        mG.color.setHex(state === 'green' ? 0x22c55e : 0x14532d);
+      }
+      if (mY) {
+        mY.emissiveIntensity = state === 'yellow' ? 2.2 : 0.05;
+        mY.color.setHex(state === 'yellow' ? 0xfacc15 : 0x713f12);
+      }
+      if (mR) {
+        mR.emissiveIntensity = state === 'red' ? 2.1 : 0.05;
+        mR.color.setHex(state === 'red' ? 0xef4444 : 0x7f1d1d);
+      }
+    };
+
+    applyPhase(stateA, matGreenA, matYellowA, matRedA);
+    applyPhase(stateB, matGreenB, matYellowB, matRedB);
+  };
+
+  updateSignals(0);
+  return { meshes, disposables, signalStops, updateSignals };
 }
 
 interface DirectionalDest {
@@ -3649,6 +4588,7 @@ function createDistanceSignboards(
   const plateGeom = new THREE.BoxGeometry(5.2, 2.55, 0.18);
   disposables.push(postMat, frameMat, postGeom, plateGeom);
 
+  const boxCache = buildBuildingBoxCache(data.buildings);
   const placedCoords: [number, number][] = [];
   const signSpots: { sx: number; sz: number; yaw: number; dx: number; dz: number }[] = [];
 
@@ -3665,12 +4605,26 @@ function createDistanceSignboards(
     const uz = dz / len;
     const nx = -uz;
     const nz = ux;
-    const sx = (p0[0] + p1[0]) * 0.5 + nx * (road.width * 0.5 + 3.4);
-    const sz = (p0[1] + p1[1]) * 0.5 + nz * (road.width * 0.5 + 3.4);
-    if (elevation.isCoastal && elevation.sampleRawElevation(sx, sz) <= 0.18) continue;
-    if (placedCoords.some(([px, pz]) => Math.hypot(px - sx, pz - sz) < 185)) continue;
-    placedCoords.push([sx, sz]);
-    signSpots.push({ sx, sz, yaw: Math.atan2(ux, uz), dx: ux, dz: uz });
+    const mx = (p0[0] + p1[0]) * 0.5;
+    const mz = (p0[1] + p1[1]) * 0.5;
+
+    let chosenX: number | null = null;
+    let chosenZ: number | null = null;
+    for (const side of [1, -1]) {
+      const candX = mx + nx * (road.width * 0.5 + 3.4) * side;
+      const candZ = mz + nz * (road.width * 0.5 + 3.4) * side;
+      if (elevation.isCoastal && elevation.sampleRawElevation(candX, candZ) <= 0.18) continue;
+      if (pointNearRoad(candX, candZ, roads, 1.2)) continue;
+      if (isSpotClearOfBuildings(candX, candZ, 2.3, boxCache)) {
+        chosenX = candX;
+        chosenZ = candZ;
+        break;
+      }
+    }
+    if (chosenX === null || chosenZ === null) continue;
+    if (placedCoords.some(([px, pz]) => Math.hypot(px - chosenX!, pz - chosenZ!) < 185)) continue;
+    placedCoords.push([chosenX, chosenZ]);
+    signSpots.push({ sx: chosenX, sz: chosenZ, yaw: Math.atan2(ux, uz), dx: ux, dz: uz });
   }
 
   for (const spot of signSpots) {
@@ -3799,11 +4753,11 @@ function buildCoastalSeawallsAndVessels(
     }
   }
 
-  // 2. Backwater Canoes & Traditional Houseboats along mapped canals/rivers/backwater lagoons
+  // 2. Backwater Canoes & Traditional Houseboats STRICTLY on sizable rivers, wide canals, and large lagoons (never small ponds!)
   const backwaterCoords: [number, number][] = [];
   const addCanoeAt = (x: number, z: number, yaw: number, withCanopy: boolean) => {
-    if (backwaterCoords.some(([bx, bz]) => Math.hypot(bx - x, bz - z) < 42)) return;
-    if (pointNearRoad(x, z, data.roads, 2.5)) return;
+    if (backwaterCoords.some(([bx, bz]) => Math.hypot(bx - x, bz - z) < 62)) return;
+    if (pointNearRoad(x, z, data.roads, 3.2)) return;
     backwaterCoords.push([x, z]);
 
     const waterY = Math.max(0.06, elevation.sampleHeight(x, z)) + 0.08;
@@ -3836,33 +4790,67 @@ function buildCoastalSeawallsAndVessels(
     }
   };
 
+  // Only major rivers / wide navigable canals (width >= 8.5m and length >= 48m)
   for (const w of data.waterways) {
-    if (w.points.length < 2 || backwaterCoords.length >= 14) continue;
-    for (let i = 1; i < w.points.length && backwaterCoords.length < 14; i++) {
+    if (w.points.length < 2 || w.width < 8.5 || backwaterCoords.length >= 12) continue;
+    let totalLen = 0;
+    for (let i = 1; i < w.points.length; i++) {
+      totalLen += Math.hypot(w.points[i][0] - w.points[i - 1][0], w.points[i][1] - w.points[i - 1][1]);
+    }
+    if (totalLen < 48) continue;
+
+    for (let i = 1; i < w.points.length && backwaterCoords.length < 12; i++) {
       const [x0, z0] = w.points[i - 1];
       const [x1, z1] = w.points[i];
       const segLen = Math.hypot(x1 - x0, z1 - z0);
-      if (segLen < 14) continue;
+      if (segLen < 18) continue;
       const mx = (x0 + x1) * 0.5;
       const mz = (z0 + z1) * 0.5;
       const yaw = Math.atan2(x1 - x0, z1 - z0);
-      addCanoeAt(mx, mz, yaw, w.width >= 9 && backwaterCoords.length % 3 === 0);
+      addCanoeAt(mx, mz, yaw, w.width >= 12 && backwaterCoords.length % 3 === 0);
     }
   }
 
+  // Only large water bodies (area >= 2,200 m², width/span >= 28m, and >= 9m clear open water around spawn point)
   for (const wp of waterPolys) {
-    if (backwaterCoords.length >= 18) break;
+    if (backwaterCoords.length >= 16) break;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    let area2 = 0;
     let cx = 0;
     let cz = 0;
-    for (const [px, pz] of wp.points) {
+    for (let i = 0; i < wp.points.length; i++) {
+      const [px, pz] = wp.points[i];
+      const [qx, qz] = wp.points[(i + 1) % wp.points.length];
+      area2 += px * qz - qx * pz;
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (pz < minZ) minZ = pz;
+      if (pz > maxZ) maxZ = pz;
       cx += px;
       cz += pz;
     }
+    const areaSqM = Math.abs(area2) * 0.5;
+    const spanX = maxX - minX;
+    const spanZ = maxZ - minZ;
+    const minSpan = Math.min(spanX, spanZ);
+    const maxSpan = Math.max(spanX, spanZ);
+    if (areaSqM < 2200 || minSpan < 28 || maxSpan < 44) continue;
+
     cx /= wp.points.length;
     cz /= wp.points.length;
-    if (pointInPoly2D(cx, cz, wp.points)) {
+    if (
+      pointInPoly2D(cx, cz, wp.points) &&
+      pointInPoly2D(cx + 8, cz, wp.points) &&
+      pointInPoly2D(cx - 8, cz, wp.points) &&
+      pointInPoly2D(cx, cz + 8, wp.points) &&
+      pointInPoly2D(cx, cz - 8, wp.points)
+    ) {
       const yaw = (((Math.round(cx) * 37 + Math.round(cz) * 19) % 360) * Math.PI) / 180;
-      addCanoeAt(cx, cz, yaw, backwaterCoords.length % 2 === 0);
+      const allowHouseboat = areaSqM >= 4800 && minSpan >= 40 && backwaterCoords.length % 2 === 0;
+      addCanoeAt(cx, cz, yaw, allowHouseboat);
     }
   }
 
@@ -3972,6 +4960,236 @@ function buildCoastalSeawallsAndVessels(
   return { meshes, disposables };
 }
 
+function offsetPolylineLateral(points: [number, number][], offsetMeters: number): [number, number][] {
+  if (points.length < 2) return points;
+  const out: [number, number][] = [];
+  for (let i = 0; i < points.length; i++) {
+    const prev = points[Math.max(0, i - 1)];
+    const next = points[Math.min(points.length - 1, i + 1)];
+    const dx = next[0] - prev[0];
+    const dz = next[1] - prev[1];
+    const len = Math.hypot(dx, dz) || 1;
+    const nx = -dz / len;
+    const nz = dx / len;
+    out.push([points[i][0] + nx * offsetMeters, points[i][1] + nz * offsetMeters]);
+  }
+  return out;
+}
+
+interface PolylineSampler {
+  pts: [number, number][];
+  cumDist: number[];
+  totalLen: number;
+  isBridge: boolean;
+}
+
+function samplePolylineDist(
+  sampler: PolylineSampler,
+  dist: number,
+  elevation: ElevationField,
+): { x: number; y: number; z: number; yaw: number } {
+  const d = Math.max(0, Math.min(sampler.totalLen, dist));
+  const { pts, cumDist, isBridge } = sampler;
+  for (let i = 1; i < pts.length; i++) {
+    if (cumDist[i] >= d || i === pts.length - 1) {
+      const segLen = Math.max(0.001, cumDist[i] - cumDist[i - 1]);
+      const t = Math.max(0, Math.min(1, (d - cumDist[i - 1]) / segLen));
+      const x = pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * t;
+      const z = pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t;
+      const yaw = Math.atan2(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+      const bridgeLift = isBridge ? 1.3 + Math.sin((d / Math.max(1, sampler.totalLen)) * Math.PI) * 2.1 : 0;
+      const y = Math.max(0.05, elevation.sampleHeight(x, z)) + 0.24 + bridgeLift;
+      return { x, y, z, yaw };
+    }
+  }
+  const x = pts[0][0];
+  const z = pts[0][1];
+  return { x, y: Math.max(0.05, elevation.sampleHeight(x, z)) + 0.24, z, yaw: 0 };
+}
+
+function buildRailwaysAndTrains(
+  railways: StreetRailway[],
+  elevation: ElevationField,
+  revealUniforms: RevealUniforms,
+): {
+  group: THREE.Group;
+  disposables: (THREE.BufferGeometry | THREE.Material | THREE.Texture)[];
+  updateTrains: (delta: number, elapsed: number) => void;
+} {
+  const group = new THREE.Group();
+  group.name = 'MapRailwaysAndTrains';
+  const disposables: (THREE.BufferGeometry | THREE.Material | THREE.Texture)[] = [];
+  const trainTrackStates: {
+    sampler: PolylineSampler;
+    train: ReturnType<typeof createAnimatedTrainGroup>;
+    phaseOffset: number;
+    speed: number;
+  }[] = [];
+
+  if (!railways || railways.length === 0) {
+    return { group, disposables, updateTrains: () => {} };
+  }
+
+  const ballastGeoms: THREE.BufferGeometry[] = [];
+  const railGeoms: THREE.BufferGeometry[] = [];
+  const sleeperTransforms: { x: number; y: number; z: number; yaw: number }[] = [];
+
+  for (const rw of railways.slice(0, 48)) {
+    if (rw.points.length < 2) continue;
+    const pts = resamplePolyline(rw.points, 10);
+    const ballast = buildRibbonGeometry(pts, 3.6, elevation, 0.06, rw.isBridge, true);
+    if (ballast) ballastGeoms.push(ballast);
+
+    const leftPts = offsetPolylineLateral(pts, -0.72);
+    const rightPts = offsetPolylineLateral(pts, 0.72);
+    const leftRail = buildRibbonGeometry(leftPts, 0.14, elevation, 0.22, rw.isBridge, false);
+    const rightRail = buildRibbonGeometry(rightPts, 0.14, elevation, 0.22, rw.isBridge, false);
+    if (leftRail) railGeoms.push(leftRail);
+    if (rightRail) railGeoms.push(rightRail);
+
+    const cumDist: number[] = [0];
+    let totalLen = 0;
+    for (let i = 1; i < pts.length; i++) {
+      totalLen += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+      cumDist.push(totalLen);
+    }
+
+    const sampler: PolylineSampler = { pts, cumDist, totalLen, isBridge: rw.isBridge };
+    if (sleeperTransforms.length < 3600) {
+      for (let d = 0.6; d < totalLen && sleeperTransforms.length < 3600; d += 1.05) {
+        const s = samplePolylineDist(sampler, d, elevation);
+        sleeperTransforms.push(s);
+      }
+    }
+
+    // Spawn an animated passenger/express train on sizable railway corridors
+    if (totalLen >= 58 && trainTrackStates.length < 4) {
+      const train = createAnimatedTrainGroup();
+      for (const matOrGeom of train.disposables) {
+        if (matOrGeom instanceof THREE.Material) applyGtaRevealShader(matOrGeom, revealUniforms);
+        disposables.push(matOrGeom);
+      }
+      for (const car of train.cars) group.add(car.mesh);
+      trainTrackStates.push({
+        sampler,
+        train,
+        phaseOffset: trainTrackStates.length * 47,
+        speed: 13.5 + (trainTrackStates.length % 2) * 3.5,
+      });
+    }
+  }
+
+  const ballastMerged = mergeSimpleGeometries(ballastGeoms);
+  ballastGeoms.forEach((g) => g.dispose());
+  if (ballastMerged) {
+    const ballastMat = new THREE.MeshStandardMaterial({ color: 0x57534e, roughness: 0.94, metalness: 0.04 });
+    applyGtaRevealShader(ballastMat, revealUniforms);
+    const ballastMesh = new THREE.Mesh(ballastMerged, ballastMat);
+    ballastMesh.receiveShadow = true;
+    group.add(ballastMesh);
+    disposables.push(ballastMerged, ballastMat);
+  }
+
+  const railMerged = mergeSimpleGeometries(railGeoms);
+  railGeoms.forEach((g) => g.dispose());
+  if (railMerged) {
+    const railMat = new THREE.MeshStandardMaterial({ color: 0xd1d5db, roughness: 0.35, metalness: 0.8 });
+    applyGtaRevealShader(railMat, revealUniforms);
+    const railMesh = new THREE.Mesh(railMerged, railMat);
+    group.add(railMesh);
+    disposables.push(railMerged, railMat);
+  }
+
+  if (sleeperTransforms.length > 0) {
+    const sleeperGeom = new THREE.BoxGeometry(2.15, 0.14, 0.24);
+    const sleeperMat = new THREE.MeshStandardMaterial({ color: 0x451a03, roughness: 0.9, metalness: 0.05 });
+    applyGtaRevealShader(sleeperMat, revealUniforms);
+    const sleeperInst = new THREE.InstancedMesh(sleeperGeom, sleeperMat, sleeperTransforms.length);
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < sleeperTransforms.length; i++) {
+      const t = sleeperTransforms[i];
+      dummy.position.set(t.x, t.y - 0.12, t.z);
+      dummy.rotation.set(0, t.yaw, 0);
+      dummy.updateMatrix();
+      sleeperInst.setMatrixAt(i, dummy.matrix);
+    }
+    sleeperInst.instanceMatrix.needsUpdate = true;
+    sleeperInst.computeBoundingSphere();
+    group.add(sleeperInst);
+    disposables.push(sleeperGeom, sleeperMat);
+  }
+
+  const updateTrains = (_delta: number, elapsed: number) => {
+    for (const st of trainTrackStates) {
+      const loopSpan = st.sampler.totalLen + 48;
+      const headDist = ((elapsed * st.speed + st.phaseOffset) % loopSpan) - 10;
+      for (const car of st.train.cars) {
+        const d = headDist + car.offsetAlongTrack;
+        if (d < 0 || d > st.sampler.totalLen) {
+          car.mesh.visible = false;
+          continue;
+        }
+        car.mesh.visible = true;
+        const sample = samplePolylineDist(st.sampler, d, elevation);
+        car.mesh.position.set(sample.x, sample.y, sample.z);
+        car.mesh.rotation.y = sample.yaw;
+      }
+    }
+  };
+
+  updateTrains(0, 0);
+  return { group, disposables, updateTrains };
+}
+
+function buildWindmills(
+  windmills: StreetWindmill[],
+  elevation: ElevationField,
+  revealUniforms: RevealUniforms,
+): {
+  group: THREE.Group;
+  disposables: (THREE.BufferGeometry | THREE.Material | THREE.Texture)[];
+  updateWindmills: (delta: number) => void;
+} {
+  const group = new THREE.Group();
+  group.name = 'MapWindmills';
+  const disposables: (THREE.BufferGeometry | THREE.Material | THREE.Texture)[] = [];
+  const rigs: { rotorGroup: THREE.Group; speed: number }[] = [];
+
+  if (!windmills || windmills.length === 0) {
+    return { group, disposables, updateWindmills: () => {} };
+  }
+
+  const revealedMats = new Set<THREE.Material>();
+  let sharedSpriteMat: THREE.SpriteMaterial | null = null;
+
+  for (let i = 0; i < Math.min(32, windmills.length); i++) {
+    const wm = windmills[i];
+    const gy = Math.max(0.08, elevation.sampleHeight(wm.x, wm.z));
+    const rig = createWindmillRig(wm.height);
+    rig.group.position.set(wm.x, gy, wm.z);
+    rig.group.rotation.y = ((i * 53) % 360) * (Math.PI / 180);
+
+    for (const d of rig.disposables) {
+      if (d instanceof THREE.Material && !revealedMats.has(d)) {
+        revealedMats.add(d);
+        applyGtaRevealShader(d, revealUniforms);
+      }
+      disposables.push(d);
+    }
+
+    group.add(rig.group);
+    rigs.push({ rotorGroup: rig.rotorGroup, speed: 1.45 + (i % 4) * 0.22 });
+  }
+
+  const updateWindmills = (delta: number) => {
+    for (const r of rigs) {
+      r.rotorGroup.rotation.z -= delta * r.speed;
+    }
+  };
+
+  return { group, disposables, updateWindmills };
+}
+
 export function buildStreetWorld(
   data: StreetWorldData,
   elevation: ElevationField,
@@ -3992,17 +5210,66 @@ export function buildStreetWorld(
 
   const disposables: (THREE.BufferGeometry | THREE.Material | THREE.Texture | { dispose: () => void })[] = [];
 
-  // 1. Displaced Terrain Mesh with live 2D OSM Map Tile Underlay + Green Loading Backdrop
+  const cleanRoads = deduplicateOverlappingRoads(
+    clipNonBridgeRoadsOutOfWater(data.roads, data.polygons, data.waterways, elevation),
+  );
+
+  // 1. Displaced Terrain Mesh carved cleanly beneath roads so dirt/sand/grass never clips onto asphalt
   const size = elevation.halfExtent * 2;
   const segs = elevation.gridSize - 1;
   const terrainGeom = new THREE.PlaneGeometry(size, size, segs, segs);
   terrainGeom.rotateX(-Math.PI / 2);
 
+  const nonBridgeRoads = cleanRoads.filter((r) => !r.isBridge && r.points.length >= 2);
   const posAttr = terrainGeom.getAttribute('position') as THREE.BufferAttribute;
   for (let i = 0; i < posAttr.count; i++) {
     const x = posAttr.getX(i);
     const z = posAttr.getZ(i);
-    posAttr.setY(i, elevation.sampleHeight(x, z));
+    const curvDrop = (x * x + z * z) / (2 * 6371000);
+    let terrainY = elevation.sampleHeight(x, z);
+
+    // Depress terrain triangles underneath & flanking every road corridor
+    if (nonBridgeRoads.length > 0) {
+      let bestFactor = 0;
+      let targetRoadY = terrainY;
+      for (let ri = 0; ri < nonBridgeRoads.length; ri++) {
+        const road = nonBridgeRoads[ri];
+        const innerPad = road.width * 0.5 + 1.8;
+        const outerPad = innerPad + 8.5;
+        for (let si = 1; si < road.points.length; si++) {
+          const [x0, z0] = road.points[si - 1];
+          const [x1, z1] = road.points[si];
+          if (
+            x < Math.min(x0, x1) - outerPad ||
+            x > Math.max(x0, x1) + outerPad ||
+            z < Math.min(z0, z1) - outerPad ||
+            z > Math.max(z0, z1) + outerPad
+          ) {
+            continue;
+          }
+          const dx = x1 - x0;
+          const dz = z1 - z0;
+          const lenSq = dx * dx + dz * dz || 1;
+          const t = Math.max(0, Math.min(1, ((x - x0) * dx + (z - z0) * dz) / lenSq));
+          const px = x0 + t * dx;
+          const pz = z0 + t * dz;
+          const dist = Math.hypot(x - px, z - pz);
+          if (dist < outerPad) {
+            const factor = dist <= innerPad ? 1 : 1 - (dist - innerPad) / 8.5;
+            if (factor > bestFactor) {
+              bestFactor = factor;
+              targetRoadY = Math.max(0, elevation.sampleHeight(px, pz)) - 0.34;
+            }
+          }
+        }
+      }
+      if (bestFactor > 0) {
+        const carved = THREE.MathUtils.lerp(terrainY, Math.min(terrainY, targetRoadY), bestFactor);
+        terrainY = carved;
+      }
+    }
+
+    posAttr.setY(i, terrainY - curvDrop);
   }
   posAttr.needsUpdate = true;
   terrainGeom.computeVertexNormals();
@@ -4016,6 +5283,7 @@ export function buildStreetWorld(
     options.tileLookup,
     options.forceOffline,
     options.onTextureUpdate,
+    options.onDetailTilesReady,
   );
   underlay.overlayVectors(data.polygons, data.waterways, elevation);
 
@@ -4023,6 +5291,9 @@ export function buildStreetWorld(
     map: underlay.texture,
     roughness: 0.94,
     metalness: 0.02,
+    polygonOffset: true,
+    polygonOffsetFactor: 2,
+    polygonOffsetUnits: 2,
   });
 
   const terrainMesh = new THREE.Mesh(terrainGeom, terrainMat);
@@ -4030,6 +5301,92 @@ export function buildStreetWorld(
   terrainMesh.receiveShadow = true;
   group.add(terrainMesh);
   disposables.push(terrainGeom, terrainMat, underlay);
+
+  // Curved Globe Horizon Skirt (extends zoomed Earth continuously into atmospheric fog with coarse map tiles)
+  const skirtOuterR = 5200;
+  const skirtInnerR = elevation.halfExtent * 0.992;
+  const skirtGeom = new THREE.RingGeometry(skirtInnerR, skirtOuterR, 48, 12);
+  skirtGeom.rotateX(-Math.PI / 2);
+  const skirtPos = skirtGeom.getAttribute('position') as THREE.BufferAttribute;
+  const skirtUv = skirtGeom.getAttribute('uv') as THREE.BufferAttribute;
+  for (let i = 0; i < skirtPos.count; i++) {
+    const x = skirtPos.getX(i);
+    const z = skirtPos.getZ(i);
+    const r = Math.hypot(x, z);
+    const clampX = Math.max(-elevation.halfExtent, Math.min(elevation.halfExtent, x));
+    const clampZ = Math.max(-elevation.halfExtent, Math.min(elevation.halfExtent, z));
+    const edgeH = elevation.sampleHeight(clampX, clampZ);
+    const outerFrac = Math.max(0, (r - skirtInnerR) / (skirtOuterR - skirtInnerR));
+    const curvDrop = (x * x + z * z) / (2 * 6371000) + outerFrac * outerFrac * 16;
+    const baseY = THREE.MathUtils.lerp(edgeH - 0.12, 0.25, Math.min(1, outerFrac * 1.4));
+    skirtPos.setY(i, baseY - curvDrop);
+    skirtUv.setXY(
+      i,
+      x / (skirtOuterR * 2) + 0.5,
+      1.0 - (z / (skirtOuterR * 2) + 0.5),
+    );
+  }
+  skirtPos.needsUpdate = true;
+  skirtUv.needsUpdate = true;
+  skirtGeom.computeVertexNormals();
+
+  const skirtCanvas = document.createElement('canvas');
+  skirtCanvas.width = 512;
+  skirtCanvas.height = 512;
+  const skirtCtx = skirtCanvas.getContext('2d');
+  if (skirtCtx) {
+    skirtCtx.fillStyle = elevation.isCoastal ? region.waterColor : region.grassColor;
+    skirtCtx.fillRect(0, 0, 512, 512);
+    const coarseZ = 13;
+    const coarseTiles = computeCoveringTiles(data.centerLat, data.centerLon, skirtOuterR, coarseZ);
+    const drawnCoarse = new Set<string>();
+    for (const ct of coarseTiles) {
+      const exactImg = getLoadedStreetTileImage(options.layer, coarseZ, ct.x, ct.y, options.tileLookup);
+      const anc = !exactImg ? (options.tileLookup?.getBestAncestorTile(coarseZ - 1, ct.x >> 1, ct.y >> 1) ?? null) : null;
+      const drawZ = exactImg ? coarseZ : anc ? anc.z : coarseZ;
+      const drawX = exactImg ? ct.x : anc ? anc.x : ct.x;
+      const drawY = exactImg ? ct.y : anc ? anc.y : ct.y;
+      const drawImg = exactImg || anc?.image || null;
+      if (!drawImg) {
+        const fbTile = latLonToTile(data.centerLat, data.centerLon, 12);
+        const fbAnc = options.tileLookup?.getBestAncestorTile(12, fbTile.x, fbTile.y);
+        if (fbAnc) {
+          const k = `${fbAnc.z}/${fbAnc.x}/${fbAnc.y}`;
+          if (!drawnCoarse.has(k)) {
+            drawnCoarse.add(k);
+            const b = tileBoundsLocalMeters(fbAnc.z, fbAnc.x, fbAnc.y, data.centerLat, data.centerLon);
+            const px = ((b.x0 + skirtOuterR) / (skirtOuterR * 2)) * 512;
+            const py = ((b.z0 + skirtOuterR) / (skirtOuterR * 2)) * 512;
+            const pw = ((b.x1 - b.x0) / (skirtOuterR * 2)) * 512;
+            const ph = ((b.z1 - b.z0) / (skirtOuterR * 2)) * 512;
+            skirtCtx.drawImage(fbAnc.image, px - 1, py - 1, pw + 2, ph + 2);
+          }
+        }
+        continue;
+      }
+      const key = `${drawZ}/${drawX}/${drawY}`;
+      if (drawnCoarse.has(key)) continue;
+      drawnCoarse.add(key);
+      const b = tileBoundsLocalMeters(drawZ, drawX, drawY, data.centerLat, data.centerLon);
+      const px = ((b.x0 + skirtOuterR) / (skirtOuterR * 2)) * 512;
+      const py = ((b.z0 + skirtOuterR) / (skirtOuterR * 2)) * 512;
+      const pw = ((b.x1 - b.x0) / (skirtOuterR * 2)) * 512;
+      const ph = ((b.z1 - b.z0) / (skirtOuterR * 2)) * 512;
+      skirtCtx.drawImage(drawImg, px - 1, py - 1, pw + 2, ph + 2);
+    }
+  }
+  const skirtTex = new THREE.CanvasTexture(skirtCanvas);
+  skirtTex.colorSpace = THREE.SRGBColorSpace;
+  const skirtMat = new THREE.MeshStandardMaterial({
+    map: skirtTex,
+    roughness: 0.96,
+    metalness: 0.0,
+  });
+  const skirtMesh = new THREE.Mesh(skirtGeom, skirtMat);
+  skirtMesh.name = 'CurvedGlobeHorizonSkirt';
+  skirtMesh.receiveShadow = true;
+  group.add(skirtMesh);
+  disposables.push(skirtGeom, skirtMat, skirtTex);
 
   // 2. Specular Water Bodies (rivers, canals, lakes, sea)
   const waterParts = buildWaterPolygonsGeometry(data, elevation);
@@ -4059,24 +5416,25 @@ export function buildStreetWorld(
   const footpathGeoms: THREE.BufferGeometry[] = [];
   const bridgeStructGeoms: THREE.BufferGeometry[] = [];
 
-  for (const road of data.roads) {
+  for (const road of cleanRoads) {
     const yOff =
       road.tier === 'highway'
-        ? 0.15
+        ? 0.31
         : road.tier === 'secondary'
-          ? 0.13
+          ? 0.26
           : road.tier === 'local'
-            ? 0.11
-            : 0.09;
-    const ribbon = buildRibbonGeometry(road.points, road.width, elevation, yOff, road.isBridge);
+            ? 0.21
+            : 0.16;
+    // Rounded semicircular termini + horizontal deck + shoulder skirts for every road
+    const ribbon = buildRibbonGeometry(road.points, road.width, elevation, yOff, road.isBridge, true, undefined, true);
     if (!ribbon) continue;
 
     if (road.tier === 'highway') {
       highwayGeoms.push(ribbon);
-      laneDashGeoms.push(...buildHighwayCenterDashes(road.points, elevation, road.isBridge));
+      laneDashGeoms.push(...buildHighwayCenterDashes(road.points, elevation, road.isBridge, yOff + 0.025));
     } else if (road.tier === 'secondary') {
       secondaryGeoms.push(ribbon);
-      laneDashGeoms.push(...buildHighwayCenterDashes(road.points, elevation, road.isBridge));
+      laneDashGeoms.push(...buildHighwayCenterDashes(road.points, elevation, road.isBridge, yOff + 0.025));
     } else if (road.tier === 'local') {
       localGeoms.push(ribbon);
     } else {
@@ -4088,7 +5446,13 @@ export function buildStreetWorld(
     }
   }
 
-  const addRoadBatch = (geoms: THREE.BufferGeometry[], color: number, roughness: number, name: string) => {
+  const addRoadBatch = (
+    geoms: THREE.BufferGeometry[],
+    color: number,
+    roughness: number,
+    name: string,
+    polyOffset: number,
+  ) => {
     const merged = mergeSimpleGeometries(geoms);
     geoms.forEach((g) => g.dispose());
     if (!merged) return;
@@ -4097,8 +5461,8 @@ export function buildStreetWorld(
       roughness,
       metalness: 0.04,
       polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2,
+      polygonOffsetFactor: polyOffset,
+      polygonOffsetUnits: polyOffset,
     });
     applyGtaRevealShader(mat, revealUniforms);
     const mesh = new THREE.Mesh(merged, mat);
@@ -4109,16 +5473,49 @@ export function buildStreetWorld(
     disposables.push(merged, mat);
   };
 
-  addRoadBatch(highwayGeoms, 0x323944, 0.85, 'HighwayRoads');
-  addRoadBatch(laneDashGeoms, 0xf8fafc, 0.6, 'HighwayLaneMarkings');
-  addRoadBatch(secondaryGeoms, 0x414a57, 0.86, 'SecondaryRoads');
-  addRoadBatch(localGeoms, 0x586270, 0.88, 'LocalStreets');
-  addRoadBatch(footpathGeoms, 0xb99d7a, 0.92, 'Footpaths');
-  addRoadBatch(bridgeStructGeoms, 0xcbd5e1, 0.8, 'BridgeStructures');
+  addRoadBatch(footpathGeoms, 0x8d7658, 0.92, 'Footpaths', -1);
+  addRoadBatch(localGeoms, 0x454e5e, 0.88, 'LocalStreets', -3);
+  addRoadBatch(secondaryGeoms, 0x2f3744, 0.86, 'SecondaryRoads', -4);
+  addRoadBatch(highwayGeoms, 0x1e242d, 0.84, 'HighwayRoads', -5);
+  addRoadBatch(laneDashGeoms, 0xf8fafc, 0.6, 'HighwayLaneMarkings', -7);
+  addRoadBatch(bridgeStructGeoms, 0xcbd5e1, 0.8, 'BridgeStructures', -2);
 
-  const roadDetails = buildRoadDetailsAndSignals(data.roads, elevation, revealUniforms);
+  const roadDetails = buildRoadDetailsAndSignals(data, cleanRoads, elevation, revealUniforms);
   for (const m of roadDetails.meshes) group.add(m);
   disposables.push(...roadDetails.disposables);
+
+  // 3b. Railways & Animated Trains
+  const railLayer = buildRailwaysAndTrains(data.railways || [], elevation, revealUniforms);
+  group.add(railLayer.group);
+  disposables.push(...railLayer.disposables);
+
+  // 3c. Windmills & Map-Identified Infrastructure Props / Walls / Borders
+  const windmillLayer = buildWindmills(data.windmills || [], elevation, revealUniforms);
+  group.add(windmillLayer.group);
+  disposables.push(...windmillLayer.disposables);
+
+  const borderParts = buildBordersAndWallsGeometry(data.borders || [], elevation);
+  const addBorderBatch = (geoms: THREE.BufferGeometry[], color: number, roughness: number, name: string) => {
+    const merged = mergeSimpleGeometries(geoms);
+    geoms.forEach((g) => g.dispose());
+    if (!merged) return;
+    const mat = new THREE.MeshStandardMaterial({ color, roughness, metalness: 0.08 });
+    applyGtaRevealShader(mat, revealUniforms);
+    const mesh = new THREE.Mesh(merged, mat);
+    mesh.name = name;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    group.add(mesh);
+    disposables.push(merged, mat);
+  };
+  addBorderBatch(borderParts.wallGeoms, 0xcbd5e1, 0.86, 'MapBoundaryWalls');
+  addBorderBatch(borderParts.fencePostGeoms, 0x78716c, 0.72, 'MapFences');
+  addBorderBatch(borderParts.hedgeGeoms, 0x15803d, 0.9, 'MapHedges');
+  addBorderBatch(borderParts.pillarGeoms, 0xeab308, 0.65, 'MapAdminBorderPillars');
+
+  const propLayer = buildMapPropsMeshes(data.props || [], elevation, (m) => applyGtaRevealShader(m, revealUniforms));
+  for (const m of propLayer.meshes) group.add(m);
+  disposables.push(...propLayer.disposables);
 
   // 4. Airports / Runways / Aprons
   const aerowayLayer = buildAerowaysBatched(data.aeroways, elevation, revealUniforms);
@@ -4133,9 +5530,10 @@ export function buildStreetWorld(
   }
   disposables.push(...builtBuildings.textures);
 
-  // 6. Mounted 3D Building Name Boards (mosque names on arched main gates, color-coded gate signs for institutions)
+  // 6. Mounted 3D Building Name & Symbol Boards (grounded/facade-mounted, zero floating sky sprites)
   const buildingBoards = createBuildingNameBoards(
     data.buildings,
+    data.roads,
     elevation,
     builtBuildings.mosqueGates,
     builtBuildings.gateSignAnchors,
@@ -4144,8 +5542,16 @@ export function buildStreetWorld(
   group.add(buildingBoards.group);
   disposables.push(...buildingBoards.disposables);
 
-  // 7. Double-Sided Place / Panchayat Welcome & Farewell Signboards + Directional Distance Signboards
-  const placeSigns = createPlaceWelcomeSignboards(data.places, data.roads, elevation, revealUniforms);
+  // 7. Grounded Double-Sided Main Place Signboards (native script as-is, plus immediate start board) & Distance Boards
+  const placeSigns = createPlaceWelcomeSignboards(
+    data.places,
+    data.roads,
+    data.buildings,
+    elevation,
+    region,
+    revealUniforms,
+    options.startPlaceLabel,
+  );
   group.add(placeSigns.group);
   disposables.push(...placeSigns.disposables);
 
@@ -4167,16 +5573,14 @@ export function buildStreetWorld(
   }
   disposables.push(...trees.disposables);
 
-  // 10. Geographically Anchored Landmark Beacons (e.g. Kadappuram · കടപ്പുറം strictly at 10.5424302, 76.0277580)
-  for (const b of options.beacons || []) {
-    const groundY = Math.max(0.1, elevation.sampleHeight(b.x, b.z));
-    const beacon = createStreetBeacon(b.title, b.subtitle, b.x, groundY, b.z);
-    group.add(beacon.group);
-    disposables.push(...beacon.disposables);
-  }
+  // No floating sky map pins / beacon orbs (per user preference, grounded signboards carry all place labels)
+
+  let worldAge = 0;
+  let regionalDone = false;
 
   return {
     group,
+    signalStops: roadDetails.signalStops,
     setRevealProgress: (progress: number, isSwap: boolean) => {
       revealUniforms.uChunkReveal.value = Math.max(0, Math.min(1, progress));
       revealUniforms.uSwapMode.value = isSwap ? 1 : 0;
@@ -4188,6 +5592,18 @@ export function buildStreetWorld(
       for (let i = 0; i < trees.meshes.length; i++) {
         trees.meshes[i].count = Math.max(0, Math.round(treeBaseCounts[i] * cfg.foliageScale));
       }
+    },
+    updateAnimations: (delta: number, elapsed: number) => {
+      worldAge += delta;
+      if (!regionalDone) {
+        const rawStage = Math.max(0, Math.min(1, (worldAge - 0.05) / 0.42));
+        const smoothStage = rawStage * rawStage * (3 - 2 * rawStage);
+        trees.updateRegionalStage(smoothStage);
+        if (rawStage >= 1) regionalDone = true;
+      }
+      roadDetails.updateSignals(elapsed);
+      railLayer.updateTrains(delta, elapsed);
+      windmillLayer.updateWindmills(delta);
     },
     dispose: () => {
       for (const d of disposables) {

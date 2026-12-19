@@ -10,6 +10,7 @@ import {
 
 export const LORRY_SPEC: VehicleSpec = {
   id: 'lorry',
+  category: 'heavy',
   name: 'Highway Goods Lorry',
   shortName: 'Lorry',
   tagline: 'Heavy-duty goods carrier with high road presence',

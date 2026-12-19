@@ -10,10 +10,13 @@ import {
 
 export const AUTORICKSHAW_SPEC: VehicleSpec = {
   id: 'autorickshaw',
+  category: 'three-wheeler',
   name: 'Kerala Autorickshaw',
   shortName: 'Auto',
   tagline: 'Tight turning radius & zippy neighborhood agility',
   badgeColor: '#eab308',
+  regions: ['india'],
+  strictRegions: true,
   maxForwardSpeed: 15.8, // ~57 km/h
   maxReverseSpeed: 6.2,
   accelRate: 13.5,

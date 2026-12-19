@@ -514,6 +514,46 @@ export function getLocationCacheKey(lat: number, lon: number): string {
   return `${Math.round(lat * 360)}:${Math.round(lon * 360)}`;
 }
 
+export async function invalidateLocationCacheKeys(lat: number, lon: number): Promise<void> {
+  const key = getLocationCacheKey(lat, lon);
+  const elevKey = `elev:${Math.round(lat * 260)}:${Math.round(lon * 260)}:680:76`;
+  const db = await openCacheDb();
+  if (!db) return;
+  await Promise.all([
+    ...[STORE_OSM, STORE_RAW_OSM].map(
+      (store) =>
+        new Promise<void>((resolve) => {
+          try {
+            if (!db.objectStoreNames.contains(store)) {
+              resolve();
+              return;
+            }
+            const tx = db.transaction(store, 'readwrite');
+            tx.objectStore(store).delete(key);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          } catch {
+            resolve();
+          }
+        }),
+    ),
+    new Promise<void>((resolve) => {
+      try {
+        if (!db.objectStoreNames.contains(STORE_ELEV)) {
+          resolve();
+          return;
+        }
+        const tx = db.transaction(STORE_ELEV, 'readwrite');
+        tx.objectStore(STORE_ELEV).delete(elevKey);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    }),
+  ]);
+}
+
 async function getStoreKeys(db: IDBDatabase, storeName: string): Promise<string[]> {
   if (!db.objectStoreNames.contains(storeName)) return [];
   return new Promise((resolve) => {
@@ -676,6 +716,7 @@ export async function downloadInitialRegionPack(
   handlers: RegionPackTwoPhaseHandlers,
   onProgress: (progress: PackDownloadProgress) => void,
   signal?: AbortSignal,
+  throttleMs = 28,
 ): Promise<number> {
   const safeCap = await getSafeMaxPackBytes(maxBytes);
   let downloadedBytes = 0;
@@ -744,9 +785,9 @@ export async function downloadInitialRegionPack(
     });
   };
 
-  emitProgress('downloading', 0, phase1Total, `Downloading raw ${region.name} map pack...`);
+  emitProgress('downloading', 0, phase1Total, `Downloading ${region.name} map pack...`);
 
-  // PHASE 1: Fast Parallel Raw Fetching (Zero JSON.parse / canvas decode / 3D geometry work)
+  // PHASE 1: Cooperative Background Raw Fetching (keeps gameplay responsive)
   const pendingTileBatch: { key: string; value: Blob; bytes: number }[] = [];
   let flushingBatch = false;
 
@@ -760,8 +801,8 @@ export async function downloadInitialRegionPack(
     flushingBatch = false;
   };
 
-  // Worker pool A: parallel raw binary tiles & DEM PNGs (concurrency 10)
-  const TILE_CONCURRENCY = 10;
+  // Cooperative tile workers (6 concurrent when throttled so gameplay/FPS stay smooth)
+  const TILE_CONCURRENCY = throttleMs > 0 ? 6 : 10;
   let binIdx = 0;
   const binaryWorkers = Promise.all(
     Array.from({ length: TILE_CONCURRENCY }, async () => {
@@ -782,15 +823,18 @@ export async function downloadInitialRegionPack(
             'downloading',
             phase1Completed,
             phase1Total,
-            `Downloading raw tiles & terrain (${phase1Completed}/${phase1Total})...`,
+            `Background download (${phase1Completed}/${phase1Total})...`,
           );
+        }
+        if (throttleMs > 0) {
+          await new Promise((r) => window.setTimeout(r, throttleMs));
         }
       }
     }),
   );
 
-  // Worker pool B: parallel raw Overpass JSON string fetches (concurrency 3)
-  const OSM_CONCURRENCY = 3;
+  // Worker pool B: raw Overpass JSON string fetches
+  const OSM_CONCURRENCY = throttleMs > 0 ? 2 : 3;
   let osmIdx = 0;
   const osmWorkers = Promise.all(
     Array.from({ length: OSM_CONCURRENCY }, async () => {
@@ -805,8 +849,11 @@ export async function downloadInitialRegionPack(
           'downloading',
           phase1Completed,
           phase1Total,
-          `Downloading raw map sectors (${phase1Completed}/${phase1Total})...`,
+          `Downloading street sectors (${phase1Completed}/${phase1Total})...`,
         );
+        if (throttleMs > 0) {
+          await new Promise((r) => window.setTimeout(r, throttleMs * 2));
+        }
       }
     }),
   );
@@ -828,12 +875,11 @@ export async function downloadInitialRegionPack(
       'processing',
       i,
       phase2Total,
-      `Processing downloaded map data locally (${i + 1}/${phase2Total})...`,
+      `Saving ${region.name} locally (${i + 1}/${phase2Total})...`,
     );
     await handlers.processLocalElevSector(lat, lon);
     await handlers.processLocalOsmSector(lat, lon);
-    // Yield frame so browser UI updates cleanly during local processing
-    await new Promise((r) => window.setTimeout(r, 0));
+    await new Promise((r) => window.setTimeout(r, Math.max(8, throttleMs)));
   }
 
   await trimCacheIfOverBudget();
@@ -844,5 +890,84 @@ export async function downloadInitialRegionPack(
     `Offline pack ready (${(downloadedBytes / (1024 * 1024)).toFixed(1)} MB)`,
   );
   return downloadedBytes;
+}
+
+/**
+ * Exports cached OSM street chunks and elevation grids around a target coordinate
+ * (or the full browser cache) as a portable JSON file saved directly to the computer.
+ */
+export async function exportCachedRegionBundleToFile(
+  bundleName: string,
+  centerLat?: number,
+  centerLon?: number,
+): Promise<{ exportedChunks: number; bytes: number }> {
+  const db = await openCacheDb();
+  const osmEntries: Record<string, unknown> = {};
+  const elevEntries: Record<string, unknown> = {};
+
+  if (db) {
+    const readMatching = async (storeName: string, target: Record<string, unknown>) => {
+      if (!db.objectStoreNames.contains(storeName)) return;
+      await new Promise<void>((resolve) => {
+        try {
+          const tx = db.transaction(storeName, 'readonly');
+          const req = tx.objectStore(storeName).getAll();
+          req.onsuccess = () => {
+            const rows = (req.result as StoredEntry<unknown>[]) || [];
+            for (const row of rows) {
+              if (centerLat !== undefined && centerLon !== undefined && row.key.includes(':')) {
+                const [latBucket, lonBucket] = row.key.split(':').map(Number);
+                if (
+                  Number.isFinite(latBucket) &&
+                  Number.isFinite(lonBucket) &&
+                  Math.hypot(latBucket / 360 - centerLat, lonBucket / 360 - centerLon) > 0.25
+                ) {
+                  continue;
+                }
+              }
+              target[row.key] = row.value;
+            }
+            resolve();
+          };
+          req.onerror = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
+    };
+    await Promise.all([readMatching(STORE_OSM, osmEntries), readMatching(STORE_ELEV, elevEntries)]);
+  }
+
+  const payload = {
+    app: 'TerraOSM',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    region: bundleName,
+    centerLat: centerLat ?? null,
+    centerLon: centerLon ?? null,
+    places: getRegisteredCachedPlaces(),
+    osmChunks: osmEntries,
+    elevationChunks: elevEntries,
+  };
+
+  const jsonText = JSON.stringify(payload);
+  const blob = new Blob([jsonText], { type: 'application/json' });
+  const safeSlug = bundleName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '') || 'region-bundle';
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `terraosm-${safeSlug}.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 2500);
+
+  return {
+    exportedChunks: Object.keys(osmEntries).length + Object.keys(elevEntries).length,
+    bytes: blob.size,
+  };
 }
 

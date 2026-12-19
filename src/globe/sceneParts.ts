@@ -290,8 +290,9 @@ export function createOrbitalOceanFleet(): OrbitalOceanFleetHandle {
     group,
     update: (dt, cameraDistance) => {
       const altitude = Math.max(0.004, cameraDistance - GLOBE_RADIUS);
-      // Visible from top-down & high-altitude globe views, smoothly shrinking down near coastlines
-      const baseScale = THREE.MathUtils.clamp(altitude * 0.00058, 0.00022, 1.35);
+      // Small realistic vessels when zoomed in near coastlines; progressively more visible as you zoom out across the globe
+      const altNorm = THREE.MathUtils.clamp(altitude / 900, 0.0001, 2.2);
+      const baseScale = THREE.MathUtils.clamp(Math.pow(altNorm, 1.24) * 0.32, 0.000045, 0.68);
 
       for (let i = 0; i < routes.length; i++) {
         const r = routes[i];
@@ -318,7 +319,7 @@ export function createOrbitalOceanFleet(): OrbitalOceanFleetHandle {
         r.pivot.position.copy(posCur);
         r.pivot.quaternion.setFromRotationMatrix(basisMat);
 
-        const kindBoost = r.kind === 'ship' ? 1.15 : 0.85;
+        const kindBoost = r.kind === 'ship' ? 0.9 : 0.64;
         r.vesselRoot.scale.setScalar(baseScale * kindBoost);
       }
     },

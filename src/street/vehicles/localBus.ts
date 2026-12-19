@@ -10,10 +10,12 @@ import {
 
 export const LOCAL_BUS_SPEC: VehicleSpec = {
   id: 'local-bus',
-  name: 'Kerala Private Bus',
+  category: 'heavy',
+  name: 'City Commuter Bus',
   shortName: 'Local Bus',
   tagline: 'Blue stage-carriage commuter bus with crisp cornering',
   badgeColor: '#0284c7',
+  regions: ['india', 'global'],
   maxForwardSpeed: 22.8, // ~82 km/h
   maxReverseSpeed: 7.4,
   accelRate: 10.6,

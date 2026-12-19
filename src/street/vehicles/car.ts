@@ -9,6 +9,7 @@ import {
 
 export const CAR_SPEC: VehicleSpec = {
   id: 'car',
+  category: 'car',
   name: 'City Sedan',
   shortName: 'Sedan',
   tagline: 'Balanced handling & brisk street speed',

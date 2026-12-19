@@ -1,10 +1,10 @@
-import { HornKind } from './vehicles/vehicleTypes';
+import { HornKind, HornToneProfile } from './vehicles/vehicleTypes';
 
 export interface VehicleAudioController {
   setMuted: (muted: boolean) => void;
   setDriveActive: (active: boolean) => void;
   updateEngine: (speedMps: number, maxSpeedMps: number, baseHz: number, throttling: boolean) => void;
-  playHorn: (kind: HornKind) => void;
+  playHorn: (kind: HornKind, toneProfile?: HornToneProfile) => void;
   dispose: () => void;
 }
 
@@ -99,7 +99,7 @@ export function createVehicleAudioController(): VehicleAudioController {
       engineFilter.frequency.setTargetAtTime(210 + speedRatio * 480 + (throttling ? 110 : 0), now, 0.06);
       engineGain.gain.setTargetAtTime(targetVol, now, 0.07);
     },
-    playHorn: (kind) => {
+    playHorn: (kind, toneProfile = 'auto') => {
       if (muted) return;
       const nowMs = performance.now();
       if (nowMs - lastHornAt < 180) return;
@@ -116,23 +116,48 @@ export function createVehicleAudioController(): VehicleAudioController {
       const osc1 = audio.createOscillator();
       const osc2 = audio.createOscillator();
 
+      const resolvedKind: HornKind =
+        toneProfile === 'air'
+          ? 'heavy'
+          : toneProfile === 'city'
+            ? 'auto'
+            : toneProfile === 'twin'
+              ? 'car'
+              : kind;
+
       let duration = 0.28;
-      if (kind === 'heavy') {
-        // Deep twin-trumpet KSRTC / bus / lorry air horn
+      if (resolvedKind === 'heavy') {
+        // Deep twin-trumpet bus / lorry air horn
         osc1.type = 'sawtooth';
         osc2.type = 'sawtooth';
         osc1.frequency.setValueAtTime(212, now);
         osc2.frequency.setValueAtTime(268, now);
         filter.frequency.setValueAtTime(1150, now);
         duration = 0.42;
-      } else if (kind === 'auto') {
-        // Sharp high-pitched Kerala autorickshaw peeper horn
+      } else if (resolvedKind === 'auto') {
+        // Sharp high-pitched city / autorickshaw peeper horn
         osc1.type = 'square';
         osc2.type = 'triangle';
         osc1.frequency.setValueAtTime(645, now);
         osc2.frequency.setValueAtTime(795, now);
         filter.frequency.setValueAtTime(2100, now);
         duration = 0.22;
+      } else if (resolvedKind === 'bike') {
+        // Crisp single-tone cruiser bike horn
+        osc1.type = 'square';
+        osc2.type = 'triangle';
+        osc1.frequency.setValueAtTime(510, now);
+        osc2.frequency.setValueAtTime(515, now);
+        filter.frequency.setValueAtTime(1700, now);
+        duration = 0.2;
+      } else if (resolvedKind === 'heli') {
+        // Aviation twin-chime alert beacon
+        osc1.type = 'sine';
+        osc2.type = 'triangle';
+        osc1.frequency.setValueAtTime(740, now);
+        osc2.frequency.setValueAtTime(988, now);
+        filter.frequency.setValueAtTime(2600, now);
+        duration = 0.3;
       } else {
         // Crisp dual-tone car horn
         osc1.type = 'sawtooth';
@@ -144,8 +169,8 @@ export function createVehicleAudioController(): VehicleAudioController {
       }
 
       masterGain.gain.setValueAtTime(0.0001, now);
-      masterGain.gain.linearRampToValueAtTime(kind === 'heavy' ? 0.14 : 0.11, now + 0.025);
-      masterGain.gain.setValueAtTime(kind === 'heavy' ? 0.13 : 0.1, now + duration - 0.06);
+      masterGain.gain.linearRampToValueAtTime(resolvedKind === 'heavy' ? 0.14 : 0.11, now + 0.025);
+      masterGain.gain.setValueAtTime(resolvedKind === 'heavy' ? 0.13 : 0.1, now + duration - 0.06);
       masterGain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
 
       osc1.connect(filter);

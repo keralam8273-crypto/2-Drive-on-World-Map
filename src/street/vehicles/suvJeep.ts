@@ -9,6 +9,7 @@ import {
 
 export const SUV_JEEP_SPEC: VehicleSpec = {
   id: 'suv-jeep',
+  category: 'car',
   name: 'SUV / Thar Jeep',
   shortName: 'Thar Jeep',
   tagline: 'High ground clearance & strong off-road grip',

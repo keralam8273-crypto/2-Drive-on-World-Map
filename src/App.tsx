@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import GlobeCanvas, { DriveCameraMode, FlyToTarget, TelemetryState } from './components/GlobeCanvas';
 import GlobeOverlay from './components/GlobeOverlay';
 import { OSM_LAYERS, OsmLayerConfig } from './globe/osmLayers';
+import { pushAppLog } from './street/appLog';
 import { getTerrariumTileRequests, processCachedElevationLocalOnly } from './street/elevationProvider';
 import { downloadRawOsmChunk, precacheOsmChunk, processCachedRawOsmChunk } from './street/osmStreetData';
 import {
@@ -9,6 +10,7 @@ import {
   clearAllBrowserCache,
   clearRegionSetupFlag,
   downloadInitialRegionPack,
+  exportCachedRegionBundleToFile,
   getCacheStats,
   getLocationCacheKey,
   getSavedRegionSetup,
@@ -19,10 +21,16 @@ import {
   registerCachedPlace,
   saveRegionSetup,
 } from './street/offlineCache';
-import { classifyRegion, KADAPPURAM_PRESET } from './street/regionProfile';
+import { estimateRegionDownload, RegionScopeLevel } from './street/regionHierarchy';
+import { classifyRegion } from './street/regionProfile';
 import { GraphicsQuality } from './street/streetWorldBuilder';
 import { DriveInputState } from './street/testCar';
-import { VehicleId } from './street/vehicles/vehicleRegistry';
+import {
+  loadVehicleControlSettings,
+  saveVehicleControlSettings,
+  VehicleControlSettings,
+  VehicleId,
+} from './street/vehicles/vehicleRegistry';
 
 const QUALITY_STORAGE_KEY = 'terraosm_graphics_quality_v1';
 
@@ -35,6 +43,20 @@ function readInitialQuality(): GraphicsQuality {
   }
   return 'medium';
 }
+
+export interface BackgroundDownloadJob {
+  id: string;
+  target: RegionPackOption;
+  scopeLevel: RegionScopeLevel;
+  estimatedFiles: number;
+  packMb: number;
+  progress: PackDownloadProgress | null;
+  status: 'downloading' | 'done' | 'error';
+  error?: string | null;
+  acknowledged: boolean;
+}
+
+export type BackgroundDownloadState = BackgroundDownloadJob;
 
 export default function App() {
   const savedSetup = getSavedRegionSetup();
@@ -49,37 +71,41 @@ export default function App() {
   const [followCar, setFollowCar] = useState(true);
   const [driveCameraMode, setDriveCameraMode] = useState<DriveCameraMode>('chase');
   const [activeVehicleId, setActiveVehicleId] = useState<VehicleId>('car');
+  const [vehicleControlSettings, setVehicleControlSettings] = useState<VehicleControlSettings>(
+    loadVehicleControlSettings,
+  );
   const [quality, setQuality] = useState<GraphicsQuality>(readInitialQuality);
   const [audioMuted, setAudioMuted] = useState(false);
   const [hornNonce, setHornNonce] = useState(0);
   const [phoneOpen, setPhoneOpen] = useState(false);
   const [driveWakeNonce, setDriveWakeNonce] = useState(0);
   const [recenterCarNonce, setRecenterCarNonce] = useState(0);
-  const [recoverCarNonce, setRecoverCarNonce] = useState(0);
-  const [replaceNearbyNonce, setReplaceNearbyNonce] = useState(0);
+  const [craneNonce, setCraneNonce] = useState(0);
+  const [enterVehicleNonce, setEnterVehicleNonce] = useState(0);
+  const [dispatchRequest, setDispatchRequest] = useState<{ vehicleId: VehicleId; nonce: number } | null>(null);
   const driveInputRef = useRef<DriveInputState>({
     forward: false,
     backward: false,
     left: false,
     right: false,
     brake: false,
+    steerAnalog: 0,
+    climb: false,
+    descend: false,
   });
 
   const [flyTo, setFlyTo] = useState<FlyToTarget | null>(null);
-  const [pinnedLabel, setPinnedLabel] = useState<string | null>(
-    `${KADAPPURAM_PRESET.name} (${KADAPPURAM_PRESET.localLabel})`,
-  );
+  const [pinnedLabel, setPinnedLabel] = useState<string | null>(null);
   const [zoomCommand, setZoomCommand] = useState<{ delta: number; nonce: number } | null>(null);
   const [resetNonce, setResetNonce] = useState(0);
   const [cacheClearNonce, setCacheClearNonce] = useState(0);
+  const [refreshSpotNonce, setRefreshSpotNonce] = useState(0);
 
-  const [regionSetupOpen, setRegionSetupOpen] = useState(() => savedSetup === null);
   const [selectedRegionId, setSelectedRegionId] = useState(() => savedSetup?.regionId || 'kadappuram');
   const [packSizeMb, setPackSizeMb] = useState<number>(() => (savedSetup && savedSetup.packMb > 0 ? savedSetup.packMb : 6));
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
-  const [downloadingPack, setDownloadingPack] = useState(false);
-  const [packProgress, setPackProgress] = useState<PackDownloadProgress | null>(null);
-  const packAbortRef = useRef<AbortController | null>(null);
+  const [bgDownloads, setBgDownloads] = useState<BackgroundDownloadJob[]>([]);
+  const downloadAbortsRef = useRef<Map<string, AbortController>>(new Map());
 
   const [telemetry, setTelemetry] = useState<TelemetryState>({
     cursorLat: null,
@@ -91,6 +117,8 @@ export default function App() {
     activeZoom: 2,
     loadedTiles: 0,
     loadingTiles: 0,
+    loadingPercent: 100,
+    loadingLabel: null,
     viewMode: 'orbital',
     streetStatus: 'idle',
     streetStatusDetail: null,
@@ -102,6 +130,22 @@ export default function App() {
     carHeadingDeg: 0,
     currentRoadName: null,
     currentLocalityName: null,
+    playerMode: 'driving',
+    altitudeAboveGroundM: 0,
+    activeVehicleCategory: 'car',
+    dispatchState: {
+      status: 'idle',
+      vehicleId: null,
+      vehicleName: null,
+      distanceMeters: 0,
+      etaSeconds: 0,
+      x: 0,
+      y: 0,
+      z: 0,
+      heading: 0,
+    },
+    nearBoardableVehicle: null,
+    approachingSignal: null,
   });
 
   const refreshCacheStats = useCallback(async () => {
@@ -126,21 +170,47 @@ export default function App() {
     }
   }, []);
 
+  const handleUpdateVehicleControlSettings = useCallback((next: VehicleControlSettings) => {
+    setVehicleControlSettings(next);
+    saveVehicleControlSettings(next);
+  }, []);
+
   const resetDriveInputs = useCallback(() => {
     driveInputRef.current.forward = false;
     driveInputRef.current.backward = false;
     driveInputRef.current.left = false;
     driveInputRef.current.right = false;
     driveInputRef.current.brake = false;
+    driveInputRef.current.steerAnalog = 0;
+    driveInputRef.current.climb = false;
+    driveInputRef.current.descend = false;
   }, []);
 
   const handleSetDriveInput = useCallback((key: keyof DriveInputState, active: boolean) => {
+    if (key === 'steerAnalog') return;
     if (driveInputRef.current[key] !== active) {
       driveInputRef.current[key] = active;
       if (active) {
         setDriveWakeNonce((n) => n + 1);
       }
     }
+  }, []);
+
+  const handleSetSteerAnalog = useCallback((val: number) => {
+    driveInputRef.current.steerAnalog = val;
+    if (Math.abs(val) > 0.04) {
+      setDriveWakeNonce((n) => n + 1);
+    }
+  }, []);
+
+  const handleRequestDispatchVehicle = useCallback((vehicleId: VehicleId) => {
+    setDispatchRequest((prev) => ({ vehicleId, nonce: (prev?.nonce ?? 0) + 1 }));
+    setDriveMode(true);
+    setDriveWakeNonce((n) => n + 1);
+  }, []);
+
+  const handleVehicleBoarded = useCallback((vehicleId: VehicleId) => {
+    setActiveVehicleId(vehicleId);
   }, []);
 
   const handleToggleDriveMode = useCallback(() => {
@@ -207,9 +277,9 @@ export default function App() {
   }, []);
 
   const handleResetView = useCallback(() => {
-    packAbortRef.current?.abort();
-    setDownloadingPack(false);
-    setPackProgress(null);
+    downloadAbortsRef.current.forEach((ctrl) => ctrl.abort());
+    downloadAbortsRef.current.clear();
+    setBgDownloads([]);
     resetDriveInputs();
     setPhoneOpen(false);
     setDriveMode(false);
@@ -222,41 +292,96 @@ export default function App() {
     setShowAtmosphere(true);
     setActiveLayer(OSM_LAYERS[0]);
     clearRegionSetupFlag();
-    setPinnedLabel(`${KADAPPURAM_PRESET.name} (${KADAPPURAM_PRESET.localLabel})`);
+    setPinnedLabel(null);
     setResetNonce((n) => n + 1);
+    pushAppLog('info', 'system', 'Full game & world reset triggered');
   }, [resetDriveInputs]);
 
+  const handleRefreshCurrentSpot = useCallback(() => {
+    setRefreshSpotNonce((n) => n + 1);
+  }, []);
+
   const handleClearCache = useCallback(async () => {
-    packAbortRef.current?.abort();
-    setDownloadingPack(false);
-    setPackProgress(null);
+    downloadAbortsRef.current.forEach((ctrl) => ctrl.abort());
+    downloadAbortsRef.current.clear();
+    setBgDownloads([]);
     await clearAllBrowserCache();
     await refreshCacheStats();
     setCacheClearNonce((n) => n + 1);
+    pushAppLog('info', 'cache', 'Cleared all offline browser map cache');
   }, [refreshCacheStats]);
 
-  const handleDismissRegionSetup = useCallback(() => {
-    packAbortRef.current?.abort();
-    setDownloadingPack(false);
-    saveRegionSetup(selectedRegionId, 0);
-    setRegionSetupOpen(false);
-  }, [selectedRegionId]);
+  const handleCancelDownloadJob = useCallback((jobId?: string) => {
+    if (!jobId) {
+      downloadAbortsRef.current.forEach((ctrl) => ctrl.abort());
+      downloadAbortsRef.current.clear();
+      setBgDownloads((prev) => prev.filter((j) => j.status !== 'downloading'));
+      return;
+    }
+    const ctrl = downloadAbortsRef.current.get(jobId);
+    ctrl?.abort();
+    downloadAbortsRef.current.delete(jobId);
+    setBgDownloads((prev) => prev.filter((j) => j.id !== jobId));
+  }, []);
 
-  const handleDownloadRegionPack = useCallback(
-    async (regionId: string, mb: number) => {
-      const regionOpt = REGION_PACK_OPTIONS.find((r) => r.id === regionId) || REGION_PACK_OPTIONS[0];
-      setSelectedRegionId(regionOpt.id);
-      setPackSizeMb(mb);
-      packAbortRef.current?.abort();
+  const handleAcknowledgeDownloadJob = useCallback((jobId: string) => {
+    setBgDownloads((prev) => prev.map((j) => (j.id === jobId ? { ...j, acknowledged: true } : j)));
+  }, []);
+
+  const handleDismissDownloadJob = useCallback((jobId?: string) => {
+    if (!jobId) {
+      setBgDownloads((prev) => prev.filter((j) => j.status === 'downloading'));
+      return;
+    }
+    setBgDownloads((prev) => prev.filter((j) => j.id !== jobId));
+  }, []);
+
+  const runPackDownload = useCallback(
+    async (
+      target: RegionPackOption,
+      mb: number,
+      scopeLevel: RegionScopeLevel = 'ward',
+    ): Promise<boolean> => {
+      const est = estimateRegionDownload(scopeLevel, mb);
+      const jobId = `dl-${target.id}-${Date.now()}`;
+
+      // Enforce max 3 active concurrent background downloads
+      const activeCount = Array.from(downloadAbortsRef.current.keys()).length;
+      if (activeCount >= 3) {
+        pushAppLog('warn', 'network', `Max 3 active downloads allowed (${target.name} skipped)`);
+        return false;
+      }
+
       const ctrl = new AbortController();
-      packAbortRef.current = ctrl;
-      setDownloadingPack(true);
+      downloadAbortsRef.current.set(jobId, ctrl);
+
+      const initialJob: BackgroundDownloadJob = {
+        id: jobId,
+        target,
+        scopeLevel,
+        estimatedFiles: est.estimatedFiles,
+        packMb: est.packMb,
+        progress: {
+          downloadedBytes: 0,
+          targetBytes: est.packMb * 1024 * 1024,
+          completedItems: 0,
+          totalItems: est.estimatedFiles,
+          statusText: `Downloading ${target.name}...`,
+          phase: 'downloading',
+        },
+        status: 'downloading',
+        error: null,
+        acknowledged: false,
+      };
+
+      setBgDownloads((prev) => [initialJob, ...prev.filter((j) => j.target.id !== target.id || j.status === 'downloading')].slice(0, 6));
+      pushAppLog('info', 'network', `Background download started: ${target.name} (~${est.packMb} MB)`);
 
       try {
         await downloadInitialRegionPack(
-          regionOpt,
+          target,
           activeLayer,
-          mb * 1024 * 1024,
+          est.packMb * 1024 * 1024,
           {
             getTerrariumTilesForCenter: (lat, lon) => getTerrariumTileRequests(lat, lon, 680),
             fetchRawOsmSector: (lat, lon, signal) => downloadRawOsmChunk(lat, lon, 680, signal),
@@ -271,76 +396,106 @@ export default function App() {
           },
           (prog) => {
             if (!ctrl.signal.aborted) {
-              setPackProgress(prog);
+              setBgDownloads((prev) =>
+                prev.map((j) => (j.id === jobId ? { ...j, progress: prog } : j)),
+              );
             }
           },
           ctrl.signal,
+          30,
         );
-        if (!ctrl.signal.aborted) {
-          saveRegionSetup(regionOpt.id, mb);
-          registerCachedPlace(regionOpt);
-          await refreshCacheStats();
-          setRegionSetupOpen(false);
-          const label = regionOpt.localLabel
-            ? `${regionOpt.name} (${regionOpt.localLabel})`
-            : `${regionOpt.name}, ${regionOpt.country}`;
-          handleFlyTo(regionOpt.lat, regionOpt.lon, regionOpt.altitudeRatio, true, label, regionOpt.localLabel);
-        }
-      } finally {
-        if (!ctrl.signal.aborted) {
-          setDownloadingPack(false);
-        }
-      }
-    },
-    [activeLayer, handleFlyTo, refreshCacheStats],
-  );
 
-  const handleDownloadLocationPack = useCallback(
-    async (
-      location: RegionPackOption,
-      mb: number,
-      onProgress: (prog: PackDownloadProgress) => void,
-      signal?: AbortSignal,
-    ): Promise<boolean> => {
-      try {
-        await downloadInitialRegionPack(
-          location,
-          activeLayer,
-          mb * 1024 * 1024,
-          {
-            getTerrariumTilesForCenter: (lat, lon) => getTerrariumTileRequests(lat, lon, 680),
-            fetchRawOsmSector: (lat, lon, sig) => downloadRawOsmChunk(lat, lon, 680, sig),
-            processLocalElevSector: async (lat, lon) => {
-              await processCachedElevationLocalOnly(lat, lon, 680, 76);
-            },
-            processLocalOsmSector: async (lat, lon) => {
-              const elev = await processCachedElevationLocalOnly(lat, lon, 680, 76);
-              const prof = classifyRegion(lat, lon, elev.meanRawElev);
-              await processCachedRawOsmChunk(lat, lon, prof);
-            },
-          },
-          onProgress,
-          signal,
-        );
-        if (signal?.aborted) return false;
+        if (ctrl.signal.aborted) return false;
 
-        const key = getLocationCacheKey(location.lat, location.lon);
+        const key = getLocationCacheKey(target.lat, target.lon);
         const existingOsm = await readCachedOsmJson(key);
         if (!existingOsm) {
-          const elev = await processCachedElevationLocalOnly(location.lat, location.lon, 680, 76);
-          const prof = classifyRegion(location.lat, location.lon, elev.meanRawElev);
-          await precacheOsmChunk(location.lat, location.lon, prof, elev);
+          const elev = await processCachedElevationLocalOnly(target.lat, target.lon, 680, 76);
+          const prof = classifyRegion(target.lat, target.lon, elev.meanRawElev);
+          await precacheOsmChunk(target.lat, target.lon, prof, elev);
         }
 
-        registerCachedPlace(location);
+        registerCachedPlace(target);
         await refreshCacheStats();
+
+        if (!ctrl.signal.aborted) {
+          // Never auto-teleport or interrupt driving! Keep in background queue until user explicitly picks Show in [i] or Phone
+          setBgDownloads((prev) =>
+            prev.map((j) =>
+              j.id === jobId
+                ? {
+                    ...j,
+                    status: 'done',
+                    acknowledged: false,
+                    progress: {
+                      downloadedBytes: j.progress?.downloadedBytes ?? est.packMb * 1024 * 1024,
+                      targetBytes: j.progress?.targetBytes ?? est.packMb * 1024 * 1024,
+                      completedItems: 1,
+                      totalItems: 1,
+                      statusText: `${target.name} ready in cache`,
+                      phase: 'done',
+                    },
+                  }
+                : j,
+            ),
+          );
+          pushAppLog('info', 'network', `Download finished (saved locally): ${target.name}`);
+        }
         return true;
-      } catch {
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Download interrupted';
+        if (!ctrl.signal.aborted) {
+          pushAppLog('error', 'network', `Download failed: ${target.name}`, msg);
+          setBgDownloads((prev) =>
+            prev.map((j) =>
+              j.id === jobId
+                ? {
+                    ...j,
+                    status: 'error',
+                    error: 'Could not finish downloading map data. Check your connection and retry.',
+                  }
+                : j,
+            ),
+          );
+        }
         return false;
+      } finally {
+        downloadAbortsRef.current.delete(jobId);
       }
     },
     [activeLayer, refreshCacheStats],
   );
+
+  const handleDownloadRegionPack = useCallback(
+    async (regionId: string, mb: number) => {
+      const regionOpt = REGION_PACK_OPTIONS.find((r) => r.id === regionId) || REGION_PACK_OPTIONS[0];
+      setSelectedRegionId(regionOpt.id);
+      setPackSizeMb(mb);
+      saveRegionSetup(regionOpt.id, mb);
+      await runPackDownload(regionOpt, mb, 'ward');
+    },
+    [runPackDownload],
+  );
+
+  const handleStartLocationPackDownload = useCallback(
+    async (
+      location: RegionPackOption,
+      mb: number,
+      scopeLevel: RegionScopeLevel = 'ward',
+    ): Promise<boolean> => {
+      return runPackDownload(location, mb, scopeLevel);
+    },
+    [runPackDownload],
+  );
+
+  const handleExportRegionBundle = useCallback(async (regionName: string, lat?: number, lon?: number) => {
+    const res = await exportCachedRegionBundleToFile(regionName, lat, lon);
+    pushAppLog('info', 'cache', `Exported ${regionName} bundle (${res.exportedChunks} chunks)`);
+    return res;
+  }, []);
+
+  const primaryBgDownload =
+    bgDownloads.find((j) => j.status === 'downloading') ?? bgDownloads[0] ?? null;
 
   return (
     <main className="relative w-full h-[100dvh] overflow-hidden bg-[#060913]">
@@ -357,17 +512,23 @@ export default function App() {
         activeVehicleId={activeVehicleId}
         quality={quality}
         audioMuted={audioMuted}
+        hornTone={vehicleControlSettings.hornTone}
+        drivingSide={vehicleControlSettings.drivingSide}
+        vehicleColor={vehicleControlSettings.perVehicleColor[activeVehicleId]}
         hornNonce={hornNonce}
         driveInputRef={driveInputRef}
         driveWakeNonce={driveWakeNonce}
         recenterCarNonce={recenterCarNonce}
-        recoverCarNonce={recoverCarNonce}
-        replaceNearbyNonce={replaceNearbyNonce}
+        craneNonce={craneNonce}
+        enterVehicleNonce={enterVehicleNonce}
+        dispatchRequest={dispatchRequest}
+        onVehicleBoarded={handleVehicleBoarded}
         onExitDriveMode={handleExitDriveMode}
         flyTo={flyTo}
         zoomCommand={zoomCommand}
         resetNonce={resetNonce}
         cacheClearNonce={cacheClearNonce}
+        refreshSpotNonce={refreshSpotNonce}
         onTelemetry={setTelemetry}
       />
 
@@ -391,16 +552,20 @@ export default function App() {
         driveCameraMode={driveCameraMode}
         onCycleDriveCamera={handleCycleDriveCamera}
         onRecenterCar={() => setRecenterCarNonce((n) => n + 1)}
-        onRecoverCar={() => setRecoverCarNonce((n) => n + 1)}
-        onReplaceNearby={() => setReplaceNearbyNonce((n) => n + 1)}
+        onCraneRelocate={() => setCraneNonce((n) => n + 1)}
+        onEnterVehicle={() => setEnterVehicleNonce((n) => n + 1)}
         onSetDriveInput={handleSetDriveInput}
+        onSetSteerAnalog={handleSetSteerAnalog}
         onResetDriveInputs={resetDriveInputs}
         onFlyTo={handleFlyTo}
         onZoomIn={handleZoomIn}
         onZoomOut={handleZoomOut}
         onResetView={handleResetView}
+        onRefreshCurrentSpot={handleRefreshCurrentSpot}
         activeVehicleId={activeVehicleId}
-        onSelectVehicle={setActiveVehicleId}
+        onRequestDispatchVehicle={handleRequestDispatchVehicle}
+        vehicleControlSettings={vehicleControlSettings}
+        onUpdateVehicleControlSettings={handleUpdateVehicleControlSettings}
         quality={quality}
         onChangeQuality={handleChangeQuality}
         audioMuted={audioMuted}
@@ -410,15 +575,16 @@ export default function App() {
         onSetPhoneOpen={handleSetPhoneOpen}
         cacheStats={cacheStats}
         onClearCache={() => void handleClearCache()}
-        regionSetupOpen={regionSetupOpen}
-        onOpenRegionSetup={() => setRegionSetupOpen(true)}
-        onDismissRegionSetup={handleDismissRegionSetup}
         selectedRegionId={selectedRegionId}
         packSizeMb={packSizeMb}
-        downloadingPack={downloadingPack}
-        packProgress={packProgress}
+        bgDownloads={bgDownloads}
+        bgDownload={primaryBgDownload}
         onDownloadRegionPack={(regionId, mb) => void handleDownloadRegionPack(regionId, mb)}
-        onDownloadLocationPack={handleDownloadLocationPack}
+        onStartLocationPackDownload={handleStartLocationPackDownload}
+        onCancelDownloadJob={handleCancelDownloadJob}
+        onAcknowledgeDownloadJob={handleAcknowledgeDownloadJob}
+        onDismissDownloadJob={handleDismissDownloadJob}
+        onExportRegionBundle={handleExportRegionBundle}
         telemetry={telemetry}
         pinnedLabel={pinnedLabel}
       />

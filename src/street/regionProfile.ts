@@ -1,6 +1,38 @@
 export type RegionClimate = 'tropical-kerala' | 'tropical' | 'arid' | 'cold' | 'temperate';
 export type ResidentialRoofStyle = 'sloped-terracotta' | 'flat' | 'steep-slate' | 'pitched-slate';
 
+export type CountryVehicleZone =
+  | 'india'
+  | 'uk'
+  | 'usa'
+  | 'japan'
+  | 'uae'
+  | 'thailand'
+  | 'europe'
+  | 'global';
+
+export const COUNTRY_ZONE_LABELS: Record<CountryVehicleZone, string> = {
+  india: 'India',
+  uk: 'United Kingdom',
+  usa: 'United States',
+  japan: 'Japan',
+  uae: 'UAE & Gulf',
+  thailand: 'Thailand',
+  europe: 'Europe',
+  global: 'Global',
+};
+
+export function classifyCountryZone(lat: number, lon: number): CountryVehicleZone {
+  if (lat >= 6 && lat <= 36.5 && lon >= 68 && lon <= 97.5) return 'india';
+  if (lat >= 49.5 && lat <= 61 && lon >= -8.5 && lon <= 2.2) return 'uk';
+  if (lat >= 24 && lat <= 49.5 && lon >= -126 && lon <= -66) return 'usa';
+  if (lat >= 24 && lat <= 46 && lon >= 127 && lon <= 147) return 'japan';
+  if (lat >= 21 && lat <= 27 && lon >= 51 && lon <= 57) return 'uae';
+  if (lat >= 5.5 && lat <= 20.5 && lon >= 97.5 && lon <= 106) return 'thailand';
+  if (lat >= 36 && lat <= 71 && lon >= -10 && lon <= 32) return 'europe';
+  return 'global';
+}
+
 export interface RegionProfile {
   climate: RegionClimate;
   label: string;

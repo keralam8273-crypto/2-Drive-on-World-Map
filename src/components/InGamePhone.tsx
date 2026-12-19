@@ -1,20 +1,35 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowLeft,
+  Camera,
   Car,
   CheckCircle2,
+  ChevronLeft,
   Compass,
+  Copy,
   Crosshair,
   Download,
+  FileDown,
+  FileText,
   Gauge,
+  Globe2,
+  Info,
+  Layers,
   LocateFixed,
   MapPin,
+  MessageSquare,
   Minus,
   Navigation,
+  Palette,
+  PhoneCall,
   Plus,
+  RefreshCw,
   RotateCcw,
   Route,
   Search,
   Settings,
+  Sliders,
   Smartphone,
   Trash2,
   Volume2,
@@ -23,25 +38,89 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { LANDMARK_PRESETS, OsmLayerConfig, resolveTileUrl } from '../globe/osmLayers';
+import type { BackgroundDownloadJob } from '../App';
+import { LANDMARK_PRESETS, OSM_LAYERS, OsmLayerConfig, resolveTileUrl } from '../globe/osmLayers';
 import { formatCoord, latDegToMercatorY } from '../globe/projection';
+import {
+  AppLogEntry,
+  clearAppLogs,
+  getAppErrorCount,
+  getAppLogs,
+  subscribeAppLogs,
+} from '../street/appLog';
 import {
   CachedPlaceRecord,
   CacheStats,
   getAvailableCachedPlaces,
   getLocationCacheKey,
-  PackDownloadProgress,
   readCachedTileBlob,
   RegionPackOption,
 } from '../street/offlineCache';
+import {
+  estimateRegionDownload,
+  GLOBAL_REGION_HIERARCHY,
+  RegionScopeLevel,
+  searchAdminSubdivisions,
+  SubdivisionSearchResult,
+} from '../street/regionHierarchy';
+import { COUNTRY_ZONE_LABELS } from '../street/regionProfile';
 import { GraphicsQuality } from '../street/streetWorldBuilder';
-import { VEHICLE_LIST, VehicleId } from '../street/vehicles/vehicleRegistry';
+import { VehicleDispatchSnapshot } from '../street/vehicleDispatch';
+import {
+  DrivingSide,
+  getSteeringModeForVehicle,
+  getVehiclesForLocation,
+  getVehicleSpec,
+  getWheelStyleForVehicle,
+  HeliControlMode,
+  HornToneProfile,
+  SteeringControlMode,
+  SteeringSide,
+  SteeringWheelStyle,
+  VehicleControlSettings,
+  VehicleId,
+} from '../street/vehicles/vehicleRegistry';
+import type { DriveCameraMode } from './GlobeCanvas';
+
+export type PhoneAppId =
+  | 'home'
+  | 'drive'
+  | 'vehicles'
+  | 'whereami'
+  | 'gps'
+  | 'downloads'
+  | 'mapstyle'
+  | 'settings'
+  | 'about';
 
 interface InGamePhoneProps {
   onClose: () => void;
+  initialApp?: PhoneAppId;
   activeLayer: OsmLayerConfig;
+  onSelectLayer: (layer: OsmLayerConfig) => void;
+  showGraticule: boolean;
+  onToggleGraticule: () => void;
+  showAtmosphere: boolean;
+  onToggleAtmosphere: () => void;
+  solarLighting: boolean;
+  onToggleSolarLighting: () => void;
+  autoSpin: boolean;
+  onToggleAutoSpin: () => void;
+  driveMode: boolean;
+  onToggleDriveMode: () => void;
+  driveCameraMode: DriveCameraMode;
+  onCycleDriveCamera: () => void;
+  followCar: boolean;
+  onToggleFollowCar: () => void;
+  onRecenterCar: () => void;
+  onCraneRelocate: () => void;
+  onHorn: () => void;
+  onEnterVehicle: () => void;
   activeVehicleId: VehicleId;
-  onSelectVehicle: (id: VehicleId) => void;
+  onRequestDispatchVehicle: (id: VehicleId) => void;
+  dispatchState: VehicleDispatchSnapshot;
+  vehicleControlSettings: VehicleControlSettings;
+  onUpdateVehicleControlSettings: (next: VehicleControlSettings) => void;
   onJumpToLocation: (
     lat: number,
     lon: number,
@@ -50,12 +129,16 @@ interface InGamePhoneProps {
     label: string,
     localLabel?: string,
   ) => void;
-  onDownloadLocationPack: (
+  bgDownloads: BackgroundDownloadJob[];
+  onStartLocationPackDownload: (
     location: RegionPackOption,
     packMb: number,
-    onProgress: (prog: PackDownloadProgress) => void,
-    signal?: AbortSignal,
+    scopeLevel?: RegionScopeLevel,
   ) => Promise<boolean>;
+  onCancelDownloadJob: (jobId?: string) => void;
+  onAcknowledgeDownloadJob: (jobId: string) => void;
+  onDismissDownloadJob: (jobId?: string) => void;
+  onExportRegionBundle: (regionName: string, lat?: number, lon?: number) => Promise<{ exportedChunks: number; bytes: number }>;
   quality: GraphicsQuality;
   onChangeQuality: (q: GraphicsQuality) => void;
   audioMuted: boolean;
@@ -63,8 +146,8 @@ interface InGamePhoneProps {
   forceOffline: boolean;
   onToggleForceOffline: () => void;
   cacheStats: CacheStats | null;
-  onOpenRegionSetup: () => void;
   onClearCache: () => void;
+  onRefreshCurrentSpot: () => void;
   onResetView: () => void;
   currentLat: number;
   currentLon: number;
@@ -74,9 +157,8 @@ interface InGamePhoneProps {
   currentLocalityName: string | null;
   currentRegionLabel: string | null;
   isCurrentStreetLoaded: boolean;
+  viewMode: 'orbital' | 'street';
 }
-
-type PhoneTab = 'whereami' | 'garage' | 'gps' | 'settings';
 
 interface SearchSuggestion {
   id: string;
@@ -95,6 +177,34 @@ interface NominatimSuggestion {
   lat: string;
   lon: string;
 }
+
+const PAINT_SWATCHES = [
+  { label: 'Default', hex: '' },
+  { label: 'Crimson', hex: '#dc2626' },
+  { label: 'Ocean', hex: '#0284c7' },
+  { label: 'Emerald', hex: '#059669' },
+  { label: 'Gold', hex: '#eab308' },
+  { label: 'Obsidian', hex: '#1e293b' },
+  { label: 'Pearl', hex: '#f1f5f9' },
+  { label: 'Sunset', hex: '#f97316' },
+];
+
+const STEERING_MODE_OPTIONS: { id: SteeringControlMode; label: string }[] = [
+  { id: 'wheel', label: 'Wheel' },
+  { id: 'buttons', label: 'Buttons' },
+  { id: 'slider', label: 'Slider' },
+  { id: 'tilt', label: 'Phone Tilt' },
+  { id: 'joystick', label: 'Joystick' },
+];
+
+const WHEEL_STYLE_OPTIONS: { id: SteeringWheelStyle; label: string }[] = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'classic', label: 'Classic' },
+  { id: 'sport', label: 'Sport' },
+  { id: 'bus', label: 'Bus / 4-Spoke' },
+  { id: 'handlebar', label: 'Handlebar' },
+  { id: 'yoke', label: 'Yoke' },
+];
 
 function parseCoordinatePair(raw: string): { lat: number; lon: number } | null {
   const parts = raw
@@ -159,7 +269,6 @@ function LivePhoneMap({
   const cachedPlacesRef = useRef(cachedPlaces);
   cachedPlacesRef.current = cachedPlaces;
 
-  // Reset tile cache when base map style changes
   useEffect(() => {
     tileCacheRef.current.clear();
   }, [activeLayer.id]);
@@ -245,7 +354,6 @@ function LivePhoneMap({
         return;
       }
 
-      // Smoothly interpolate live vehicle position & heading
       const target = playerRef.current;
       const cur = smoothPlayerRef.current;
       const lerpAlpha = 1 - Math.exp(-12 * dt);
@@ -268,7 +376,6 @@ function LivePhoneMap({
       ctx.save();
       ctx.scale(dpr, dpr);
 
-      // Clean dark cartographic grid background (never a plain blue placeholder box)
       ctx.fillStyle = '#0e1726';
       ctx.fillRect(0, 0, cssW, cssH);
 
@@ -280,7 +387,6 @@ function LivePhoneMap({
       const minTy = Math.floor(minWorldY / tilePx);
       const maxTy = Math.floor((centerWorldY + cssH * 0.5) / tilePx);
 
-      // Subtle reference grid underneath uncached tiles
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
       ctx.lineWidth = 1;
       for (let tx = minTx; tx <= maxTx + 1; tx++) {
@@ -311,7 +417,6 @@ function LivePhoneMap({
         }
       }
 
-      // Subtle dark vignette for crisp HUD contrast over bright cartography
       const vignette = ctx.createRadialGradient(
         cssW * 0.5,
         cssH * 0.5,
@@ -325,7 +430,6 @@ function LivePhoneMap({
       ctx.fillStyle = vignette;
       ctx.fillRect(0, 0, cssW, cssH);
 
-      // Nearby cached place pins
       for (const place of cachedPlacesRef.current) {
         const px = ((place.lon + 180) / 360) * n * tilePx - minWorldX;
         const py = latDegToMercatorY(place.lat) * n * tilePx - minWorldY;
@@ -338,28 +442,17 @@ function LivePhoneMap({
         ctx.lineWidth = 1.5;
         ctx.strokeStyle = '#090e1a';
         ctx.stroke();
-
-        ctx.font = '600 10px "Plus Jakarta Sans", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillStyle = 'rgba(9, 14, 26, 0.85)';
-        const tw = ctx.measureText(place.name).width;
-        ctx.fillRect(px - tw * 0.5 - 4, py - 19, tw + 8, 13);
-        ctx.fillStyle = '#fde68a';
-        ctx.fillText(place.name, px, py - 9.5);
       }
 
-      // Live Player Marker & Direction Arrow
       const playerPx = ((cur.lon + 180) / 360) * n * tilePx - minWorldX;
       const playerPy = latDegToMercatorY(cur.lat) * n * tilePx - minWorldY;
       const headingRad = (cur.heading * Math.PI) / 180;
 
-      // Accuracy & position halo
       ctx.beginPath();
       ctx.arc(playerPx, playerPy, 15, 0, Math.PI * 2);
       ctx.fillStyle = 'rgba(56, 189, 248, 0.22)';
       ctx.fill();
 
-      // Forward direction cone
       ctx.save();
       ctx.translate(playerPx, playerPy);
       ctx.rotate(headingRad);
@@ -375,7 +468,6 @@ function LivePhoneMap({
       ctx.fillStyle = coneGrad;
       ctx.fill();
 
-      // Crisp directional navigation arrow
       ctx.beginPath();
       ctx.moveTo(0, -11);
       ctx.lineTo(8.5, 8);
@@ -405,7 +497,7 @@ function LivePhoneMap({
     <div className="relative rounded-2xl border border-white/15 bg-[#0e1726] overflow-hidden shadow-inner">
       <canvas
         ref={canvasRef}
-        className="block w-full h-[210px] touch-none cursor-grab active:cursor-grabbing"
+        className="block w-full h-[200px] touch-none cursor-grab active:cursor-grabbing"
         onPointerDown={(e) => {
           e.currentTarget.setPointerCapture(e.pointerId);
           dragRef.current = { active: true, lastX: e.clientX, lastY: e.clientY };
@@ -436,14 +528,12 @@ function LivePhoneMap({
         }}
       />
 
-      {/* Top-Left Live Follow Status + North Compass Indicator */}
       <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-1.5">
         <span className="rounded-lg border border-white/15 bg-[#060913]/88 px-2 py-1 text-[10px] font-semibold text-slate-200">
           Z{mapZoom} · N↑
         </span>
       </div>
 
-      {/* Top-Right Zoom Controls */}
       <div className="absolute top-2 right-2 flex flex-col rounded-lg border border-white/15 bg-[#060913]/88 overflow-hidden shadow">
         <button
           type="button"
@@ -464,7 +554,6 @@ function LivePhoneMap({
         </button>
       </div>
 
-      {/* Bottom-Right Center on Me Button */}
       <button
         type="button"
         onClick={handleCenterOnMe}
@@ -483,11 +572,39 @@ function LivePhoneMap({
 
 export default function InGamePhone({
   onClose,
+  initialApp = 'home',
   activeLayer,
+  onSelectLayer,
+  showGraticule,
+  onToggleGraticule,
+  showAtmosphere,
+  onToggleAtmosphere,
+  solarLighting,
+  onToggleSolarLighting,
+  autoSpin,
+  onToggleAutoSpin,
+  driveMode,
+  onToggleDriveMode,
+  driveCameraMode,
+  onCycleDriveCamera,
+  followCar,
+  onToggleFollowCar,
+  onRecenterCar,
+  onCraneRelocate,
+  onHorn,
+  onEnterVehicle,
   activeVehicleId,
-  onSelectVehicle,
+  onRequestDispatchVehicle,
+  dispatchState,
+  vehicleControlSettings,
+  onUpdateVehicleControlSettings,
   onJumpToLocation,
-  onDownloadLocationPack,
+  bgDownloads,
+  onStartLocationPackDownload,
+  onCancelDownloadJob,
+  onAcknowledgeDownloadJob,
+  onDismissDownloadJob,
+  onExportRegionBundle,
   quality,
   onChangeQuality,
   audioMuted,
@@ -495,8 +612,8 @@ export default function InGamePhone({
   forceOffline,
   onToggleForceOffline,
   cacheStats,
-  onOpenRegionSetup,
   onClearCache,
+  onRefreshCurrentSpot,
   onResetView,
   currentLat,
   currentLon,
@@ -506,29 +623,152 @@ export default function InGamePhone({
   currentLocalityName,
   currentRegionLabel,
   isCurrentStreetLoaded,
+  viewMode,
 }: InGamePhoneProps) {
-  const [tab, setTab] = useState<PhoneTab>('whereami');
+  const [activeApp, setActiveApp] = useState<PhoneAppId>(initialApp);
   const [cacheJustCleared, setCacheJustCleared] = useState(false);
+  const [spotRefreshedFeedback, setSpotRefreshedFeedback] = useState(false);
+  const [logOpen, setLogOpen] = useState(false);
+  const [logCopied, setLogCopied] = useState(false);
+  const [logs, setLogs] = useState<AppLogEntry[]>(() => getAppLogs());
+  const [errorCount, setErrorCount] = useState<number>(() => getAppErrorCount());
+  const [dispatchSms, setDispatchSms] = useState<{
+    vehicleId: VehicleId;
+    vehicleName: string;
+    area: string;
+    road: string;
+  } | null>(null);
 
-  // GPS state: cached-only list, live search suggestions, and download-before-open flow
+  // GPS Places search state
   const [cachedPlaces, setCachedPlaces] = useState<CachedPlaceRecord[]>([]);
   const [cachedKeys, setCachedKeys] = useState<Set<string>>(() => new Set());
   const [loadingCachedList, setLoadingCachedList] = useState(false);
-
   const [searchQuery, setSearchQuery] = useState('');
   const [remoteSuggestions, setRemoteSuggestions] = useState<SearchSuggestion[]>([]);
   const [searchingRemote, setSearchingRemote] = useState(false);
 
-  const [pendingDownload, setPendingDownload] = useState<SearchSuggestion | null>(null);
-  const [downloadPackMb, setDownloadPackMb] = useState<number>(4);
-  const [downloadingPlace, setDownloadingPlace] = useState(false);
-  const [downloadProgress, setDownloadProgress] = useState<PackDownloadProgress | null>(null);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
-  const downloadAbortRef = useRef<AbortController | null>(null);
+  // Hierarchical Downloads App state
+  const [selCountryId, setSelCountryId] = useState<string>(GLOBAL_REGION_HIERARCHY[0].id);
+  const [selStateId, setSelStateId] = useState<string>(GLOBAL_REGION_HIERARCHY[0].states[0].id);
+  const [selDistrictId, setSelDistrictId] = useState<string>(
+    GLOBAL_REGION_HIERARCHY[0].states[0].districts[0].id,
+  );
+  const [selWardId, setSelWardId] = useState<string>(
+    GLOBAL_REGION_HIERARCHY[0].states[0].districts[0].wards[0].id,
+  );
+  const [dlScope, setDlScope] = useState<RegionScopeLevel>('ward');
+  const [dlCustomQuery, setDlCustomQuery] = useState('');
+  const [dlCustomResults, setDlCustomResults] = useState<SubdivisionSearchResult[]>([]);
+  const [dlSearching, setDlSearching] = useState(false);
+  const [dlCustomTarget, setDlCustomTarget] = useState<SubdivisionSearchResult | null>(null);
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
 
-  const cachedMbText = cacheStats
-    ? `${(cacheStats.totalBytes / (1024 * 1024)).toFixed(1)} MB`
-    : '0.0 MB';
+  useEffect(() => {
+    return subscribeAppLogs(() => {
+      setLogs(getAppLogs());
+      setErrorCount(getAppErrorCount());
+    });
+  }, []);
+
+  const regionalFleet = useMemo(() => getVehiclesForLocation(currentLat, currentLon), [currentLat, currentLon]);
+  const cachedMbText = cacheStats ? `${(cacheStats.totalBytes / (1024 * 1024)).toFixed(1)} MB` : '0.0 MB';
+  const activeJobsCount = bgDownloads.filter((j) => j.status === 'downloading').length;
+
+  const selCountry = useMemo(
+    () => GLOBAL_REGION_HIERARCHY.find((c) => c.id === selCountryId) || GLOBAL_REGION_HIERARCHY[0],
+    [selCountryId],
+  );
+  const selState = useMemo(
+    () => selCountry.states.find((s) => s.id === selStateId) || selCountry.states[0],
+    [selCountry, selStateId],
+  );
+  const selDistrict = useMemo(
+    () => selState?.districts.find((d) => d.id === selDistrictId) || selState?.districts[0],
+    [selState, selDistrictId],
+  );
+  const selWard = useMemo(
+    () => selDistrict?.wards.find((w) => w.id === selWardId) || selDistrict?.wards[0],
+    [selDistrict, selWardId],
+  );
+
+  const selectedDownloadTarget = useMemo(() => {
+    if (dlCustomTarget) {
+      return {
+        opt: {
+          id: dlCustomTarget.id,
+          country: selCountry.name,
+          name: dlCustomTarget.name,
+          lat: dlCustomTarget.lat,
+          lon: dlCustomTarget.lon,
+          altitudeRatio: 0.000048,
+        } satisfies RegionPackOption,
+        scope: dlCustomTarget.scopeLevel,
+        estimate: estimateRegionDownload(dlCustomTarget.scopeLevel, 6),
+      };
+    }
+
+    if (dlScope === 'country') {
+      return {
+        opt: {
+          id: selCountry.id,
+          country: selCountry.name,
+          name: `${selCountry.name} (Country Pack)`,
+          lat: selCountry.lat,
+          lon: selCountry.lon,
+          altitudeRatio: 0.00005,
+        } satisfies RegionPackOption,
+        scope: 'country' as RegionScopeLevel,
+        estimate: estimateRegionDownload('country', selCountry.defaultPackMb),
+      };
+    }
+    if (dlScope === 'state' && selState) {
+      return {
+        opt: {
+          id: selState.id,
+          country: selCountry.name,
+          name: `${selState.name} (State Pack)`,
+          lat: selState.lat,
+          lon: selState.lon,
+          altitudeRatio: 0.000048,
+        } satisfies RegionPackOption,
+        scope: 'state' as RegionScopeLevel,
+        estimate: estimateRegionDownload('state', 10),
+      };
+    }
+    if (dlScope === 'district' && selDistrict) {
+      return {
+        opt: {
+          id: selDistrict.id,
+          country: selCountry.name,
+          name: `${selDistrict.name} (District)`,
+          lat: selDistrict.lat,
+          lon: selDistrict.lon,
+          altitudeRatio: 0.000048,
+        } satisfies RegionPackOption,
+        scope: 'district' as RegionScopeLevel,
+        estimate: estimateRegionDownload('district', 6),
+      };
+    }
+    const wardNode = selWard ?? {
+      id: selCountry.id,
+      name: selCountry.name,
+      lat: selCountry.lat,
+      lon: selCountry.lon,
+    };
+    return {
+      opt: {
+        id: wardNode.id,
+        country: selCountry.name,
+        name: wardNode.name,
+        localLabel: 'localLabel' in wardNode ? wardNode.localLabel : undefined,
+        lat: wardNode.lat,
+        lon: wardNode.lon,
+        altitudeRatio: 0.000048,
+      } satisfies RegionPackOption,
+      scope: 'ward' as RegionScopeLevel,
+      estimate: estimateRegionDownload('ward', 4),
+    };
+  }, [dlCustomTarget, dlScope, selCountry, selDistrict, selState, selWard]);
 
   const isPlaceCached = useCallback(
     (lat: number, lon: number, keys: Set<string> = cachedKeys): boolean => {
@@ -558,21 +798,15 @@ export default function InGamePhone({
   }, [currentLat, currentLon, currentRegionLabel, isCurrentStreetLoaded]);
 
   useEffect(() => {
-    if (tab === 'gps' || tab === 'whereami') {
+    if (activeApp === 'gps' || activeApp === 'whereami' || activeApp === 'downloads') {
       void refreshCachedPlaces();
     }
-  }, [tab, cacheStats, refreshCachedPlaces]);
+  }, [activeApp, cacheStats, bgDownloads, refreshCachedPlaces]);
 
-  useEffect(() => {
-    return () => {
-      downloadAbortRef.current?.abort();
-    };
-  }, []);
-
-  // Debounced OSM Nominatim live suggestions when typing a place name
+  // Nominatim search for GPS app
   useEffect(() => {
     const q = searchQuery.trim();
-    if (tab !== 'gps' || q.length < 2 || parseCoordinatePair(q) || forceOffline || !navigator.onLine) {
+    if (activeApp !== 'gps' || q.length < 2 || parseCoordinatePair(q) || forceOffline || !navigator.onLine) {
       setRemoteSuggestions([]);
       setSearchingRemote(false);
       return;
@@ -613,13 +847,9 @@ export default function InGamePhone({
         }
         setRemoteSuggestions(mapped);
       } catch {
-        if (!ctrl.signal.aborted) {
-          setRemoteSuggestions([]);
-        }
+        if (!ctrl.signal.aborted) setRemoteSuggestions([]);
       } finally {
-        if (!ctrl.signal.aborted) {
-          setSearchingRemote(false);
-        }
+        if (!ctrl.signal.aborted) setSearchingRemote(false);
       }
     }, 300);
 
@@ -627,12 +857,37 @@ export default function InGamePhone({
       ctrl.abort();
       window.clearTimeout(timer);
     };
-  }, [searchQuery, tab, forceOffline, isPlaceCached]);
+  }, [searchQuery, activeApp, forceOffline, isPlaceCached]);
+
+  // Nominatim search for Downloads subdivision filter
+  useEffect(() => {
+    const q = dlCustomQuery.trim();
+    if (activeApp !== 'downloads' || q.length < 2 || forceOffline || !navigator.onLine) {
+      setDlCustomResults([]);
+      setDlSearching(false);
+      return;
+    }
+    setDlSearching(true);
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await searchAdminSubdivisions(q, selCountry.code);
+        if (!cancelled) setDlCustomResults(res);
+      } catch {
+        if (!cancelled) setDlCustomResults([]);
+      } finally {
+        if (!cancelled) setDlSearching(false);
+      }
+    }, 340);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [dlCustomQuery, activeApp, selCountry.code, forceOffline]);
 
   const combinedSuggestions = useMemo<SearchSuggestion[]>(() => {
     const q = searchQuery.trim();
     if (!q) return [];
-
     const list: SearchSuggestion[] = [];
     const seen = new Set<string>();
     const addUnique = (entry: SearchSuggestion) => {
@@ -715,119 +970,701 @@ export default function InGamePhone({
     onClose();
   };
 
-  const handleSelectSuggestion = (place: SearchSuggestion) => {
-    if (isPlaceCached(place.lat, place.lon)) {
-      jumpImmediately(place);
-      return;
-    }
-    setDownloadError(null);
-    setDownloadProgress(null);
-    setPendingDownload(place);
-  };
-
-  const handleStartLocationDownload = async () => {
-    if (!pendingDownload || downloadingPlace) return;
-    if (forceOffline || !navigator.onLine) {
-      setDownloadError('You are currently offline. Switch to Online OSM and connect to download this location first.');
-      return;
-    }
-
-    downloadAbortRef.current?.abort();
-    const ctrl = new AbortController();
-    downloadAbortRef.current = ctrl;
-    setDownloadingPlace(true);
-    setDownloadError(null);
-
-    const targetPlace = pendingDownload;
-    const regionOpt: RegionPackOption = {
-      id: targetPlace.id,
-      country: targetPlace.country,
-      name: targetPlace.name,
-      localLabel: targetPlace.localLabel,
-      lat: targetPlace.lat,
-      lon: targetPlace.lon,
-      altitudeRatio: targetPlace.altitudeRatio,
-    };
-
-    const ok = await onDownloadLocationPack(
-      regionOpt,
-      downloadPackMb,
-      (prog) => {
-        if (!ctrl.signal.aborted) {
-          setDownloadProgress(prog);
-        }
-      },
-      ctrl.signal,
-    );
-
-    if (ctrl.signal.aborted) {
-      setDownloadingPlace(false);
-      return;
-    }
-
-    setDownloadingPlace(false);
-    if (ok) {
-      await refreshCachedPlaces();
-      setPendingDownload(null);
-      setSearchQuery('');
-      setRemoteSuggestions([]);
-      jumpImmediately(targetPlace);
-    } else {
-      setDownloadError('Could not finish downloading map data. Please check your connection and try again.');
-    }
-  };
-
-  const handleCancelDownloadPrompt = () => {
-    downloadAbortRef.current?.abort();
-    setDownloadingPlace(false);
-    setDownloadProgress(null);
-    setDownloadError(null);
-    setPendingDownload(null);
-  };
-
   const areaDisplay = currentLocalityName || currentRegionLabel || 'Open Area';
   const roadDisplay = currentRoadName || 'Open Ground / Off-Road';
   const compassText = `${formatCompassDir(carHeadingDeg)} · ${Math.round(carHeadingDeg)}°`;
+  const activeSpec = getVehicleSpec(activeVehicleId);
+  const currentSteeringMode = getSteeringModeForVehicle(vehicleControlSettings, activeVehicleId);
+  const currentWheelStyle = getWheelStyleForVehicle(vehicleControlSettings, activeVehicleId);
+  const currentVehicleColor = vehicleControlSettings.perVehicleColor[activeVehicleId] || '';
+
+  const launcherApps: {
+    id: PhoneAppId;
+    label: string;
+    color: string;
+    badge?: string;
+    icon: ReactNode;
+  }[] = [
+    {
+      id: 'drive',
+      label: 'Drive & Cam',
+      color: 'from-sky-500 to-blue-600',
+      icon: <Camera className="h-5 w-5 text-white" aria-hidden="true" />,
+    },
+    {
+      id: 'vehicles',
+      label: 'Vehicles',
+      color: 'from-emerald-500 to-teal-600',
+      badge: dispatchState.status === 'arrived' ? 'Ready' : undefined,
+      icon: <Car className="h-5 w-5 text-white" aria-hidden="true" />,
+    },
+    {
+      id: 'whereami',
+      label: 'Where Am I',
+      color: 'from-amber-500 to-orange-600',
+      icon: <LocateFixed className="h-5 w-5 text-white" aria-hidden="true" />,
+    },
+    {
+      id: 'gps',
+      label: 'GPS Places',
+      color: 'from-cyan-500 to-sky-600',
+      icon: <Compass className="h-5 w-5 text-white" aria-hidden="true" />,
+    },
+    {
+      id: 'downloads',
+      label: 'Downloads',
+      color: 'from-indigo-500 to-violet-600',
+      badge: activeJobsCount > 0 ? `${activeJobsCount}↑` : undefined,
+      icon: <Download className="h-5 w-5 text-white" aria-hidden="true" />,
+    },
+    {
+      id: 'mapstyle',
+      label: 'Map & Sky',
+      color: 'from-rose-500 to-pink-600',
+      icon: <Layers className="h-5 w-5 text-white" aria-hidden="true" />,
+    },
+    {
+      id: 'settings',
+      label: 'Settings',
+      color: 'from-slate-600 to-slate-800',
+      badge: errorCount > 0 ? `${errorCount}` : undefined,
+      icon: <Settings className="h-5 w-5 text-white" aria-hidden="true" />,
+    },
+    {
+      id: 'about',
+      label: 'Map Info',
+      color: 'from-teal-600 to-cyan-700',
+      icon: <Info className="h-5 w-5 text-white" aria-hidden="true" />,
+    },
+  ];
+
+  const appTitleMap: Record<PhoneAppId, string> = {
+    home: 'TerraPhone',
+    drive: 'Drive & Camera',
+    vehicles: 'Vehicles & Controls',
+    whereami: 'Where Am I',
+    gps: 'GPS Places',
+    downloads: 'Region Downloads',
+    mapstyle: 'Map & Sky',
+    settings: 'Settings & Logs',
+    about: 'Map Attribution',
+  };
 
   return (
     <div className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center sm:justify-end bg-black/45 safe-hud-insets">
       <div
         role="dialog"
         aria-label="In-Game Smartphone Menu"
-        className="w-full max-w-[360px] h-[min(590px,calc(100dvh-1.5rem))] rounded-[28px] border-2 border-slate-700/90 bg-[#090e1a] shadow-2xl flex flex-col overflow-hidden text-slate-100"
+        className="w-full max-w-[372px] h-[min(620px,calc(100dvh-1.5rem))] rounded-[30px] border-2 border-slate-700/90 bg-[#090e1a] shadow-2xl flex flex-col overflow-hidden text-slate-100"
       >
-        {/* Top Phone Speaker Notch & Status Header */}
+        {/* Top Phone Header Bar */}
         <div className="px-4 pt-3 pb-2.5 border-b border-white/10 bg-[#060913] flex items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <Smartphone className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
-            <span className="text-xs font-semibold tracking-wide text-slate-100 truncate">
-              TerraPhone
-            </span>
-          </div>
-          <div className="h-1.5 w-14 rounded-full bg-slate-800 shrink-0" aria-hidden="true" />
+          {activeApp !== 'home' ? (
+            <button
+              type="button"
+              onClick={() => setActiveApp('home')}
+              aria-label="Back to Phone Home"
+              className="h-8 px-2.5 rounded-lg bg-white/8 hover:bg-white/15 flex items-center gap-1 text-xs font-semibold text-sky-300"
+            >
+              <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+              <span>Home</span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-2 min-w-0">
+              <Smartphone className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
+              <span className="text-xs font-semibold tracking-wide text-slate-100 truncate">
+                TerraPhone
+              </span>
+            </div>
+          )}
+
+          <span className="text-xs font-semibold text-slate-200 truncate">
+            {activeApp === 'home' ? areaDisplay : appTitleMap[activeApp]}
+          </span>
+
           <button
             type="button"
             onClick={onClose}
             aria-label="Close smartphone menu"
-            className="h-7 w-7 rounded-lg bg-white/8 hover:bg-white/15 flex items-center justify-center text-slate-300 hover:text-white transition-colors"
+            className="h-8 w-8 rounded-lg bg-white/8 hover:bg-white/15 flex items-center justify-center text-slate-300 hover:text-white transition-colors shrink-0"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 
         {/* App Body */}
-        <div className="flex-1 overflow-y-auto thin-scroll p-3.5 space-y-2.5">
-          {tab === 'whereami' && (
+        <div className="flex-1 overflow-y-auto thin-scroll p-3.5 space-y-3">
+          {/* HOME APP LAUNCHER */}
+          {activeApp === 'home' && (
             <>
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Where Am I · Live Map
-                </h2>
-                <span className="text-[11px] font-mono-tabular text-sky-300">
-                  {compassText}
-                </span>
+              <div className="rounded-2xl border border-white/10 bg-gradient-to-br from-[#0e192f] to-[#081020] p-3.5 space-y-2">
+                <div className="flex items-center justify-between text-[11px] text-slate-400">
+                  <span className="truncate">{areaDisplay}</span>
+                  <span className="font-mono-tabular text-sky-300 shrink-0">{carSpeedKmh} km/h</span>
+                </div>
+                <div className="text-xs font-semibold text-white truncate">
+                  {activeSpec.name} · {roadDisplay}
+                </div>
+                <div className="flex items-center justify-between text-[10px] font-mono-tabular text-slate-400">
+                  <span>
+                    {formatCoord(currentLat, 'N', 'S')}, {formatCoord(currentLon, 'E', 'W')}
+                  </span>
+                  <span>{compassText}</span>
+                </div>
               </div>
 
+              {/* Quick Arrive Alert inside Home */}
+              {dispatchState.status === 'arrived' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onEnterVehicle();
+                    onClose();
+                  }}
+                  className="w-full h-11 rounded-2xl bg-emerald-500 text-xs font-bold text-slate-950 hover:bg-emerald-400 flex items-center justify-center gap-2 shadow-lg"
+                >
+                  <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                  <span>Switch to {dispatchState.vehicleName}</span>
+                </button>
+              )}
+
+              {/* App Grid */}
+              <div className="grid grid-cols-3 gap-2.5 pt-1">
+                {launcherApps.map((app) => (
+                  <button
+                    key={app.id}
+                    type="button"
+                    onClick={() => setActiveApp(app.id)}
+                    className="relative flex flex-col items-center gap-1.5 rounded-2xl border border-white/8 bg-[#0d1527]/75 hover:bg-[#13203b] hover:border-sky-400/45 py-3 px-1.5 transition-colors"
+                  >
+                    <div
+                      className={`h-11 w-11 rounded-2xl bg-gradient-to-br ${app.color} flex items-center justify-center shadow-lg`}
+                    >
+                      {app.icon}
+                    </div>
+                    <span className="text-[11px] font-medium text-slate-200 truncate w-full text-center">
+                      {app.label}
+                    </span>
+                    {app.badge && (
+                      <span className="absolute top-1.5 right-1.5 rounded-full bg-amber-400 px-1.5 py-0.5 text-[9px] font-bold text-slate-950 leading-none">
+                        {app.badge}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+
+          {/* DRIVE & CAMERA APP */}
+          {activeApp === 'drive' && (
+            <div className="space-y-3">
+              {viewMode === 'street' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleDriveMode();
+                      onClose();
+                    }}
+                    className={`w-full h-11 rounded-xl border text-xs font-semibold flex items-center justify-center gap-2 ${
+                      driveMode
+                        ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+                        : 'border-emerald-400/60 bg-emerald-500 text-slate-950'
+                    }`}
+                  >
+                    <Car className="h-4 w-4" aria-hidden="true" />
+                    <span>{driveMode ? 'Exit Drive Mode' : 'Start Driving Here'}</span>
+                  </button>
+
+                  <div className="rounded-xl border border-white/10 bg-[#0d1527] p-3 space-y-2.5">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      360° Free-Look Camera
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(['chase', 'wide', 'hood'] as DriveCameraMode[]).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => {
+                            if (driveCameraMode !== mode) onCycleDriveCamera();
+                          }}
+                          className={`h-9 rounded-lg border text-xs font-semibold capitalize ${
+                            driveCameraMode === mode
+                              ? 'border-sky-400 bg-sky-500/25 text-white'
+                              : 'border-white/10 bg-[#060913] text-slate-300'
+                          }`}
+                        >
+                          {mode}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onCycleDriveCamera}
+                      className="w-full h-9 rounded-lg border border-white/15 bg-[#060913] text-xs font-medium text-sky-200 hover:bg-white/5"
+                    >
+                      Cycle Camera ({driveCameraMode})
+                    </button>
+
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={onToggleFollowCar}
+                        className={`h-9 rounded-lg border text-xs font-medium ${
+                          followCar
+                            ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
+                            : 'border-white/10 bg-[#060913] text-slate-300'
+                        }`}
+                      >
+                        {followCar ? 'Follow: On' : 'Follow: Free'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onRecenterCar();
+                          onClose();
+                        }}
+                        className="h-9 rounded-lg border border-white/15 bg-[#060913] text-xs font-medium text-slate-200 hover:bg-white/10"
+                      >
+                        Recenter View
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-white/10 bg-[#0d1527] p-3 space-y-2">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Vehicle Actions
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onCraneRelocate();
+                          onClose();
+                        }}
+                        className="h-10 rounded-lg border border-emerald-400/50 bg-emerald-500/15 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25"
+                      >
+                        Crane Lift to Road
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onHorn}
+                        className="h-10 rounded-lg border border-sky-400/45 bg-sky-500/15 text-xs font-semibold text-sky-200 hover:bg-sky-500/25"
+                      >
+                        Honk Horn
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="rounded-xl border border-white/10 bg-[#0d1527] p-4 text-center space-y-2">
+                  <Globe2 className="h-6 w-6 text-sky-400 mx-auto" aria-hidden="true" />
+                  <p className="text-xs font-semibold text-white">Currently in Globe View</p>
+                  <p className="text-[11px] text-slate-400">
+                    Zoom down anywhere or tap Drive to drive directly on the live map roads. Zoom out anytime to return to the globe.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleDriveMode();
+                      onClose();
+                    }}
+                    className="mt-1 h-9 px-4 rounded-lg bg-emerald-500 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+                  >
+                    Drive Here Now
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* VEHICLES & CUSTOMIZATION APP */}
+          {activeApp === 'vehicles' && (
+            <div className="space-y-3">
+              {/* Active Dispatch Status */}
+              {(dispatchSms || dispatchState.status !== 'idle') && (
+                <div className="rounded-xl border border-emerald-400/45 bg-[#0c1829] p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-emerald-300">
+                    <span className="flex items-center gap-1.5">
+                      <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{dispatchState.vehicleName || dispatchSms?.vehicleName}</span>
+                    </span>
+                    <span className="font-mono-tabular text-sky-300">
+                      {dispatchState.status === 'arrived'
+                        ? 'Ready!'
+                        : dispatchState.status !== 'idle'
+                          ? `${dispatchState.distanceMeters}m · ~${dispatchState.etaSeconds}s`
+                          : 'Dispatched'}
+                    </span>
+                  </div>
+                  {dispatchState.status === 'arrived' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onEnterVehicle();
+                        onClose();
+                      }}
+                      className="w-full h-9 rounded-lg bg-emerald-500 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+                    >
+                      Switch to {dispatchState.vehicleName} Now
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Paint Color & Controls Customization for Current Vehicle */}
+              <div className="rounded-xl border border-white/10 bg-[#0d1527] p-3 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                    <Palette className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                    <span>{activeSpec.shortName} Paint Color</span>
+                  </span>
+                  {currentVehicleColor && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextColors = { ...vehicleControlSettings.perVehicleColor };
+                        delete nextColors[activeVehicleId];
+                        onUpdateVehicleControlSettings({
+                          ...vehicleControlSettings,
+                          perVehicleColor: nextColors,
+                        });
+                      }}
+                      className="text-[10px] text-sky-300 hover:underline"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {PAINT_SWATCHES.map((sw) => {
+                    const isSelected = currentVehicleColor === sw.hex;
+                    return (
+                      <button
+                        key={sw.label}
+                        type="button"
+                        title={sw.label}
+                        onClick={() => {
+                          const nextColors = { ...vehicleControlSettings.perVehicleColor };
+                          if (!sw.hex) delete nextColors[activeVehicleId];
+                          else nextColors[activeVehicleId] = sw.hex;
+                          onUpdateVehicleControlSettings({
+                            ...vehicleControlSettings,
+                            perVehicleColor: nextColors,
+                          });
+                        }}
+                        className={`h-7 px-2 rounded-lg border text-[10px] font-medium flex items-center gap-1.5 ${
+                          isSelected
+                            ? 'border-sky-400 bg-sky-500/20 text-white'
+                            : 'border-white/10 bg-[#060913] text-slate-300'
+                        }`}
+                      >
+                        {sw.hex && (
+                          <span
+                            className="h-3 w-3 rounded-full border border-white/25 shrink-0"
+                            style={{ backgroundColor: sw.hex }}
+                          />
+                        )}
+                        <span>{sw.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="h-px bg-white/8" />
+
+                {/* Steering Control Mode (5 options) */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-slate-200 flex items-center gap-1.5">
+                      <Sliders className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                      <span>Steering Input</span>
+                    </span>
+                    <span className="text-[10px] text-slate-400">{activeSpec.shortName}</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {STEERING_MODE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() =>
+                          onUpdateVehicleControlSettings({
+                            ...vehicleControlSettings,
+                            groundSteering: opt.id,
+                            perVehicleSteering: {
+                              ...vehicleControlSettings.perVehicleSteering,
+                              [activeVehicleId]: opt.id,
+                            },
+                          })
+                        }
+                        className={`h-8 rounded-lg border text-[11px] font-medium ${
+                          currentSteeringMode === opt.id
+                            ? 'border-sky-400 bg-sky-500/25 text-white'
+                            : 'border-white/10 bg-[#060913] text-slate-300'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Steering Wheel Style, Size & Thickness */}
+                {currentSteeringMode === 'wheel' && (
+                  <div className="space-y-2.5 pt-1">
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium text-slate-300">
+                        Steering Wheel Type
+                      </div>
+                      <div className="grid grid-cols-3 gap-1">
+                        {WHEEL_STYLE_OPTIONS.map((st) => (
+                          <button
+                            key={st.id}
+                            type="button"
+                            onClick={() =>
+                              onUpdateVehicleControlSettings({
+                                ...vehicleControlSettings,
+                                perVehicleWheelStyle: {
+                                  ...vehicleControlSettings.perVehicleWheelStyle,
+                                  [activeVehicleId]: st.id,
+                                },
+                              })
+                            }
+                            className={`h-7 rounded-md border text-[10px] font-medium ${
+                              currentWheelStyle === st.id
+                                ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-200'
+                                : 'border-white/10 bg-[#060913] text-slate-400'
+                            }`}
+                          >
+                            {st.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px] text-slate-300">
+                        <span>Wheel Size</span>
+                        <span className="font-mono-tabular text-sky-300">
+                          {Math.round(vehicleControlSettings.steeringScale * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.7}
+                        max={1.65}
+                        step={0.05}
+                        value={vehicleControlSettings.steeringScale}
+                        onChange={(e) =>
+                          onUpdateVehicleControlSettings({
+                            ...vehicleControlSettings,
+                            steeringScale: Number(e.target.value),
+                          })
+                        }
+                        className="w-full accent-sky-400"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px] text-slate-300">
+                        <span>Wheel Grip Thickness</span>
+                        <span className="font-mono-tabular text-sky-300">
+                          {vehicleControlSettings.steeringRimWidth}px
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={5}
+                        max={15}
+                        step={1}
+                        value={vehicleControlSettings.steeringRimWidth}
+                        onChange={(e) =>
+                          onUpdateVehicleControlSettings({
+                            ...vehicleControlSettings,
+                            steeringRimWidth: Number(e.target.value),
+                          })
+                        }
+                        className="w-full accent-sky-400"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="h-px bg-white/8" />
+
+                {/* Steering HUD Side & Road Driving Side */}
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-medium text-slate-400">Steer Control Side</div>
+                    <div className="grid grid-cols-2 gap-1">
+                      {(['left', 'right'] as SteeringSide[]).map((side) => (
+                        <button
+                          key={side}
+                          type="button"
+                          onClick={() =>
+                            onUpdateVehicleControlSettings({
+                              ...vehicleControlSettings,
+                              steeringSide: side,
+                            })
+                          }
+                          className={`h-7 rounded-md border text-[10px] font-semibold capitalize ${
+                            vehicleControlSettings.steeringSide === side
+                              ? 'border-sky-400 bg-sky-500/20 text-white'
+                              : 'border-white/10 bg-[#060913] text-slate-400'
+                          }`}
+                        >
+                          {side}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-medium text-slate-400">Road Driving Side</div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(['auto', 'left', 'right'] as DrivingSide[]).map((ds) => (
+                        <button
+                          key={ds}
+                          type="button"
+                          onClick={() =>
+                            onUpdateVehicleControlSettings({
+                              ...vehicleControlSettings,
+                              drivingSide: ds,
+                            })
+                          }
+                          className={`h-7 rounded-md border text-[10px] font-semibold capitalize ${
+                            vehicleControlSettings.drivingSide === ds
+                              ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-200'
+                              : 'border-white/10 bg-[#060913] text-slate-400'
+                          }`}
+                        >
+                          {ds === 'auto' ? 'Auto' : ds === 'left' ? 'L' : 'R'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Horn Tone & Heli Mode */}
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-medium text-slate-400">Horn Sound</div>
+                    <div className="grid grid-cols-2 gap-1">
+                      {(['auto', 'twin', 'air', 'city'] as HornToneProfile[]).map((tone) => (
+                        <button
+                          key={tone}
+                          type="button"
+                          onClick={() =>
+                            onUpdateVehicleControlSettings({
+                              ...vehicleControlSettings,
+                              hornTone: tone,
+                            })
+                          }
+                          className={`h-7 rounded-md border text-[10px] font-medium capitalize ${
+                            vehicleControlSettings.hornTone === tone
+                              ? 'border-sky-400 bg-sky-500/20 text-white'
+                              : 'border-white/10 bg-[#060913] text-slate-400'
+                          }`}
+                        >
+                          {tone}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-medium text-slate-400">Heli Controls</div>
+                    <div className="grid grid-cols-1 gap-1">
+                      {(['dual', 'simple'] as HeliControlMode[]).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() =>
+                            onUpdateVehicleControlSettings({
+                              ...vehicleControlSettings,
+                              airControl: mode,
+                            })
+                          }
+                          className={`h-7 rounded-md border text-[10px] font-medium ${
+                            vehicleControlSettings.airControl === mode
+                              ? 'border-sky-400 bg-sky-500/20 text-white'
+                              : 'border-white/10 bg-[#060913] text-slate-400'
+                          }`}
+                        >
+                          {mode === 'dual' ? 'Full Lift' : 'Simple'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Regional Fleet Dispatch List */}
+              <div className="flex items-center justify-between text-[11px] text-slate-400 px-0.5">
+                <span>Regional Fleet ({COUNTRY_ZONE_LABELS[regionalFleet.zone]})</span>
+              </div>
+              <div className="space-y-2">
+                {regionalFleet.vehicles.map((v) => {
+                  const isCurrent = v.id === activeVehicleId;
+                  const isDispatched = dispatchState.status !== 'idle' && dispatchState.vehicleId === v.id;
+                  const topKmh = Math.round(v.maxForwardSpeed * 3.6);
+                  return (
+                    <div
+                      key={v.id}
+                      className={`rounded-xl border p-2.5 flex items-center gap-2.5 ${
+                        isDispatched
+                          ? 'border-emerald-400/75 bg-emerald-500/12'
+                          : isCurrent
+                            ? 'border-sky-400/65 bg-sky-500/12'
+                            : 'border-white/10 bg-[#0d1527]'
+                      }`}
+                    >
+                      <div
+                        className="h-9 w-9 rounded-lg shrink-0 flex items-center justify-center text-[10px] font-bold text-slate-950"
+                        style={{ backgroundColor: v.badgeColor }}
+                      >
+                        {v.shortName.slice(0, 5)}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-white truncate">{v.name}</span>
+                          <span className="text-[10px] font-mono-tabular text-slate-300 shrink-0">
+                            {v.category === 'air' ? `Fly · ${topKmh}` : `${topKmh} km/h`}
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-slate-400 truncate mt-0.5">{v.tagline}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDispatchSms({
+                            vehicleId: v.id,
+                            vehicleName: v.name,
+                            area: areaDisplay,
+                            road: roadDisplay,
+                          });
+                          onRequestDispatchVehicle(v.id);
+                        }}
+                        className={`h-8 px-2.5 rounded-lg text-[11px] font-semibold flex items-center gap-1 shrink-0 ${
+                          isDispatched
+                            ? 'bg-emerald-500 text-slate-950'
+                            : 'border border-sky-400/45 bg-sky-500/15 text-sky-200 hover:bg-sky-500/30'
+                        }`}
+                      >
+                        <PhoneCall className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span>{isDispatched ? 'En Route' : isCurrent ? 'Recall' : 'Call'}</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* WHERE AM I APP */}
+          {activeApp === 'whereami' && (
+            <div className="space-y-2.5">
               <LivePhoneMap
                 activeLayer={activeLayer}
                 playerLat={currentLat}
@@ -837,417 +1674,589 @@ export default function InGamePhone({
                 cachedPlaces={cachedPlaces}
               />
 
-              {/* Current Area, Road & Coordinates Readout */}
               <div className="rounded-xl border border-white/10 bg-[#0d1527] p-3 space-y-2.5">
                 <div className="flex items-start gap-2.5">
                   <MapPin className="h-4 w-4 text-amber-400 mt-0.5 shrink-0" aria-hidden="true" />
                   <div className="min-w-0 flex-1">
                     <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                      Current Locality / Area
+                      Current Locality
                     </div>
-                    <div className="text-xs font-semibold text-white truncate mt-0.5">
-                      {areaDisplay}
-                    </div>
+                    <div className="text-xs font-semibold text-white truncate mt-0.5">{areaDisplay}</div>
                   </div>
                 </div>
-
                 <div className="h-px bg-white/8" />
-
                 <div className="flex items-start gap-2.5">
                   <Route className="h-4 w-4 text-sky-400 mt-0.5 shrink-0" aria-hidden="true" />
                   <div className="min-w-0 flex-1">
                     <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                       Nearby Road
                     </div>
-                    <div className="text-xs font-medium text-slate-100 truncate mt-0.5">
-                      {roadDisplay}
-                    </div>
+                    <div className="text-xs font-medium text-slate-100 truncate mt-0.5">{roadDisplay}</div>
                   </div>
                 </div>
-
                 <div className="h-px bg-white/8" />
-
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                      Coordinates
-                    </div>
-                    <div className="text-xs font-mono-tabular text-emerald-300 mt-0.5">
-                      {formatCoord(currentLat, 'N', 'S')}, {formatCoord(currentLon, 'E', 'W')}
-                    </div>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                      Speed
-                    </div>
-                    <div className="text-xs font-mono-tabular text-slate-100 mt-0.5">
-                      {carSpeedKmh} km/h
-                    </div>
-                  </div>
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-mono-tabular text-emerald-300">
+                    {formatCoord(currentLat, 'N', 'S')}, {formatCoord(currentLon, 'E', 'W')}
+                  </span>
+                  <span className="font-mono-tabular text-sky-300">{compassText}</span>
                 </div>
               </div>
-            </>
+            </div>
           )}
 
-          {tab === 'garage' && (
-            <>
-              <div className="flex items-center justify-between">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Garage · Switch Vehicle
-                </h2>
-                <span className="text-[11px] text-emerald-300 font-medium">Instant Swap</span>
-              </div>
-              <div className="space-y-2">
-                {VEHICLE_LIST.map((v) => {
-                  const selected = v.id === activeVehicleId;
-                  const topKmh = Math.round(v.maxForwardSpeed * 3.6);
-                  return (
-                    <button
-                      key={v.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectVehicle(v.id);
-                      }}
-                      className={`w-full text-left rounded-xl border p-2.5 transition-colors flex items-center gap-3 ${
-                        selected
-                          ? 'border-sky-400/75 bg-sky-500/15'
-                          : 'border-white/10 bg-[#0d1527] hover:border-white/25 hover:bg-[#131d36]'
-                      }`}
-                    >
-                      <div
-                        className="h-10 w-10 rounded-lg shrink-0 flex items-center justify-center text-[11px] font-bold text-slate-950 shadow-inner"
-                        style={{ backgroundColor: v.badgeColor }}
-                      >
-                        {v.shortName.slice(0, 5)}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-white truncate">{v.name}</span>
-                          <span className="text-[10px] font-mono-tabular text-slate-300 shrink-0">
-                            {topKmh} km/h
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-slate-400 truncate mt-0.5">{v.tagline}</p>
-                      </div>
-                      {selected && (
-                        <span className="text-[10px] font-semibold uppercase tracking-wide text-sky-300 shrink-0">
-                          Active
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </>
-          )}
-
-          {tab === 'gps' && (
-            <>
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  GPS · Locations
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => setTab('whereami')}
-                  className="text-[11px] font-semibold text-sky-300 hover:text-sky-200 flex items-center gap-1"
-                >
-                  <LocateFixed className="h-3 w-3" aria-hidden="true" />
-                  <span>Where Am I</span>
-                </button>
-              </div>
-
-              {/* Compact Current Position Summary Bar */}
-              <button
-                type="button"
-                onClick={() => setTab('whereami')}
-                className="w-full text-left rounded-xl border border-sky-400/30 bg-sky-500/10 hover:bg-sky-500/15 px-3 py-2 transition-colors flex items-center justify-between gap-2"
-              >
-                <div className="min-w-0">
-                  <div className="text-[11px] font-semibold text-sky-200 truncate">
-                    {areaDisplay} · {roadDisplay}
-                  </div>
-                  <div className="text-[10px] font-mono-tabular text-slate-300 truncate">
-                    {formatCoord(currentLat, 'N', 'S')}, {formatCoord(currentLon, 'E', 'W')} · {compassText}
-                  </div>
-                </div>
-                <span className="text-[10px] font-semibold text-sky-300 shrink-0">Live Map</span>
-              </button>
-
-              {/* Search Input with Live Autocomplete Suggestions */}
+          {/* GPS PLACES APP */}
+          {activeApp === 'gps' && (
+            <div className="space-y-2.5">
               <div className="relative">
                 <Search
                   className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400"
                   aria-hidden="true"
                 />
                 <input
-                  id="phone-gps-search"
                   type="text"
-                  disabled={downloadingPlace}
                   value={searchQuery}
-                  onChange={(e) => {
-                    setSearchQuery(e.target.value);
-                    if (pendingDownload && !downloadingPlace) {
-                      setPendingDownload(null);
-                      setDownloadError(null);
-                    }
-                  }}
-                  placeholder="Search town, landmark, or Lat, Lon..."
-                  aria-label="Search places or coordinates"
-                  className="h-10 w-full rounded-xl border border-white/15 bg-[#0d1527] pl-8 pr-8 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none disabled:opacity-60"
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search place or Lat, Lon..."
+                  className="h-10 w-full rounded-xl border border-white/15 bg-[#0d1527] pl-8 pr-8 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
                 />
-                {searchQuery && !downloadingPlace && (
+                {searchQuery && (
                   <button
                     type="button"
                     onClick={() => {
                       setSearchQuery('');
                       setRemoteSuggestions([]);
                     }}
-                    aria-label="Clear location search"
-                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-200"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white"
                   >
                     <X className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
                 )}
               </div>
 
-              {/* Download-First Prompt for Unloaded / Uncached Location */}
-              {pendingDownload ? (
-                <div className="rounded-xl border border-sky-400/45 bg-[#0d1527] p-3.5 space-y-3">
-                  <div className="flex items-start gap-2.5">
-                    <Download className="h-4 w-4 text-sky-400 mt-0.5 shrink-0" aria-hidden="true" />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs font-semibold text-white truncate">
-                        {pendingDownload.localLabel
-                          ? `${pendingDownload.name} · ${pendingDownload.localLabel}`
-                          : pendingDownload.name}
-                      </div>
-                      <div className="text-[11px] text-slate-400 truncate">
-                        {pendingDownload.country} ·{' '}
-                        <span className="font-mono-tabular">
-                          {pendingDownload.lat.toFixed(4)}, {pendingDownload.lon.toFixed(4)}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <p className="text-[11px] leading-relaxed text-slate-300">
-                    This area is not cached locally yet. Download its map tiles, terrain &amp; 3D roads first so it opens cleanly without blank tiles.
-                  </p>
-
-                  {!downloadingPlace && (
-                    <div>
-                      <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1.5">
-                        <span>Area Pack Size</span>
-                        <span className="font-mono-tabular text-sky-300">Up to {downloadPackMb} MB</span>
-                      </div>
-                      <div className="grid grid-cols-3 gap-1.5">
-                        {[2, 4, 6].map((mb) => (
-                          <button
-                            key={mb}
-                            type="button"
-                            onClick={() => setDownloadPackMb(mb)}
-                            className={`h-8 rounded-lg border text-xs font-medium transition-colors ${
-                              downloadPackMb === mb
-                                ? 'border-sky-400 bg-sky-500/20 text-white'
-                                : 'border-white/10 bg-[#060913] text-slate-300 hover:border-white/25'
-                            }`}
-                          >
-                            {mb} MB
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {downloadProgress && (
-                    <div className="rounded-lg border border-white/10 bg-[#060913] p-2.5 space-y-1.5">
-                      <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-slate-400">
-                        <span>
-                          {downloadProgress.phase === 'processing'
-                            ? 'Phase 2 · Local Processing'
-                            : downloadProgress.phase === 'done'
-                              ? 'Stored Locally'
-                              : 'Phase 1 · Downloading'}
-                        </span>
-                        <span className="font-mono-tabular text-sky-300">
-                          {(downloadProgress.downloadedBytes / (1024 * 1024)).toFixed(1)} MB
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-slate-200 truncate">{downloadProgress.statusText}</div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-                        <div
-                          className={`h-full transition-all duration-150 ${
-                            downloadProgress.phase === 'processing' ? 'bg-emerald-400' : 'bg-sky-400'
-                          }`}
-                          style={{
-                            width: `${Math.min(
-                              100,
-                              Math.round(
-                                (downloadProgress.completedItems / Math.max(1, downloadProgress.totalItems)) *
-                                  100,
-                              ),
-                            )}%`,
-                          }}
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  {downloadError && (
-                    <p className="text-[11px] leading-snug text-amber-300">{downloadError}</p>
-                  )}
-
-                  <div className="flex items-center justify-between gap-2 pt-0.5">
-                    <button
-                      type="button"
-                      onClick={handleCancelDownloadPrompt}
-                      className="h-9 rounded-lg border border-white/15 bg-[#060913] px-3 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 transition-colors"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      disabled={downloadingPlace}
-                      onClick={() => void handleStartLocationDownload()}
-                      className="h-9 flex-1 rounded-lg bg-sky-500 px-3 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-60 transition-colors flex items-center justify-center gap-1.5"
-                    >
-                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>
-                        {downloadingPlace
-                          ? downloadProgress?.phase === 'processing'
-                            ? 'Processing...'
-                            : 'Downloading...'
-                          : `Download (~${downloadPackMb} MB) & Open`}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-              ) : searchQuery.trim().length > 0 ? (
-                /* Autocomplete Suggestions List */
+              {searchQuery.trim().length > 0 ? (
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px] text-slate-400 px-0.5">
-                    <span>Suggestions</span>
-                    {searchingRemote && <span className="text-sky-300">Searching OSM...</span>}
+                  <div className="flex justify-between text-[11px] text-slate-400">
+                    <span>Search Results</span>
+                    {searchingRemote && <span className="text-sky-300">Searching...</span>}
                   </div>
                   {combinedSuggestions.length === 0 ? (
-                    <div className="rounded-xl border border-white/10 bg-[#0d1527] px-3 py-4 text-center text-xs text-slate-400">
-                      {searchingRemote
-                        ? 'Finding matching places...'
-                        : 'No matching places found. Try another town or Lat, Lon.'}
+                    <div className="rounded-xl border border-white/10 bg-[#0d1527] p-4 text-center text-xs text-slate-400">
+                      {searchingRemote ? 'Finding matching places...' : 'No places found.'}
                     </div>
                   ) : (
                     combinedSuggestions.map((item) => (
-                      <button
+                      <div
                         key={item.id}
-                        type="button"
-                        onClick={() => handleSelectSuggestion(item)}
-                        className="w-full text-left rounded-xl border border-white/10 bg-[#0d1527] hover:border-sky-400/50 hover:bg-[#131d36] px-3 py-2.5 transition-colors flex items-center justify-between gap-2"
+                        className="rounded-xl border border-white/10 bg-[#0d1527] p-2.5 flex items-center justify-between gap-2"
                       >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          {item.isCached ? (
-                            <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" aria-hidden="true" />
-                          ) : (
-                            <Download className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
+                        <button
+                          type="button"
+                          onClick={() => jumpImmediately(item)}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <div className="text-xs font-semibold text-white truncate">
+                            {item.localLabel ? `${item.name} · ${item.localLabel}` : item.name}
+                          </div>
+                          <div className="text-[10px] text-slate-400 truncate">{item.country}</div>
+                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {!item.isCached && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void onStartLocationPackDownload(
+                                  {
+                                    id: item.id,
+                                    name: item.name,
+                                    localLabel: item.localLabel,
+                                    country: item.country,
+                                    lat: item.lat,
+                                    lon: item.lon,
+                                    altitudeRatio: item.altitudeRatio,
+                                  },
+                                  4,
+                                  'ward',
+                                );
+                              }}
+                              title="Download in background without leaving current road"
+                              className="h-8 px-2 rounded-lg border border-sky-400/45 bg-sky-500/15 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/25"
+                            >
+                              Save
+                            </button>
                           )}
-                          <div className="min-w-0">
-                            <div className="text-xs font-semibold text-slate-100 truncate">
-                              {item.localLabel ? `${item.name} · ${item.localLabel}` : item.name}
-                            </div>
-                            <div className="text-[11px] text-slate-400 truncate">{item.country}</div>
-                          </div>
-                        </div>
-                        <div className="text-right shrink-0">
-                          <div
-                            className={`text-[10px] font-semibold ${
-                              item.isCached ? 'text-emerald-300' : 'text-sky-300'
-                            }`}
+                          <button
+                            type="button"
+                            onClick={() => jumpImmediately(item)}
+                            className="h-8 px-2.5 rounded-lg bg-emerald-500 text-[10px] font-bold text-slate-950 hover:bg-emerald-400"
                           >
-                            {item.isCached ? 'Cached' : 'Download'}
-                          </div>
-                          <div className="text-[10px] font-mono-tabular text-slate-400">
-                            {item.lat.toFixed(2)}, {item.lon.toFixed(2)}
-                          </div>
+                            Go
+                          </button>
                         </div>
-                      </button>
+                      </div>
                     ))
                   )}
                 </div>
               ) : (
-                /* Upfront List: Strictly Loaded / Browser-Cached Places Only */
-                <div className="space-y-1.5 pt-0.5">
-                  <div className="flex items-center justify-between text-[11px] text-slate-400 px-0.5">
-                    <span>Loaded &amp; Cached Places</span>
-                    <span className="font-mono-tabular">{cachedPlaces.length} saved</span>
+                <div className="space-y-1.5">
+                  <div className="flex justify-between text-[11px] text-slate-400">
+                    <span>Downloaded &amp; Cached Places</span>
+                    <span className="font-mono-tabular">{cachedPlaces.length}</span>
                   </div>
                   {loadingCachedList ? (
-                    <div className="rounded-xl border border-white/10 bg-[#0d1527] px-3 py-4 text-center text-xs text-slate-400">
-                      Checking cached places...
+                    <div className="rounded-xl border border-white/10 bg-[#0d1527] p-4 text-center text-xs text-slate-400">
+                      Checking cached maps...
                     </div>
                   ) : cachedPlaces.length === 0 ? (
-                    <div className="rounded-xl border border-white/10 bg-[#0d1527] px-3.5 py-4 space-y-1.5 text-center">
+                    <div className="rounded-xl border border-white/10 bg-[#0d1527] p-4 text-center space-y-1.5">
                       <Navigation className="h-4 w-4 text-sky-400 mx-auto" aria-hidden="true" />
-                      <p className="text-xs font-medium text-slate-200">No cached locations yet</p>
-                      <p className="text-[11px] leading-relaxed text-slate-400">
-                        Search a place name above (such as Kadappuram or Arangadi) to download and save its map before driving there.
-                      </p>
+                      <p className="text-xs text-slate-300">No saved offline places yet.</p>
+                      <button
+                        type="button"
+                        onClick={() => setActiveApp('downloads')}
+                        className="text-xs font-semibold text-sky-300 hover:underline"
+                      >
+                        Open Downloads App
+                      </button>
                     </div>
                   ) : (
-                    cachedPlaces.map((city) => {
-                      const isNearCurrent =
-                        isCurrentStreetLoaded &&
-                        Math.hypot(city.lat - currentLat, city.lon - currentLon) < 0.003;
-                      return (
-                        <button
-                          key={city.id}
-                          type="button"
-                          onClick={() => jumpImmediately(city)}
-                          className={`w-full text-left rounded-xl border px-3 py-2.5 transition-colors flex items-center justify-between gap-2 ${
-                            isNearCurrent
-                              ? 'border-emerald-400/50 bg-emerald-500/12 hover:bg-emerald-500/20'
-                              : 'border-white/10 bg-[#0d1527] hover:border-sky-400/45 hover:bg-[#131d36]'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <MapPin
-                              className={`h-4 w-4 shrink-0 ${
-                                isNearCurrent ? 'text-emerald-400' : 'text-sky-400'
-                              }`}
-                              aria-hidden="true"
-                            />
-                            <div className="min-w-0">
-                              <div className="text-xs font-semibold text-slate-100 truncate">
-                                {city.localLabel ? `${city.name} · ${city.localLabel}` : city.name}
-                              </div>
-                              <div className="text-[11px] text-slate-400 truncate">
-                                {isNearCurrent ? 'Loaded now' : city.country}
-                              </div>
-                            </div>
+                    cachedPlaces.map((city) => (
+                      <button
+                        key={city.id}
+                        type="button"
+                        onClick={() => jumpImmediately(city)}
+                        className="w-full text-left rounded-xl border border-white/10 bg-[#0d1527] hover:border-sky-400/50 p-2.5 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-white truncate">
+                            {city.localLabel ? `${city.name} · ${city.localLabel}` : city.name}
                           </div>
-                          <span className="text-[10px] font-mono-tabular text-slate-400 shrink-0">
-                            {city.lat.toFixed(2)}, {city.lon.toFixed(2)}
-                          </span>
-                        </button>
-                      );
-                    })
+                          <div className="text-[10px] text-slate-400 truncate">{city.country}</div>
+                        </div>
+                        <span className="text-[10px] font-semibold text-emerald-300 shrink-0">Go</span>
+                      </button>
+                    ))
                   )}
                 </div>
               )}
-            </>
+            </div>
           )}
 
-          {tab === 'settings' && (
-            <>
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                Graphics &amp; System
-              </h2>
+          {/* HIERARCHICAL MULTI-REGION DOWNLOADS APP */}
+          {activeApp === 'downloads' && (
+            <div className="space-y-3">
+              {/* Quick search any state / district / ward / village */}
+              <div className="relative">
+                <Search
+                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={dlCustomQuery}
+                  onChange={(e) => setDlCustomQuery(e.target.value)}
+                  placeholder="Search state, district, town or ward..."
+                  className="h-9 w-full rounded-xl border border-white/15 bg-[#0d1527] pl-8 pr-8 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                />
+                {dlCustomQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDlCustomQuery('');
+                      setDlCustomResults([]);
+                    }}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
 
-              <div className="rounded-xl border border-white/10 bg-[#0d1527] p-3 space-y-2">
+              {dlCustomResults.length > 0 && (
+                <div className="rounded-xl border border-sky-400/35 bg-[#0d1527] p-1.5 space-y-1 max-h-40 overflow-y-auto thin-scroll">
+                  {dlCustomResults.map((r) => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() => {
+                        setDlCustomTarget(r);
+                        setDlCustomQuery('');
+                        setDlCustomResults([]);
+                      }}
+                      className="w-full text-left rounded-lg px-2.5 py-1.5 hover:bg-white/8"
+                    >
+                      <div className="text-xs font-semibold text-white truncate">{r.name}</div>
+                      <div className="text-[10px] text-slate-400 truncate">
+                        {r.scopeLevel.toUpperCase()} · {r.subtitle}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {dlSearching && (
+                <div className="text-[11px] text-sky-300 px-1">Searching places in {selCountry.name}...</div>
+              )}
+
+              {/* Hierarchical Picker */}
+              <div className="rounded-xl border border-white/10 bg-[#0d1527] p-3 space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-slate-200 flex items-center gap-1.5">
-                    <Gauge className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
-                    <span>Quality &amp; Draw Distance</span>
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Select Region Hierarchy
                   </span>
+                  {dlCustomTarget && (
+                    <button
+                      type="button"
+                      onClick={() => setDlCustomTarget(null)}
+                      className="text-[10px] text-sky-300 hover:underline"
+                    >
+                      Clear search pick
+                    </button>
+                  )}
+                </div>
+
+                {/* Scope selector pills */}
+                <div className="grid grid-cols-4 gap-1">
+                  {(['country', 'state', 'district', 'ward'] as RegionScopeLevel[]).map((sc) => (
+                    <button
+                      key={sc}
+                      type="button"
+                      onClick={() => {
+                        setDlCustomTarget(null);
+                        setDlScope(sc);
+                      }}
+                      className={`h-7 rounded-md border text-[10px] font-semibold capitalize ${
+                        !dlCustomTarget && dlScope === sc
+                          ? 'border-sky-400 bg-sky-500/25 text-white'
+                          : 'border-white/10 bg-[#060913] text-slate-400'
+                      }`}
+                    >
+                      {sc === 'ward' ? 'Area' : sc}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="space-y-1.5 text-xs">
+                  <select
+                    value={selCountry.id}
+                    onChange={(e) => {
+                      const nextC =
+                        GLOBAL_REGION_HIERARCHY.find((c) => c.id === e.target.value) ||
+                        GLOBAL_REGION_HIERARCHY[0];
+                      setDlCustomTarget(null);
+                      setSelCountryId(nextC.id);
+                      const firstS = nextC.states[0];
+                      if (firstS) {
+                        setSelStateId(firstS.id);
+                        const firstD = firstS.districts[0];
+                        if (firstD) {
+                          setSelDistrictId(firstD.id);
+                          if (firstD.wards[0]) setSelWardId(firstD.wards[0].id);
+                        }
+                      }
+                    }}
+                    className="h-9 w-full rounded-lg border border-white/15 bg-[#060913] px-2.5 text-xs text-slate-100"
+                  >
+                    {GLOBAL_REGION_HIERARCHY.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        Country: {c.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  {dlScope !== 'country' && selCountry.states.length > 0 && (
+                    <select
+                      value={selState?.id || ''}
+                      onChange={(e) => {
+                        const nextS = selCountry.states.find((s) => s.id === e.target.value);
+                        setDlCustomTarget(null);
+                        if (nextS) {
+                          setSelStateId(nextS.id);
+                          const firstD = nextS.districts[0];
+                          if (firstD) {
+                            setSelDistrictId(firstD.id);
+                            if (firstD.wards[0]) setSelWardId(firstD.wards[0].id);
+                          }
+                        }
+                      }}
+                      className="h-9 w-full rounded-lg border border-white/15 bg-[#060913] px-2.5 text-xs text-slate-100"
+                    >
+                      {selCountry.states.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          State: {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  {(dlScope === 'district' || dlScope === 'ward') && selState && selState.districts.length > 0 && (
+                    <select
+                      value={selDistrict?.id || ''}
+                      onChange={(e) => {
+                        const nextD = selState.districts.find((d) => d.id === e.target.value);
+                        setDlCustomTarget(null);
+                        if (nextD) {
+                          setSelDistrictId(nextD.id);
+                          if (nextD.wards[0]) setSelWardId(nextD.wards[0].id);
+                        }
+                      }}
+                      className="h-9 w-full rounded-lg border border-white/15 bg-[#060913] px-2.5 text-xs text-slate-100"
+                    >
+                      {selState.districts.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          District: {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  {dlScope === 'ward' && selDistrict && selDistrict.wards.length > 0 && (
+                    <select
+                      value={selWard?.id || ''}
+                      onChange={(e) => {
+                        setDlCustomTarget(null);
+                        setSelWardId(e.target.value);
+                      }}
+                      className="h-9 w-full rounded-lg border border-white/15 bg-[#060913] px-2.5 text-xs text-slate-100"
+                    >
+                      {selDistrict.wards.map((w) => (
+                        <option key={w.id} value={w.id}>
+                          Area: {w.name}
+                          {w.localLabel ? ` (${w.localLabel})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
+                {/* File count, MB, and Background vs Live Speed Notice */}
+                <div className="rounded-lg border border-white/8 bg-[#060913] p-2.5 space-y-1 text-[11px]">
+                  <div className="flex justify-between">
+                    <span className="text-slate-300 font-semibold truncate">
+                      {selectedDownloadTarget.opt.name}
+                    </span>
+                    <span className="font-mono-tabular text-sky-300 shrink-0">
+                      ~{selectedDownloadTarget.estimate.estimatedFiles} files · {selectedDownloadTarget.estimate.sizeLabel}
+                    </span>
+                  </div>
+                  <p className="text-[10px] leading-snug text-slate-400">
+                    {selectedDownloadTarget.estimate.backgroundEtaLabel}. Live driving zoom loads roads in{' '}
+                    {selectedDownloadTarget.estimate.liveEtaLabel}. Your car stays right where you are!
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={activeJobsCount >= 3 || forceOffline}
+                    onClick={() => {
+                      void onStartLocationPackDownload(
+                        selectedDownloadTarget.opt,
+                        selectedDownloadTarget.estimate.packMb,
+                        selectedDownloadTarget.scope,
+                      );
+                    }}
+                    className="h-9 rounded-lg bg-sky-500 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-50 flex items-center justify-center gap-1.5"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{activeJobsCount > 0 ? 'Add Download' : 'Download'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void onExportRegionBundle(
+                        selectedDownloadTarget.opt.name,
+                        selectedDownloadTarget.opt.lat,
+                        selectedDownloadTarget.opt.lon,
+                      ).then((res) => {
+                        setExportStatus(`Saved ${res.exportedChunks} chunks (.json)`);
+                        window.setTimeout(() => setExportStatus(null), 2400);
+                      });
+                    }}
+                    className="h-9 rounded-lg border border-white/15 bg-[#060913] text-xs font-medium text-slate-200 hover:bg-white/10 flex items-center justify-center gap-1.5"
+                  >
+                    <FileDown className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                    <span>{exportStatus || 'Save .json'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Concurrent Background Jobs List (Never Interrupts Active Driving) */}
+              {bgDownloads.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex justify-between text-[11px] text-slate-400 px-0.5">
+                    <span>Download Library ({bgDownloads.length})</span>
+                    <span>Max 3 simultaneous</span>
+                  </div>
+                  {bgDownloads.map((job) => {
+                    const pct = job.progress
+                      ? Math.min(
+                          100,
+                          Math.round(
+                            (job.progress.completedItems / Math.max(1, job.progress.totalItems)) * 100,
+                          ),
+                        )
+                      : job.status === 'done'
+                        ? 100
+                        : 0;
+                    return (
+                      <div
+                        key={job.id}
+                        className="rounded-xl border border-white/10 bg-[#0d1527] p-2.5 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-white truncate">{job.target.name}</span>
+                          <span className="font-mono-tabular text-sky-300 shrink-0">
+                            {job.status === 'done' ? 'Ready' : `${pct}%`}
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                          <div
+                            className={`h-full transition-all duration-150 ${
+                              job.status === 'done'
+                                ? 'bg-emerald-400'
+                                : job.status === 'error'
+                                  ? 'bg-red-400'
+                                  : 'bg-sky-400'
+                            }`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <span className="text-slate-400 truncate">
+                            {job.status === 'done'
+                              ? 'Saved offline — tap Show to drive here'
+                              : job.error || job.progress?.statusText}
+                          </span>
+                          {job.status === 'downloading' ? (
+                            <button
+                              type="button"
+                              onClick={() => onCancelDownloadJob(job.id)}
+                              className="text-amber-300 font-semibold shrink-0"
+                            >
+                              Cancel
+                            </button>
+                          ) : job.status === 'done' ? (
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onAcknowledgeDownloadJob(job.id);
+                                  jumpImmediately(job.target);
+                                }}
+                                className="rounded bg-emerald-500 px-2 py-0.5 text-[10px] font-bold text-slate-950"
+                              >
+                                Show in Game
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onDismissDownloadJob(job.id)}
+                                className="text-slate-400 hover:text-white"
+                              >
+                                Hide
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => onDismissDownloadJob(job.id)}
+                              className="text-slate-400 hover:text-white shrink-0"
+                            >
+                              Dismiss
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* MAP & SKY APP */}
+          {activeApp === 'mapstyle' && (
+            <div className="space-y-3">
+              <div className="rounded-xl border border-white/10 bg-[#0d1527] p-3 space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Map Style
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {OSM_LAYERS.map((layer) => (
+                    <button
+                      key={layer.id}
+                      type="button"
+                      onClick={() => onSelectLayer(layer)}
+                      className={`h-8 px-2.5 rounded-lg border text-xs font-medium ${
+                        layer.id === activeLayer.id
+                          ? 'border-sky-400 bg-sky-500/20 text-white'
+                          : 'border-white/10 bg-[#060913] text-slate-300'
+                      }`}
+                    >
+                      {layer.shortName}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={onToggleGraticule}
+                  className={`h-10 rounded-xl border text-xs font-medium ${
+                    showGraticule
+                      ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
+                      : 'border-white/10 bg-[#0d1527] text-slate-300'
+                  }`}
+                >
+                  Grid: {showGraticule ? 'On' : 'Off'}
+                </button>
+                <button
+                  type="button"
+                  onClick={onToggleAtmosphere}
+                  className={`h-10 rounded-xl border text-xs font-medium ${
+                    showAtmosphere
+                      ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
+                      : 'border-white/10 bg-[#0d1527] text-slate-300'
+                  }`}
+                >
+                  Sky: {showAtmosphere ? 'On' : 'Off'}
+                </button>
+                <button
+                  type="button"
+                  onClick={onToggleSolarLighting}
+                  className={`h-10 rounded-xl border text-xs font-medium ${
+                    solarLighting
+                      ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
+                      : 'border-white/10 bg-[#0d1527] text-slate-300'
+                  }`}
+                >
+                  Solar Light: {solarLighting ? 'On' : 'Off'}
+                </button>
+                <button
+                  type="button"
+                  onClick={onToggleAutoSpin}
+                  className={`h-10 rounded-xl border text-xs font-medium ${
+                    autoSpin
+                      ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
+                      : 'border-white/10 bg-[#0d1527] text-slate-300'
+                  }`}
+                >
+                  Globe Spin: {autoSpin ? 'On' : 'Off'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* SETTINGS & DIAGNOSTIC LOGS APP */}
+          {activeApp === 'settings' && (
+            <div className="space-y-3">
+              {/* Quality */}
+              <div className="rounded-xl border border-white/10 bg-[#0d1527] p-3 space-y-2">
+                <div className="text-xs font-medium text-slate-200 flex items-center gap-1.5">
+                  <Gauge className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                  <span>Graphics Quality</span>
                 </div>
                 <div className="grid grid-cols-3 gap-1.5">
                   {(['low', 'medium', 'high'] as GraphicsQuality[]).map((preset) => (
@@ -1255,61 +2264,48 @@ export default function InGamePhone({
                       key={preset}
                       type="button"
                       onClick={() => onChangeQuality(preset)}
-                      className={`h-9 rounded-lg border text-xs font-semibold capitalize transition-colors ${
+                      className={`h-9 rounded-lg border text-xs font-semibold capitalize ${
                         quality === preset
                           ? 'border-sky-400 bg-sky-500/20 text-white'
-                          : 'border-white/10 bg-[#060913] text-slate-300 hover:border-white/25'
+                          : 'border-white/10 bg-[#060913] text-slate-300'
                       }`}
                     >
                       {preset}
                     </button>
                   ))}
                 </div>
-                <p className="text-[11px] text-slate-400">
-                  {quality === 'low'
-                    ? 'Mobile Zero-Lag: reduced foliage, lighter draw range, shadows off.'
-                    : quality === 'high'
-                      ? 'Maximum draw distance, crisp shadows, dense trees & AI traffic.'
-                      : 'Balanced draw distance, shadows & traffic for smooth 60fps.'}
-                </p>
               </div>
 
+              {/* Audio & Network Mode */}
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   onClick={onToggleAudioMuted}
-                  className={`h-11 rounded-xl border px-3 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${
+                  className={`h-10 rounded-xl border px-3 text-xs font-medium flex items-center justify-center gap-1.5 ${
                     !audioMuted
                       ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
-                      : 'border-white/10 bg-[#0d1527] text-slate-300 hover:text-white'
+                      : 'border-white/10 bg-[#0d1527] text-slate-300'
                   }`}
                 >
-                  {audioMuted ? (
-                    <VolumeX className="h-4 w-4 text-slate-400" aria-hidden="true" />
-                  ) : (
-                    <Volume2 className="h-4 w-4 text-emerald-300" aria-hidden="true" />
-                  )}
-                  <span>{audioMuted ? 'Sound Muted' : 'Audio On'}</span>
+                  {audioMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+                  <span>{audioMuted ? 'Muted' : 'Audio On'}</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={onToggleForceOffline}
-                  className={`h-11 rounded-xl border px-3 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${
+                  className={`h-10 rounded-xl border px-3 text-xs font-medium flex items-center justify-center gap-1.5 ${
                     forceOffline
                       ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
-                      : 'border-white/10 bg-[#0d1527] text-slate-300 hover:text-white'
+                      : 'border-white/10 bg-[#0d1527] text-slate-300'
                   }`}
                 >
-                  {forceOffline ? (
-                    <WifiOff className="h-4 w-4 text-amber-300" aria-hidden="true" />
-                  ) : (
-                    <Wifi className="h-4 w-4 text-sky-400" aria-hidden="true" />
-                  )}
+                  {forceOffline ? <WifiOff className="h-4 w-4" /> : <Wifi className="h-4 w-4 text-sky-400" />}
                   <span>{forceOffline ? 'Offline 3D' : 'Online OSM'}</span>
                 </button>
               </div>
 
+              {/* Refresh Current Spot + Cache + Full Reset */}
               <div className="rounded-xl border border-white/10 bg-[#0d1527] p-3 space-y-2.5">
                 <div className="flex items-center justify-between text-xs">
                   <span className="text-slate-300 font-medium">Stored Map Cache</span>
@@ -1319,13 +2315,14 @@ export default function InGamePhone({
                 <button
                   type="button"
                   onClick={() => {
-                    onClose();
-                    onOpenRegionSetup();
+                    onRefreshCurrentSpot();
+                    setSpotRefreshedFeedback(true);
+                    window.setTimeout(() => setSpotRefreshedFeedback(false), 1800);
                   }}
-                  className="w-full h-10 rounded-lg border border-sky-400/40 bg-sky-500/15 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 transition-colors flex items-center justify-center gap-1.5"
+                  className="w-full h-10 rounded-lg border border-sky-400/45 bg-sky-500/15 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 flex items-center justify-center gap-1.5"
                 >
-                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Pre-Download Region Pack</span>
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{spotRefreshedFeedback ? 'Refreshing Area...' : 'Refresh Current Location'}</span>
                 </button>
 
                 <div className="grid grid-cols-2 gap-2">
@@ -1338,70 +2335,128 @@ export default function InGamePhone({
                       setCacheJustCleared(true);
                       window.setTimeout(() => setCacheJustCleared(false), 1600);
                     }}
-                    className="h-10 rounded-lg border border-amber-400/35 bg-[#060913] text-xs font-medium text-amber-200 hover:bg-amber-500/15 transition-colors flex items-center justify-center gap-1.5"
+                    className="h-9 rounded-lg border border-amber-400/35 bg-[#060913] text-xs font-medium text-amber-200 hover:bg-amber-500/15 flex items-center justify-center gap-1.5"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>{cacheJustCleared ? 'Cleared!' : 'Clear Cache'}</span>
                   </button>
+
                   <button
                     type="button"
                     onClick={() => {
                       onClose();
                       onResetView();
                     }}
-                    className="h-10 rounded-lg border border-white/15 bg-[#060913] text-xs font-medium text-slate-200 hover:bg-white/10 transition-colors flex items-center justify-center gap-1.5"
+                    className="h-9 rounded-lg border border-rose-400/40 bg-[#060913] text-xs font-medium text-rose-200 hover:bg-rose-500/15 flex items-center justify-center gap-1.5"
                   >
                     <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Reset World</span>
+                    <span>Full Reset</span>
                   </button>
                 </div>
               </div>
-            </>
-          )}
-        </div>
 
-        {/* Bottom Phone App Dock */}
-        <div className="grid grid-cols-4 border-t border-white/10 bg-[#060913] p-1.5 gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={() => setTab('whereami')}
-            className={`h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
-              tab === 'whereami' ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <LocateFixed className="h-4 w-4" aria-hidden="true" />
-            <span>Where Am I</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('garage')}
-            className={`h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
-              tab === 'garage' ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Car className="h-4 w-4" aria-hidden="true" />
-            <span>Garage</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('gps')}
-            className={`h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
-              tab === 'gps' ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Compass className="h-4 w-4" aria-hidden="true" />
-            <span>GPS</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('settings')}
-            className={`h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
-              tab === 'settings' ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Settings className="h-4 w-4" aria-hidden="true" />
-            <span>Settings</span>
-          </button>
+              {/* Diagnostic & Error Log Drawer */}
+              <div className="rounded-xl border border-white/10 bg-[#0d1527] p-3 space-y-2">
+                <button
+                  type="button"
+                  onClick={() => setLogOpen((v) => !v)}
+                  className="w-full flex items-center justify-between text-xs font-semibold text-white"
+                >
+                  <span className="flex items-center gap-1.5">
+                    {errorCount > 0 ? (
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+                    ) : (
+                      <FileText className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                    )}
+                    <span>System &amp; Error Log ({logs.length})</span>
+                  </span>
+                  <span className="text-[11px] text-sky-300">{logOpen ? 'Hide' : 'Open'}</span>
+                </button>
+
+                {logOpen && (
+                  <div className="space-y-2 pt-1">
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const text = logs
+                            .map((l) => `[${l.time}] [${l.level.toUpperCase()}] ${l.message}${l.detail ? ` — ${l.detail}` : ''}`)
+                            .join('\n');
+                          void navigator.clipboard?.writeText(text);
+                          setLogCopied(true);
+                          window.setTimeout(() => setLogCopied(false), 1500);
+                        }}
+                        className="h-7 px-2 rounded border border-white/15 bg-[#060913] text-[10px] text-slate-200 flex items-center gap-1"
+                      >
+                        <Copy className="h-3 w-3" aria-hidden="true" />
+                        <span>{logCopied ? 'Copied' : 'Copy Log'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => clearAppLogs()}
+                        className="h-7 px-2 rounded border border-white/15 bg-[#060913] text-[10px] text-slate-300"
+                      >
+                        Clear
+                      </button>
+                    </div>
+
+                    <div className="max-h-44 overflow-y-auto thin-scroll space-y-1 rounded-lg border border-white/10 bg-[#060913] p-2">
+                      {logs.length === 0 ? (
+                        <div className="text-[10px] text-slate-500 text-center py-2">
+                          No issues or events logged yet.
+                        </div>
+                      ) : (
+                        logs.map((item) => (
+                          <div key={item.id} className="text-[10px] leading-snug border-b border-white/5 pb-1 last:border-b-0">
+                            <span className="font-mono-tabular text-slate-500 mr-1.5">{item.time}</span>
+                            <span
+                              className={`font-bold uppercase mr-1.5 ${
+                                item.level === 'error'
+                                  ? 'text-red-400'
+                                  : item.level === 'warn'
+                                    ? 'text-amber-300'
+                                    : 'text-sky-300'
+                              }`}
+                            >
+                              {item.level}
+                            </span>
+                            <span className="text-slate-200">{item.message}</span>
+                            {item.detail && <div className="text-slate-400 truncate">{item.detail}</div>}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* ATTRIBUTION APP */}
+          {activeApp === 'about' && (
+            <div className="rounded-xl border border-white/10 bg-[#0d1527] p-3.5 space-y-2.5 text-xs text-slate-300">
+              <div className="flex items-center gap-2 font-semibold text-white">
+                <ArrowLeft className="h-4 w-4 text-sky-400 hidden" aria-hidden="true" />
+                <Globe2 className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                <span>TerraOSM · Data &amp; Attribution</span>
+              </div>
+              <p className="text-[11px] leading-relaxed">
+                Streets, roads, waterbodies, and building footprints come from{' '}
+                <a
+                  href="https://www.openstreetmap.org/copyright"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-sky-400 underline"
+                >
+                  OpenStreetMap contributors
+                </a>{' '}
+                (ODbL).
+              </p>
+              <p className="text-[11px] leading-relaxed">
+                Terrain elevations come from AWS Open Data / Mapzen Terrarium elevation tiles.
+              </p>
+            </div>
+          )}
         </div>
       </div>
     </div>
