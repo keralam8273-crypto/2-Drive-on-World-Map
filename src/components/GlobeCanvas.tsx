@@ -403,7 +403,7 @@ export default function GlobeCanvas({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.04;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.25));
     renderer.setSize(width, height);
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -542,6 +542,7 @@ export default function GlobeCanvas({
     let streetAnchorLon = DEFAULT_LON;
     let carPlacedInStreet = false;
     let carSpeedKmh = 0;
+    let lastDispatchStatus: string = 'idle';
     let activeLocalityName: string | null = findNearestKnownPlace(DEFAULT_LAT, DEFAULT_LON);
     let activeLocalScriptName: string | undefined;
     let activeStateName: string | null = null;
@@ -640,7 +641,7 @@ export default function GlobeCanvas({
 
     const applyQualityConfig = (q: GraphicsQuality) => {
       const dpr = window.devicePixelRatio || 1;
-      const maxDpr = isSoftwareGl ? 1 : q === 'low' ? 1 : q === 'high' ? Math.min(dpr, 2) : Math.min(dpr, 1.5);
+      const maxDpr = isSoftwareGl ? 1 : q === 'low' ? 1 : q === 'high' ? Math.min(dpr, 1.5) : Math.min(dpr, 1.25);
       renderer.setPixelRatio(maxDpr);
       const w = container.clientWidth || window.innerWidth;
       const h = container.clientHeight || window.innerHeight;
@@ -1326,6 +1327,16 @@ export default function GlobeCanvas({
             null,
             trafficColliders,
           );
+          if (dispSnap.status === 'arrived' && lastDispatchStatus !== 'arrived' && dispSnap.vehicleName) {
+            onPhoneMessageRef.current?.({
+              sender: dispSnap.vehicleName,
+              title: `${dispSnap.vehicleName} എത്തിയിട്ടുണ്ട്!`,
+              body: `നിങ്ങൾ അഭ്യർത്ഥിച്ച ${dispSnap.vehicleName} അടുത്തെത്തിയിട്ടുണ്ട്. വാഹനത്തിൽ കയറാൻ ഇവിടെ ടാപ്പ് ചെയ്യുക.`,
+              kind: 'dispatch',
+            });
+            pushTelemetry(true);
+          }
+          lastDispatchStatus = dispSnap.status;
           if (dispSnap.status !== 'idle') drivingActive = true;
           // Keep animation loop alive for smooth ambient traffic, windmills, beacons, and sky planes
           if (!isSoftwareGl) drivingActive = true;
@@ -2544,19 +2555,23 @@ export default function GlobeCanvas({
       },
       requestDispatchVehicle: (id: VehicleId) => {
         if (viewMode !== 'street') return;
+        const overlayRoads = mapOverlays.getRoads();
+        const overlayOff = mapOverlays.getChunkOffset();
+        const trafficColliders = mapOverlays.getTrafficColliders();
         vehicleDispatch.requestDispatch(
           id,
           testCar.state.x,
           testCar.state.z,
           testCar.state.heading,
+          overlayRoads,
+          null,
+          overlayOff.x,
+          overlayOff.z,
           [],
           null,
-          0,
-          0,
-          [],
-          null,
-          [],
+          trafficColliders,
         );
+        lastDispatchStatus = 'en-route';
         pushTelemetry(true);
         requestRender();
       },

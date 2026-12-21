@@ -76,7 +76,7 @@ import {
   SubdivisionSearchResult,
 } from '../street/regionHierarchy';
 import { COUNTRY_ZONE_LABELS } from '../street/regionProfile';
-import type { GeoNavDestination, PhoneSmsMessage } from '../street/missionTypes';
+import type { GeoNavDestination, PhoneSmsKind, PhoneSmsMessage } from '../street/missionTypes';
 import { GraphicsQuality } from '../street/streetWorldBuilder';
 import { VehicleDispatchSnapshot } from '../street/vehicleDispatch';
 import {
@@ -184,7 +184,9 @@ interface InGamePhoneProps {
   isCurrentStreetLoaded: boolean;
   viewMode: 'orbital' | 'street';
   phoneMessages?: PhoneSmsMessage[];
+  onPhoneMessage?: (msg: { sender: string; title: string; body: string; kind: PhoneSmsKind }) => void;
   onClearPhoneMessages?: () => void;
+  onMarkMessagesRead?: () => void;
   gamePaused?: boolean;
   onTogglePause?: () => void;
   onQuitGame?: () => void;
@@ -767,7 +769,9 @@ export default function InGamePhone({
   isCurrentStreetLoaded,
   viewMode,
   phoneMessages = [],
+  onPhoneMessage,
   onClearPhoneMessages,
+  onMarkMessagesRead,
   gamePaused = false,
   onTogglePause,
   onQuitGame,
@@ -792,6 +796,80 @@ export default function InGamePhone({
     area: string;
     road: string;
   } | null>(null);
+  const [activeCall, setActiveCall] = useState<{
+    vehicleId: VehicleId;
+    vehicleName: string;
+    phone: string;
+    emoji: string;
+    phase: 'ringing' | 'missed';
+    seconds: number;
+  } | null>(null);
+  const [missedCalls, setMissedCalls] = useState<
+    { id: string; vehicleName: string; phone: string; emoji: string; timeLabel: string }[]
+  >([]);
+  const [floatingPhoneSms, setFloatingPhoneSms] = useState<PhoneSmsMessage | null>(null);
+  const [highlightedSmsId, setHighlightedSmsId] = useState<string | null>(null);
+  const lastPhoneSmsIdRef = useRef<string | null>(phoneMessages[0]?.id ?? null);
+  const callTimersRef = useRef<number[]>([]);
+
+  const clearCallTimers = useCallback(() => {
+    for (const id of callTimersRef.current) window.clearTimeout(id);
+    callTimersRef.current = [];
+  }, []);
+
+  useEffect(() => () => clearCallTimers(), [clearCallTimers]);
+
+  // Subtle Web Audio ring tone for outgoing vehicle call
+  const playRingTone = useCallback(() => {
+    if (audioMuted || typeof window === 'undefined') return;
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+      const oscA = ctx.createOscillator();
+      const oscB = ctx.createOscillator();
+      const gain = ctx.createGain();
+      oscA.type = 'sine';
+      oscB.type = 'sine';
+      oscA.frequency.value = 440;
+      oscB.frequency.value = 480;
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(0.055, now + 0.04);
+      gain.gain.setValueAtTime(0.055, now + 0.45);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.52);
+      oscA.connect(gain);
+      oscB.connect(gain);
+      gain.connect(ctx.destination);
+      oscA.start(now);
+      oscB.start(now);
+      oscA.stop(now + 0.56);
+      oscB.stop(now + 0.56);
+      window.setTimeout(() => {
+        void ctx.close().catch(() => {});
+      }, 750);
+    } catch {
+      // ignore audio autoplay restrictions
+    }
+  }, [audioMuted]);
+
+  // Detect any newly arrived SMS while phone is open & pop floating banner inside phone top
+  useEffect(() => {
+    const newest = phoneMessages[0];
+    if (!newest || newest.id === lastPhoneSmsIdRef.current) return;
+    lastPhoneSmsIdRef.current = newest.id;
+    setFloatingPhoneSms(newest);
+    const t = window.setTimeout(() => {
+      setFloatingPhoneSms((cur) => (cur?.id === newest.id ? null : cur));
+    }, 6200);
+    return () => window.clearTimeout(t);
+  }, [phoneMessages]);
+
+  useEffect(() => {
+    if (activeApp === 'messages') {
+      onMarkMessagesRead?.();
+    }
+  }, [activeApp, onMarkMessagesRead]);
 
   // GPS Places search state
   const [cachedPlaces, setCachedPlaces] = useState<CachedPlaceRecord[]>([]);
@@ -1212,6 +1290,56 @@ export default function InGamePhone({
 
   const areaDisplay = currentLocalityName || currentRegionLabel || 'Open Area';
   const roadDisplay = currentRoadName || 'Open Ground / Off-Road';
+
+  const startVehicleCall = useCallback(
+    (vehicleId: VehicleId, vehicleName: string, phoneNumber?: string) => {
+      clearCallTimers();
+      const dial = phoneNumber || buildRandomPhone(regionalFleet.zone, vehicleName.length + 7);
+      const emoji = getVehicleEmoji(vehicleId);
+      setActiveCall({ vehicleId, vehicleName, phone: dial, emoji, phase: 'ringing', seconds: 0 });
+      playRingTone();
+
+      const tTick1 = window.setTimeout(() => {
+        setActiveCall((c) => (c && c.phase === 'ringing' ? { ...c, seconds: 1 } : c));
+      }, 950);
+      const tRing2 = window.setTimeout(() => {
+        setActiveCall((c) => (c && c.phase === 'ringing' ? { ...c, seconds: 2 } : c));
+        playRingTone();
+      }, 1750);
+
+      const finishAsMissed = () => {
+        const now = new Date();
+        const timeLabel = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        setActiveCall((c) => (c ? { ...c, phase: 'missed' } : c));
+        setMissedCalls((prev) => [
+          { id: `${Date.now()}`, vehicleName, phone: dial, emoji, timeLabel },
+          ...prev,
+        ].slice(0, 8));
+        setDispatchSms({
+          vehicleId,
+          vehicleName,
+          area: areaDisplay,
+          road: roadDisplay,
+        });
+        onRequestDispatchVehicle(vehicleId);
+        onPhoneMessage?.({
+          sender: vehicleName,
+          title: 'മിസ്ഡ് കോൾ → വാഹനം പുറപ്പെട്ടു',
+          body: `നിങ്ങൾ അഭ്യർത്ഥിച്ച ${vehicleName} നിങ്ങളുടെ അടുത്തേക്ക് പുറപ്പെട്ടിട്ടുണ്ട്! (${areaDisplay})`,
+          kind: 'dispatch',
+        });
+
+        const tHide = window.setTimeout(() => {
+          setActiveCall(null);
+        }, 1250);
+        callTimersRef.current.push(tHide);
+      };
+
+      const tMiss = window.setTimeout(finishAsMissed, 2750);
+      callTimersRef.current.push(tTick1, tRing2, tMiss);
+    },
+    [areaDisplay, clearCallTimers, onPhoneMessage, onRequestDispatchVehicle, playRingTone, regionalFleet.zone, roadDisplay],
+  );
   const compassText = `${formatCompassDir(carHeadingDeg)} · ${Math.round(carHeadingDeg)}°`;
   const activeSpec = getVehicleSpec(activeVehicleId);
   const currentSteeringMode = getSteeringModeForVehicle(vehicleControlSettings, activeVehicleId);
@@ -1310,8 +1438,101 @@ export default function InGamePhone({
       <div
         role="dialog"
         aria-label="In-Game Smartphone Menu"
-        className="w-full max-w-[372px] h-[min(640px,calc(100dvh-1.5rem))] rounded-[32px] border-2 border-slate-700/90 bg-[#090e1a] shadow-2xl flex flex-col overflow-hidden text-slate-100"
+        className="relative w-full max-w-[372px] h-[min(640px,calc(100dvh-1.5rem))] rounded-[32px] border-2 border-slate-700/90 bg-[#090e1a] shadow-2xl flex flex-col overflow-hidden text-slate-100"
       >
+        {/* Floating SMS Notification Banner inside top of Phone (tap opens Messages!) */}
+        {floatingPhoneSms && (
+          <button
+            type="button"
+            onClick={() => {
+              setHighlightedSmsId(floatingPhoneSms.id);
+              setFloatingPhoneSms(null);
+              setActiveCall(null);
+              setActiveApp('messages');
+              onMarkMessagesRead?.();
+              window.setTimeout(() => setHighlightedSmsId(null), 4000);
+            }}
+            className="absolute top-8 left-2.5 right-2.5 z-50 rounded-2xl border border-emerald-400/75 bg-[#0b231f]/96 px-3 py-2 text-left shadow-2xl hover:bg-[#10322c] transition-colors flex items-start gap-2.5"
+          >
+            <span className="mt-0.5 h-7 w-7 rounded-xl bg-emerald-500/20 border border-emerald-400/45 flex items-center justify-center shrink-0">
+              <MessageSquare className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2 text-[9px] font-bold uppercase tracking-wider text-emerald-300">
+                <span className="truncate">{floatingPhoneSms.sender}</span>
+                <span className="font-mono-tabular text-slate-300 shrink-0">NOW</span>
+              </div>
+              <div className="text-[11px] font-bold text-white truncate">{floatingPhoneSms.title}</div>
+              <div className="text-[10px] text-slate-200 leading-snug line-clamp-2">
+                {floatingPhoneSms.body}
+              </div>
+            </div>
+          </button>
+        )}
+
+        {/* Active Calling / Missed Call Overlay Screen */}
+        {activeCall && (
+          <div className="absolute inset-0 z-40 bg-gradient-to-b from-[#0b172c] via-[#091224] to-[#050811] flex flex-col items-center justify-between py-12 px-6 text-center">
+            <div className="space-y-1">
+              <div
+                className={`text-[11px] font-bold uppercase tracking-[0.2em] ${
+                  activeCall.phase === 'missed' ? 'text-red-400' : 'text-emerald-300'
+                }`}
+              >
+                {activeCall.phase === 'missed' ? 'Missed Call · മിസ്ഡ് കോൾ' : 'Calling... · വിളിക്കുന്നു'}
+              </div>
+              <div className="text-lg font-bold text-white">{activeCall.vehicleName}</div>
+              <div className="text-xs font-mono-tabular text-slate-400">{activeCall.phone}</div>
+            </div>
+
+            <div className="relative flex items-center justify-center">
+              {activeCall.phase === 'ringing' && (
+                <>
+                  <span className="absolute h-36 w-36 rounded-full border-2 border-emerald-400/35 animate-ping" />
+                  <span className="absolute h-28 w-28 rounded-full border border-emerald-300/45" />
+                </>
+              )}
+              <div
+                className={`relative h-24 w-24 rounded-full border-2 flex items-center justify-center text-5xl shadow-2xl ${
+                  activeCall.phase === 'missed'
+                    ? 'border-red-400/70 bg-red-950/60'
+                    : 'border-emerald-400/80 bg-emerald-950/50'
+                }`}
+              >
+                {activeCall.emoji}
+              </div>
+            </div>
+
+            <div className="space-y-4 w-full">
+              {activeCall.phase === 'ringing' ? (
+                <div className="flex items-center justify-center gap-1 h-5">
+                  <span className="w-1 h-3 rounded-full bg-emerald-400 animate-bounce" />
+                  <span className="w-1 h-5 rounded-full bg-emerald-300 animate-bounce [animation-delay:120ms]" />
+                  <span className="w-1 h-4 rounded-full bg-emerald-400 animate-bounce [animation-delay:240ms]" />
+                  <span className="w-1 h-5 rounded-full bg-emerald-300 animate-bounce [animation-delay:360ms]" />
+                  <span className="w-1 h-3 rounded-full bg-emerald-400 animate-bounce [animation-delay:480ms]" />
+                </div>
+              ) : (
+                <div className="text-xs font-semibold text-amber-200">
+                  വാഹനം പുറപ്പെടുന്ന മെസ്സേജ് ഉടൻ വരും...
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  clearCallTimers();
+                  setActiveCall(null);
+                }}
+                className="mx-auto h-12 w-12 rounded-full bg-red-600 hover:bg-red-500 text-white flex items-center justify-center shadow-xl"
+                aria-label="End call"
+              >
+                <PhoneCall className="h-5 w-5 rotate-[135deg]" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Realistic Phone Status Bar */}
         <div className="px-4 pt-2 pb-1 bg-[#050811] flex items-center justify-between text-[11px] font-semibold text-slate-200 shrink-0 select-none">
           <span className="font-mono-tabular tracking-tight">{clockText}</span>
@@ -1586,21 +1807,14 @@ export default function InGamePhone({
                 <div className="text-xs text-slate-300">{locationLine}</div>
               </div>
               <div className="grid grid-cols-2 gap-2">
-                {regionalFleet.vehicles.slice(0, 6).map((spec) => {
+                {regionalFleet.vehicles.slice(0, 6).map((spec, idx) => {
                   const vid = spec.id;
+                  const dial = buildRandomPhone(regionalFleet.zone, idx + 1 + Math.round(Math.abs(currentLat + currentLon)));
                   return (
                     <button
                       key={vid}
                       type="button"
-                      onClick={() => {
-                        setDispatchSms({
-                          vehicleId: vid,
-                          vehicleName: spec.name,
-                          area: areaDisplay,
-                          road: roadDisplay,
-                        });
-                        onRequestDispatchVehicle(vid);
-                      }}
+                      onClick={() => startVehicleCall(vid, spec.name, dial)}
                       className="h-16 rounded-2xl border border-emerald-400/35 bg-[#0d1527] hover:bg-emerald-500/15 p-2.5 flex flex-col items-center justify-center gap-1 transition-colors"
                     >
                       <span className="text-xl leading-none">{getVehicleEmoji(vid)}</span>
@@ -1611,6 +1825,23 @@ export default function InGamePhone({
                   );
                 })}
               </div>
+              {missedCalls.length > 0 && (
+                <div className="rounded-2xl border border-red-400/30 bg-[#180d14] p-2.5 space-y-1.5">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-red-300">
+                    Missed Calls ({missedCalls.length})
+                  </div>
+                  {missedCalls.map((mc) => (
+                    <div key={mc.id} className="flex items-center justify-between text-[11px]">
+                      <span className="text-slate-200 truncate">
+                        {mc.emoji} {mc.vehicleName}
+                      </span>
+                      <span className="text-[10px] font-mono-tabular text-red-300 shrink-0">
+                        {mc.timeLabel}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
               <button
                 type="button"
                 onClick={() => setActiveApp('crane')}
@@ -1705,34 +1936,57 @@ export default function InGamePhone({
                     )}
                   </div>
                   {phoneMessages.map((msg) => {
+                    const isHighlighted = highlightedSmsId === msg.id;
                     const accent =
-                      msg.kind === 'camera'
-                        ? 'border-amber-400/50 bg-amber-950/40'
-                        : msg.kind === 'signal'
-                          ? 'border-red-400/50 bg-red-950/40'
-                          : msg.kind === 'bus'
-                            ? 'border-sky-400/45 bg-[#0c1a2e]'
-                            : msg.kind === 'taxi'
-                              ? 'border-yellow-400/45 bg-[#201b0a]'
-                              : 'border-emerald-400/40 bg-[#0b1f1c]';
+                      msg.kind === 'dispatch'
+                        ? isHighlighted
+                          ? 'border-emerald-300 bg-emerald-900/55 ring-2 ring-emerald-400/60'
+                          : 'border-emerald-400/60 bg-[#0b231f]'
+                        : msg.kind === 'camera'
+                          ? 'border-amber-400/50 bg-amber-950/40'
+                          : msg.kind === 'signal'
+                            ? 'border-red-400/50 bg-red-950/40'
+                            : msg.kind === 'bus'
+                              ? 'border-sky-400/45 bg-[#0c1a2e]'
+                              : msg.kind === 'taxi'
+                                ? 'border-yellow-400/45 bg-[#201b0a]'
+                                : 'border-emerald-400/40 bg-[#0b1f1c]';
                     const senderCls =
-                      msg.kind === 'camera'
-                        ? 'text-amber-300'
-                        : msg.kind === 'signal'
-                          ? 'text-red-300'
-                          : msg.kind === 'bus'
-                            ? 'text-sky-300'
-                            : msg.kind === 'taxi'
-                              ? 'text-yellow-300'
-                              : 'text-emerald-300';
+                      msg.kind === 'dispatch'
+                        ? 'text-emerald-300'
+                        : msg.kind === 'camera'
+                          ? 'text-amber-300'
+                          : msg.kind === 'signal'
+                            ? 'text-red-300'
+                            : msg.kind === 'bus'
+                              ? 'text-sky-300'
+                              : msg.kind === 'taxi'
+                                ? 'text-yellow-300'
+                                : 'text-emerald-300';
+                    const isArrivedDispatch =
+                      msg.kind === 'dispatch' &&
+                      dispatchState.status === 'arrived' &&
+                      msg.sender === dispatchState.vehicleName;
                     return (
-                      <div key={msg.id} className={`rounded-2xl border p-3 space-y-1 ${accent}`}>
+                      <div key={msg.id} className={`rounded-2xl border p-3 space-y-1.5 ${accent}`}>
                         <div className={`flex items-center justify-between text-[10px] font-semibold ${senderCls}`}>
                           <span>{msg.sender}</span>
                           <span className="font-mono-tabular text-slate-400">{msg.timeLabel}</span>
                         </div>
                         <div className="text-xs font-bold text-white">{msg.title}</div>
                         <div className="text-[11px] text-slate-200 leading-snug">{msg.body}</div>
+                        {isArrivedDispatch && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onEnterVehicle();
+                              onClose();
+                            }}
+                            className="mt-1 w-full h-8 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-[11px] font-bold text-slate-950"
+                          >
+                            വാഹനത്തിൽ കയറുക / Board {dispatchState.vehicleName}
+                          </button>
+                        )}
                       </div>
                     );
                   })}
@@ -1808,16 +2062,7 @@ export default function InGamePhone({
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            setDispatchSms({
-                              vehicleId: c.spec.id,
-                              vehicleName: c.spec.name,
-                              area: areaDisplay,
-                              road: roadDisplay,
-                            });
-                            onRequestDispatchVehicle(c.spec.id);
-                            setActiveApp('messages');
-                          }}
+                          onClick={() => startVehicleCall(c.spec.id, c.spec.name, c.phone)}
                           className="h-6 px-2 rounded-lg border border-sky-400/45 bg-sky-500/15 text-[9px] font-semibold text-sky-200 hover:bg-sky-500/25"
                         >
                           {isDispatched ? 'En Route' : 'Call'}

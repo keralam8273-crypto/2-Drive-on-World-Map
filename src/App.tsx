@@ -811,6 +811,7 @@ export default function App() {
         onClearDestination={handleClearDestination}
         phoneMessages={phoneMessages}
         unreadSmsCount={unreadSmsCount}
+        onPhoneMessage={handlePhoneMessage}
         onClearPhoneMessages={handleClearPhoneMessages}
         onMarkMessagesRead={handleMarkMessagesRead}
         gamePaused={gamePaused}

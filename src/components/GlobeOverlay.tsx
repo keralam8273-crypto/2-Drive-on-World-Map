@@ -39,6 +39,7 @@ import {
   BusServiceType,
   FIXED_WING_IDS,
   GeoNavDestination,
+  PhoneSmsKind,
   PhoneSmsMessage,
   RadarSnapshot,
 } from '../street/missionTypes';
@@ -139,6 +140,7 @@ interface GlobeOverlayProps {
   onClearDestination: () => void;
   phoneMessages: PhoneSmsMessage[];
   unreadSmsCount: number;
+  onPhoneMessage: (msg: { sender: string; title: string; body: string; kind: PhoneSmsKind }) => void;
   onClearPhoneMessages: () => void;
   onMarkMessagesRead: () => void;
   gamePaused: boolean;
@@ -430,6 +432,7 @@ export default function GlobeOverlay({
   onClearDestination,
   phoneMessages,
   unreadSmsCount,
+  onPhoneMessage,
   onClearPhoneMessages,
   onMarkMessagesRead,
   gamePaused,
@@ -450,6 +453,21 @@ export default function GlobeOverlay({
   const [errorCount, setErrorCount] = useState<number>(() => getAppErrorCount());
   const [activitySnap, setActivitySnap] = useState<ActivitySnapshot>(() => getActivitySnapshot());
   const [locationPickerOpen, setLocationPickerOpen] = useState(false);
+  const [floatingHudSms, setFloatingHudSms] = useState<PhoneSmsMessage | null>(null);
+  const lastSeenSmsIdRef = useRef<string | null>(phoneMessages[0]?.id ?? null);
+
+  useEffect(() => {
+    const newest = phoneMessages[0];
+    if (!newest || newest.id === lastSeenSmsIdRef.current) return;
+    lastSeenSmsIdRef.current = newest.id;
+    if (!phoneOpen) {
+      setFloatingHudSms(newest);
+      const t = window.setTimeout(() => {
+        setFloatingHudSms((cur) => (cur?.id === newest.id ? null : cur));
+      }, 6500);
+      return () => window.clearTimeout(t);
+    }
+  }, [phoneMessages, phoneOpen]);
   const [activeKeys, setActiveKeys] = useState<DriveInputState>({
     forward: false,
     backward: false,
@@ -1256,10 +1274,10 @@ export default function GlobeOverlay({
               <button
                 type="button"
                 onClick={onEnterVehicle}
-                className="h-10 sm:h-11 px-2.5 sm:px-3 rounded-xl border border-emerald-300 bg-emerald-500 text-xs font-bold text-slate-950 hover:bg-emerald-400 shadow-lg flex items-center gap-1 shrink-0"
+                className="h-10 sm:h-11 px-3 rounded-xl border-2 border-emerald-200 bg-emerald-500 text-xs font-bold text-slate-950 hover:bg-emerald-400 shadow-[0_0_20px_rgba(52,211,153,0.55)] flex items-center gap-1.5 shrink-0"
               >
                 <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className="hidden sm:inline">Switch to {telemetry.nearBoardableVehicle.name}</span>
+                <span>Board {telemetry.nearBoardableVehicle.name}</span>
               </button>
             )}
 
@@ -1712,12 +1730,46 @@ export default function GlobeOverlay({
           isCurrentStreetLoaded={telemetry.viewMode === 'street' && telemetry.streetStatus !== 'loading'}
           viewMode={telemetry.viewMode}
           phoneMessages={phoneMessages}
+          onPhoneMessage={onPhoneMessage}
           onClearPhoneMessages={onClearPhoneMessages}
+          onMarkMessagesRead={onMarkMessagesRead}
           gamePaused={gamePaused}
           onTogglePause={onTogglePause}
           onQuitGame={onQuitGame}
           onNavigateToGeo={onNavigateToGeo}
         />
+      )}
+
+      {/* Floating outside-phone SMS notification banner (tap to open message) */}
+      {!phoneOpen && floatingHudSms && (
+        <button
+          type="button"
+          onClick={() => {
+            setFloatingHudSms(null);
+            setPhoneInitialApp('messages');
+            onMarkMessagesRead();
+            onSetPhoneOpen(true);
+          }}
+          className="pointer-events-auto fixed top-14 left-1/2 -translate-x-1/2 z-30 w-[min(92vw,340px)] rounded-2xl border border-emerald-400/70 bg-[#0b1f1c]/95 px-3.5 py-2.5 text-left shadow-2xl hover:bg-[#0f2c27] transition-colors flex items-start gap-2.5"
+        >
+          <span className="mt-0.5 h-8 w-8 rounded-xl bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center shrink-0">
+            <Smartphone className="h-4 w-4 text-emerald-300" aria-hidden="true" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-300 truncate">
+                {floatingHudSms.sender}
+              </span>
+              <span className="text-[9px] text-slate-400 font-mono-tabular shrink-0">
+                {floatingHudSms.timeLabel}
+              </span>
+            </div>
+            <div className="text-xs font-bold text-white truncate">{floatingHudSms.title}</div>
+            <div className="text-[11px] text-slate-200 leading-snug line-clamp-2">
+              {floatingHudSms.body}
+            </div>
+          </div>
+        </button>
       )}
 
       {/* 3D Globe Pin-Picking Banner */}

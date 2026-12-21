@@ -2,7 +2,7 @@ import type { StreetRoad } from './osmStreetData';
 
 export type BusServiceType = 'ordinary' | 'limited' | 'private';
 
-export type PhoneSmsKind = 'camera' | 'signal' | 'bus' | 'taxi' | 'info';
+export type PhoneSmsKind = 'camera' | 'signal' | 'bus' | 'taxi' | 'dispatch' | 'info';
 
 export interface PhoneSmsMessage {
   id: string;

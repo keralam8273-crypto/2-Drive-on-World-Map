@@ -57,6 +57,22 @@ export function createVehicleDispatchManager(): VehicleDispatchManager {
   group.name = 'DispatchedVehicleRoot';
   group.visible = false;
 
+  // Glowing ground beacon ring shown when the dispatched vehicle arrives for boarding
+  const beaconGeo = new THREE.RingGeometry(2.6, 3.35, 32);
+  beaconGeo.rotateX(-Math.PI / 2);
+  const beaconMat = new THREE.MeshBasicMaterial({
+    color: 0x34d399,
+    transparent: true,
+    opacity: 0.72,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const beaconMesh = new THREE.Mesh(beaconGeo, beaconMat);
+  beaconMesh.position.y = 0.14;
+  beaconMesh.visible = false;
+  group.add(beaconMesh);
+  let beaconPulse = 0;
+
   let activeRig: VehicleModelRig | null = null;
   let vehicleId: VehicleId | null = null;
   let vehicleName: string | null = null;
@@ -91,6 +107,8 @@ export function createVehicleDispatchManager(): VehicleDispatchManager {
     vehicleName = null;
     status = 'idle';
     group.visible = false;
+    beaconMesh.visible = false;
+    beaconPulse = 0;
     speedMps = 0;
     altitudeAboveGround = 0;
     distanceMeters = 0;
@@ -290,6 +308,11 @@ export function createVehicleDispatchManager(): VehicleDispatchManager {
       if (status === 'arrived') {
         distanceMeters = Math.hypot(x - playerX, z - playerZ);
         etaSeconds = 0;
+        beaconPulse += dt * 4.2;
+        beaconMesh.visible = true;
+        const bScale = 1 + Math.sin(beaconPulse) * 0.16;
+        beaconMesh.scale.set(bScale, 1, bScale);
+        beaconMat.opacity = 0.45 + (Math.sin(beaconPulse) * 0.5 + 0.5) * 0.42;
         if (isHeli) {
           // Idle rotor spool gently on landing pad while waiting for pilot to board
           rotorSpin += dt * 7.5;
@@ -298,6 +321,7 @@ export function createVehicleDispatchManager(): VehicleDispatchManager {
         }
         return snapshot();
       }
+      beaconMesh.visible = false;
 
       // Dynamically refine parking spot if player stays nearby
       const toDestX = arrivalTargetX - x;
@@ -413,6 +437,10 @@ export function createVehicleDispatchManager(): VehicleDispatchManager {
       return res;
     },
     cancel: reset,
-    dispose: reset,
+    dispose: () => {
+      reset();
+      beaconGeo.dispose();
+      beaconMat.dispose();
+    },
   };
 }
