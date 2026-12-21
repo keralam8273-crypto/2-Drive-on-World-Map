@@ -1776,7 +1776,7 @@ export default function InGamePhone({
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="text-xs font-bold text-white truncate">
-                          {c.driverName} · {c.spec.shortName}
+                          {c.spec.name || c.spec.shortName}
                         </div>
                         <div className="text-[10px] font-mono-tabular text-slate-400 truncate">
                           {c.phone}

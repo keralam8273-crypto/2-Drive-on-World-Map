@@ -65,13 +65,55 @@ type AmbientVehicleKind =
   | 'suv'
   | 'bus'
   | 'double-decker'
+  | 'ksrtc-ord'
+  | 'ksrtc-fp'
+  | 'ksrtc-sf'
+  | 'pvt-city'
+  | 'pvt-mofussil'
+  | 'pvt-ls'
+  | 'light-bus'
   | 'auto'
+  | 'auto-taxi'
   | 'tuk-tuk'
   | 'tanker'
+  | 'oil-tanker'
+  | 'milk-lorry'
+  | 'water-tanker'
+  | 'tipper'
+  | 'cement-mixer'
+  | 'container-lorry'
   | 'jcb'
   | 'tractor'
   | 'pickup'
   | 'taxi';
+
+type TrainKind = 'vande-bharat' | 'metro' | 'passenger' | 'goods';
+
+interface AnimatedTrain {
+  group: THREE.Group;
+  kind: TrainKind;
+  path: [number, number][];
+  cumDist: number[];
+  totalLen: number;
+  dist: number;
+  dir: 1 | -1;
+  speed: number;
+  maxSpeed: number;
+  length: number;
+  pauseTimer: number;
+  lastStationIdx: number;
+  stationDists: number[];
+  mixer?: THREE.Object3D;
+}
+
+interface CrossingGateRef {
+  x: number; // chunk-local X
+  z: number; // chunk-local Z
+  gates: { pivot: THREE.Group; side: number }[];
+  lampMats: THREE.MeshStandardMaterial[];
+  closed: boolean;
+  closeAmount: number;
+}
 
 interface AmbientVehicle {
   group: THREE.Group;
@@ -89,6 +131,7 @@ interface AmbientVehicle {
   halfWidth: number;
   halfLength: number;
   wheels: THREE.Object3D[];
+  mixerDrum?: THREE.Object3D;
   busPauseTimer?: number;
   lastStopId?: string;
 }
@@ -121,28 +164,67 @@ const MARKING_Y = 0.135;
 const ZEBRA_Y = 0.145;
 const WORLD_DATA_RADIUS_M = 700;
 const AMBIENT_COLORS = [
-  0xdc2626, 0x2563eb, 0x059669, 0xf8fafc, 0xf97316, 0x7c3aed, 0x0284c7, 0xeab308, 0x334155,
+  0xf8fafc, 0xdc2626, 0x2563eb, 0x059669, 0xf97316, 0x7c3aed, 0x0284c7, 0x334155, 0x64748b,
 ];
 
 function isLeftHandZone(zone: CountryVehicleZone): boolean {
   return zone === 'india' || zone === 'uk' || zone === 'japan' || zone === 'thailand';
 }
 
+function isBusKind(kind: AmbientVehicleKind): boolean {
+  return (
+    kind === 'bus' ||
+    kind === 'double-decker' ||
+    kind === 'ksrtc-ord' ||
+    kind === 'ksrtc-fp' ||
+    kind === 'ksrtc-sf' ||
+    kind === 'pvt-city' ||
+    kind === 'pvt-mofussil' ||
+    kind === 'pvt-ls' ||
+    kind === 'light-bus'
+  );
+}
+
 function getZoneAmbientMix(zone: CountryVehicleZone): AmbientVehicleKind[] {
   switch (zone) {
     case 'india':
-      // Auto-rickshaws strictly ONLY in India!
-      return ['car', 'auto', 'bus', 'tanker', 'tractor', 'jcb', 'pickup', 'suv', 'auto', 'car', 'bus'];
+      // Authentic Kerala/India fleet: KSRTC, Private MVD buses, Auto vs Auto-Taxi, rare yellow taxi & full lorry mix!
+      return [
+        'auto',
+        'auto-taxi',
+        'car',
+        'ksrtc-fp',
+        'ksrtc-sf',
+        'ksrtc-ord',
+        'pvt-city',
+        'pvt-mofussil',
+        'pvt-ls',
+        'light-bus',
+        'car',
+        'suv',
+        'tipper',
+        'tanker',
+        'oil-tanker',
+        'milk-lorry',
+        'water-tanker',
+        'cement-mixer',
+        'container-lorry',
+        'auto',
+        'pickup',
+        'tractor',
+        'jcb',
+        'taxi',
+      ];
     case 'uk':
-      return ['taxi', 'double-decker', 'car', 'tanker', 'suv', 'pickup', 'tractor', 'jcb'];
+      return ['taxi', 'double-decker', 'car', 'tanker', 'suv', 'pickup', 'container-lorry', 'tipper', 'tractor', 'jcb'];
     case 'usa':
-      return ['taxi', 'pickup', 'suv', 'car', 'tanker', 'bus', 'tractor', 'jcb'];
+      return ['taxi', 'pickup', 'suv', 'car', 'tanker', 'cement-mixer', 'container-lorry', 'bus', 'tractor', 'jcb'];
     case 'japan':
-      return ['taxi', 'car', 'bus', 'pickup', 'tanker', 'jcb'];
+      return ['taxi', 'car', 'bus', 'pickup', 'milk-lorry', 'container-lorry', 'tanker', 'jcb'];
     case 'thailand':
-      return ['tuk-tuk', 'car', 'pickup', 'bus', 'tanker', 'tractor'];
+      return ['tuk-tuk', 'car', 'pickup', 'bus', 'water-tanker', 'tipper', 'tanker', 'tractor'];
     default:
-      return ['car', 'suv', 'bus', 'pickup', 'tanker', 'tractor', 'jcb'];
+      return ['car', 'suv', 'bus', 'pickup', 'tipper', 'tanker', 'container-lorry', 'tractor', 'jcb'];
   }
 }
 
@@ -247,6 +329,8 @@ export class LiveMapOverlays {
   private windmillRotors: THREE.Object3D[] = [];
   private lighthouseBeacons: THREE.Object3D[] = [];
   private airportLoops: AirportPlaneLoop[] = [];
+  private trains: AnimatedTrain[] = [];
+  private crossingGates: CrossingGateRef[] = [];
   private colliderPool: ColliderBox[] = [];
   private elapsedSec = 0;
   private onDataUpdated: () => void;
@@ -752,7 +836,7 @@ export class LiveMapOverlays {
   private applyRoadsStage(
     roads: StreetRoad[],
     _region: RegionProfile,
-    _buildings: StreetBuilding[],
+    buildings: StreetBuilding[],
     playerX: number,
     playerZ: number,
     railways: { points: [number, number][]; kind: string; name?: string; isBridge: boolean }[] = [],
@@ -763,13 +847,15 @@ export class LiveMapOverlays {
     this.signalVisuals = [];
     this.signalStops = [];
     this.ambientVehicles = [];
+    this.trains = [];
+    this.crossingGates = [];
 
     // Strictly flat black asphalt roads + lines + side footpaths + guard rails
     this.buildRoadsOverlay(roads);
 
     // Railway lines & automatic level crossings
     if (railways.length > 0) {
-      this.buildRailwaysAndCrossingsOverlay(railways, roads);
+      this.buildRailwaysAndCrossingsOverlay(railways, roads, buildings);
     }
 
     // Highway Shield Signboards (SH1, SH85, NH66, MDR, etc.) directly along matching roads
@@ -818,6 +904,8 @@ export class LiveMapOverlays {
     this.windmillRotors = [];
     this.lighthouseBeacons = [];
     this.airportLoops = [];
+    this.trains = [];
+    this.crossingGates = [];
 
     // 1. Subtle NASA/Terrarium Elevation Relief outside road corridors (roads remain 100% level!)
     this.buildFlatSafeTerrainRelief(elevation, data.roads);
@@ -825,8 +913,8 @@ export class LiveMapOverlays {
     // 2. Crisp Flat Black Asphalt Roads + Lines + Side Footpaths + Guard Rails
     this.buildRoadsOverlay(data.roads);
 
-    // 2b. Railway Lines + Ballast + Sleepers + Steel Rails + Level Crossings
-    this.buildRailwaysAndCrossingsOverlay(data.railways, data.roads);
+    // 2b. Railway Lines + Ballast + Sleepers + Steel Rails + Animated Trains + Automatic Level Crossings
+    this.buildRailwaysAndCrossingsOverlay(data.railways, data.roads, data.buildings);
 
     // 2c. Highway Shield Signboards (SH1, SH85, NH66, MDR, etc.) right along real roads
     this.buildHighwayShieldBoards(data.roads);
@@ -1070,63 +1158,148 @@ export class LiveMapOverlays {
       grassMatrices.push(dummy.matrix.clone());
     }
 
-    // Broadleaf / universal green trees (instanced trunks + canopies)
+    // Lush multi-tiered broadleaf trees (tapered trunk + 3 layered organic foliage crowns)
     if (treeMatrices.length > 0) {
-      const trunkGeom = new THREE.CylinderGeometry(0.22, 0.34, 3.6, 6);
-      trunkGeom.translate(0, 1.8, 0);
-      const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c3d28, roughness: 0.9 });
+      const trunkGeom = new THREE.CylinderGeometry(0.18, 0.38, 3.8, 7);
+      trunkGeom.translate(0, 1.9, 0);
+      const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5b3b24, roughness: 0.92 });
       const trunkInst = new THREE.InstancedMesh(trunkGeom, trunkMat, treeMatrices.length);
       trunkInst.castShadow = false;
       trunkInst.receiveShadow = true;
 
-      const crownGeom = new THREE.DodecahedronGeometry(2.5, 0);
-      crownGeom.translate(0, 4.9, 0);
-      const crownMat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(region.parkColor || region.grassColor || '#2f7a3e'),
-        roughness: 0.85,
+      const baseHex = region.parkColor || region.grassColor || '#2f7a3e';
+      const crownLowMat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(baseHex).multiplyScalar(0.84),
+        roughness: 0.88,
       });
-      const crownInst = new THREE.InstancedMesh(crownGeom, crownMat, treeMatrices.length);
-      crownInst.castShadow = true;
-      crownInst.receiveShadow = true;
+      const crownMidMat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(baseHex),
+        roughness: 0.84,
+      });
+      const crownTopMat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(baseHex).offsetHSL(0.02, 0.08, 0.1),
+        roughness: 0.82,
+      });
+
+      const lowGeo = new THREE.IcosahedronGeometry(2.15, 1);
+      lowGeo.scale(1.15, 0.72, 1.15);
+      lowGeo.translate(0, 4.1, 0);
+
+      const midGeo = new THREE.IcosahedronGeometry(1.75, 1);
+      midGeo.scale(1.08, 0.78, 1.05);
+      midGeo.translate(0.65, 5.1, 0.35);
+
+      const topGeo = new THREE.IcosahedronGeometry(1.45, 1);
+      topGeo.scale(1.0, 0.85, 1.0);
+      topGeo.translate(-0.55, 5.65, -0.4);
+
+      const lowInst = new THREE.InstancedMesh(lowGeo, crownLowMat, treeMatrices.length);
+      const midInst = new THREE.InstancedMesh(midGeo, crownMidMat, treeMatrices.length);
+      const topInst = new THREE.InstancedMesh(topGeo, crownTopMat, treeMatrices.length);
+      lowInst.castShadow = true;
+      lowInst.receiveShadow = true;
+      midInst.castShadow = false;
+      topInst.castShadow = false;
 
       for (let i = 0; i < treeMatrices.length; i++) {
         trunkInst.setMatrixAt(i, treeMatrices[i]);
-        crownInst.setMatrixAt(i, treeMatrices[i]);
+        lowInst.setMatrixAt(i, treeMatrices[i]);
+        midInst.setMatrixAt(i, treeMatrices[i]);
+        topInst.setMatrixAt(i, treeMatrices[i]);
       }
       trunkInst.instanceMatrix.needsUpdate = true;
-      crownInst.instanceMatrix.needsUpdate = true;
-      this.foliageGroup.add(trunkInst, crownInst);
+      lowInst.instanceMatrix.needsUpdate = true;
+      midInst.instanceMatrix.needsUpdate = true;
+      topInst.instanceMatrix.needsUpdate = true;
+      this.foliageGroup.add(trunkInst, lowInst, midInst, topInst);
     }
 
-    // Tropical coconut palms
+    // Authentic Kerala coconut palms (slightly leaning tapered trunk + 7 drooping arched frond blades + coconut cluster)
     if (palmMatrices.length > 0) {
-      const pTrunkGeom = new THREE.CylinderGeometry(0.18, 0.32, 8.2, 6);
-      pTrunkGeom.translate(0, 4.1, 0);
-      const pTrunkMat = new THREE.MeshStandardMaterial({ color: 0x6f4e37, roughness: 0.92 });
+      const pTrunkGeom = new THREE.CylinderGeometry(0.14, 0.32, 8.6, 7);
+      pTrunkGeom.translate(0, 4.3, 0);
+      pTrunkGeom.rotateZ(0.055);
+      const pTrunkMat = new THREE.MeshStandardMaterial({ color: 0x725238, roughness: 0.92 });
       const pTrunkInst = new THREE.InstancedMesh(pTrunkGeom, pTrunkMat, palmMatrices.length);
 
-      const frondGeom = new THREE.ConeGeometry(3.2, 2.2, 5);
-      frondGeom.translate(0, 8.3, 0);
-      const frondMat = new THREE.MeshStandardMaterial({ color: 0x2e8b3c, roughness: 0.8 });
-      const frondInst = new THREE.InstancedMesh(frondGeom, frondMat, palmMatrices.length);
+      const nutGeom = new THREE.SphereGeometry(0.32, 6, 5);
+      nutGeom.translate(-0.46, 8.2, 0);
+      const nutMat = new THREE.MeshStandardMaterial({ color: 0x4d7c0f, roughness: 0.72 });
+      const nutInst = new THREE.InstancedMesh(nutGeom, nutMat, palmMatrices.length);
+
+      const frondMat = new THREE.MeshStandardMaterial({
+        color: 0x2d8a3b,
+        roughness: 0.76,
+        side: THREE.DoubleSide,
+      });
+      const frondLeafGeo = new THREE.PlaneGeometry(0.95, 3.6, 1, 3);
+      // Arch frond outward and droop tip downward naturally
+      const fPos = frondLeafGeo.attributes.position as THREE.BufferAttribute;
+      for (let vi = 0; vi < fPos.count; vi++) {
+        const yVal = fPos.getY(vi); // -1.8 .. +1.8
+        const u = (yVal + 1.8) / 3.6; // 0 at base .. 1 at tip
+        const widthTaper = Math.sin(u * Math.PI);
+        fPos.setX(vi, fPos.getX(vi) * (0.28 + widthTaper * 0.92));
+        fPos.setZ(vi, u * 3.4);
+        fPos.setY(vi, Math.sin(u * Math.PI * 0.78) * 0.85 - u * u * 1.45);
+      }
+      frondLeafGeo.computeVertexNormals();
+
+      const frondCount = 7;
+      const totalFronds = palmMatrices.length * frondCount;
+      const frondInst = new THREE.InstancedMesh(frondLeafGeo, frondMat, totalFronds);
       frondInst.castShadow = true;
+
+      const tmpMat = new THREE.Matrix4();
+      const crownOffset = new THREE.Matrix4().makeTranslation(-0.46, 8.55, 0);
+      const rotMat = new THREE.Matrix4();
+      const pitchMat = new THREE.Matrix4();
+      let fCursor = 0;
 
       for (let i = 0; i < palmMatrices.length; i++) {
         pTrunkInst.setMatrixAt(i, palmMatrices[i]);
-        frondInst.setMatrixAt(i, palmMatrices[i]);
+        nutInst.setMatrixAt(i, palmMatrices[i]);
+        for (let k = 0; k < frondCount; k++) {
+          const ang = (k / frondCount) * Math.PI * 2 + (i % 3) * 0.25;
+          const droop = (k % 2 === 0 ? -0.14 : 0.1);
+          rotMat.makeRotationY(ang);
+          pitchMat.makeRotationX(droop);
+          tmpMat.copy(palmMatrices[i]).multiply(crownOffset).multiply(rotMat).multiply(pitchMat);
+          frondInst.setMatrixAt(fCursor++, tmpMat);
+        }
       }
       pTrunkInst.instanceMatrix.needsUpdate = true;
+      nutInst.instanceMatrix.needsUpdate = true;
       frondInst.instanceMatrix.needsUpdate = true;
-      this.foliageGroup.add(pTrunkInst, frondInst);
+      this.foliageGroup.add(pTrunkInst, nutInst, frondInst);
     }
 
-    // Crisp grass clumps
+    // Lush crossed 3-blade grass tufts (vibrant layered meadow green)
     if (grassMatrices.length > 0) {
-      const gGeom = new THREE.ConeGeometry(0.75, 0.65, 4);
-      gGeom.translate(0, 0.28, 0);
-      const gMat = new THREE.MeshStandardMaterial({ color: 0x4ca64c, roughness: 0.9 });
-      const gInst = new THREE.InstancedMesh(gGeom, gMat, grassMatrices.length);
-      for (let i = 0; i < grassMatrices.length; i++) gInst.setMatrixAt(i, grassMatrices[i]);
+      const bladeGeo = new THREE.PlaneGeometry(0.95, 0.75, 1, 2);
+      const bp = bladeGeo.attributes.position as THREE.BufferAttribute;
+      for (let vi = 0; vi < bp.count; vi++) {
+        const y = bp.getY(vi);
+        if (y > 0.2) bp.setX(vi, bp.getX(vi) * 0.35);
+      }
+      bladeGeo.translate(0, 0.35, 0);
+      bladeGeo.computeVertexNormals();
+      const gMat = new THREE.MeshStandardMaterial({
+        color: 0x3f9f44,
+        roughness: 0.88,
+        side: THREE.DoubleSide,
+      });
+      const gInst = new THREE.InstancedMesh(bladeGeo, gMat, grassMatrices.length * 3);
+      const rA = new THREE.Matrix4().makeRotationY(0);
+      const rB = new THREE.Matrix4().makeRotationY(Math.PI / 3);
+      const rC = new THREE.Matrix4().makeRotationY((Math.PI * 2) / 3);
+      const gTmp = new THREE.Matrix4();
+      let gIdx = 0;
+      for (let i = 0; i < grassMatrices.length; i++) {
+        gInst.setMatrixAt(gIdx++, gTmp.copy(grassMatrices[i]).multiply(rA));
+        gInst.setMatrixAt(gIdx++, gTmp.copy(grassMatrices[i]).multiply(rB));
+        gInst.setMatrixAt(gIdx++, gTmp.copy(grassMatrices[i]).multiply(rC));
+      }
       gInst.instanceMatrix.needsUpdate = true;
       this.foliageGroup.add(gInst);
     }
@@ -1162,22 +1335,16 @@ export class LiveMapOverlays {
       if (ctx) {
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, 64, 64);
-        // Subtle floor band
         ctx.fillStyle = 'rgba(0,0,0,0.08)';
         ctx.fillRect(0, 0, 64, 4);
         ctx.fillRect(0, 32, 64, 3);
-        // Crisp paired windows
-        ctx.fillStyle = 'rgba(30,41,59,0.52)';
+        ctx.fillStyle = 'rgba(30,41,59,0.56)';
         for (const wy of [10, 42]) {
-          for (const wx of [8, 26, 44]) {
-            ctx.fillRect(wx, wy, 12, 14);
-          }
+          for (const wx of [8, 26, 44]) ctx.fillRect(wx, wy, 12, 14);
         }
-        ctx.fillStyle = 'rgba(186,230,253,0.45)';
+        ctx.fillStyle = 'rgba(186,230,253,0.48)';
         for (const wy of [12, 44]) {
-          for (const wx of [10, 28, 46]) {
-            ctx.fillRect(wx, wy, 8, 5);
-          }
+          for (const wx of [10, 28, 46]) ctx.fillRect(wx, wy, 8, 5);
         }
       }
       const t = new THREE.CanvasTexture(c);
@@ -1188,7 +1355,98 @@ export class LiveMapOverlays {
       return t;
     };
 
+    // Authentic Kerala rolling corrugated steel shutters for ground-floor shops
+    const createShutterTexture = (): THREE.CanvasTexture => {
+      const c = document.createElement('canvas');
+      c.width = 128;
+      c.height = 64;
+      const ctx = c.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#e5e7eb';
+        ctx.fillRect(0, 0, 128, 64);
+        // Header fascia / shop signboard strip
+        ctx.fillStyle = '#1e3a8a';
+        ctx.fillRect(0, 0, 128, 12);
+        ctx.fillStyle = '#facc15';
+        ctx.fillRect(8, 3, 112, 6);
+        // Two or three rolling steel shutter bays with corrugated ribs
+        for (const sx of [6, 48, 90]) {
+          ctx.fillStyle = '#94a3b8';
+          ctx.fillRect(sx, 14, 32, 48);
+          ctx.fillStyle = '#64748b';
+          for (let ry = 17; ry < 60; ry += 4) {
+            ctx.fillRect(sx + 1, ry, 30, 1.8);
+          }
+          // Bottom locking bar & handle
+          ctx.fillStyle = '#334155';
+          ctx.fillRect(sx, 58, 32, 4);
+        }
+      }
+      const t = new THREE.CanvasTexture(c);
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.wrapS = THREE.RepeatWrapping;
+      t.wrapT = THREE.ClampToEdgeWrapping;
+      t.repeat.set(0.12, 1);
+      return t;
+    };
+
+    // Dark reflective black glass curtain wall for 3-4+ story commercial buildings
+    const createBlackGlassTexture = (): THREE.CanvasTexture => {
+      const c = document.createElement('canvas');
+      c.width = 64;
+      c.height = 64;
+      const ctx = c.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#090f1a';
+        ctx.fillRect(0, 0, 64, 64);
+        // Subtle sky reflection gradient
+        const grad = ctx.createLinearGradient(0, 0, 64, 64);
+        grad.addColorStop(0, 'rgba(56,189,248,0.22)');
+        grad.addColorStop(0.5, 'rgba(15,23,42,0.12)');
+        grad.addColorStop(1, 'rgba(148,163,184,0.25)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, 64, 64);
+        // Aluminum horizontal & vertical mullions
+        ctx.fillStyle = '#334155';
+        ctx.fillRect(0, 30, 64, 3);
+        ctx.fillRect(0, 61, 64, 3);
+        ctx.fillRect(20, 0, 2, 64);
+        ctx.fillRect(42, 0, 2, 64);
+      }
+      const t = new THREE.CanvasTexture(c);
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.wrapS = THREE.RepeatWrapping;
+      t.wrapT = THREE.RepeatWrapping;
+      t.repeat.set(0.18, 0.16);
+      return t;
+    };
+
+    const createNameBoardTex = (label: string, bgHex: string, borderHex: string): THREE.CanvasTexture => {
+      const c = document.createElement('canvas');
+      c.width = 256;
+      c.height = 64;
+      const ctx = c.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = bgHex;
+        ctx.fillRect(0, 0, 256, 64);
+        ctx.strokeStyle = borderHex;
+        ctx.lineWidth = 6;
+        ctx.strokeRect(3, 3, 250, 58);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '800 22px "Plus Jakarta Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label.slice(0, 20), 128, 33, 232);
+      }
+      const t = new THREE.CanvasTexture(c);
+      t.colorSpace = THREE.SRGBColorSpace;
+      return t;
+    };
+
     const wallTex = createWallTexture();
+    const shutterTex = createShutterTexture();
+    const blackGlassTex = createBlackGlassTexture();
+
     const bodyMats = wallPalette.map(
       (hex) =>
         new THREE.MeshStandardMaterial({
@@ -1201,12 +1459,61 @@ export class LiveMapOverlays {
     const roofMats = roofPalette.map(
       (hex) => new THREE.MeshStandardMaterial({ color: hex, roughness: 0.72, metalness: 0.08 }),
     );
+    const shutterMat = new THREE.MeshStandardMaterial({ map: shutterTex, roughness: 0.56, metalness: 0.35 });
+    const blackGlassMat = new THREE.MeshStandardMaterial({
+      map: blackGlassTex,
+      roughness: 0.12,
+      metalness: 0.82,
+    });
     const whiteMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.65, metalness: 0.04 });
     const mosqueGreenMat = new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.42, metalness: 0.18 });
     const templeGoldMat = new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.48, metalness: 0.25 });
     const crossRedMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45, metalness: 0.08 });
+    const policeBlueMat = new THREE.MeshStandardMaterial({ color: 0x1d4ed8, roughness: 0.48, metalness: 0.12 });
+    const policeKhakiMat = new THREE.MeshStandardMaterial({ color: 0xd6c7a1, map: wallTex, roughness: 0.76 });
+    const rationYellowMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.58 });
     const slateMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.65, metalness: 0.12 });
     const schoolMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, map: wallTex, roughness: 0.76, metalness: 0.04 });
+    const wallBorderMat = new THREE.MeshStandardMaterial({ color: 0xd6d3d1, roughness: 0.88 });
+    const gateIronMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.42, metalness: 0.75 });
+    const verandahRailMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.45, metalness: 0.65 });
+
+    // Strict vertex + midpoint clearance check so NO building corner ever encroaches onto asphalt
+    const overlapsRoadFootprint = (pts: [number, number][]): boolean => {
+      if (roads.length === 0) return false;
+      for (let rIdx = 0; rIdx < roads.length; rIdx++) {
+        const r = roads[rIdx];
+        if (r.tier === 'footpath' || r.points.length < 2) continue;
+        const reqClear = Math.max(3.6, r.width * 0.54 + 1.3);
+        for (let i = 1; i < r.points.length; i++) {
+          const [x0, z0] = r.points[i - 1];
+          const [x1, z1] = r.points[i];
+          const segMinX = (x0 < x1 ? x0 : x1) - reqClear;
+          const segMaxX = (x0 > x1 ? x0 : x1) + reqClear;
+          const segMinZ = (z0 < z1 ? z0 : z1) - reqClear;
+          const segMaxZ = (z0 > z1 ? z0 : z1) + reqClear;
+          const dx = x1 - x0;
+          const dz = z1 - z0;
+          const lenSq = dx * dx + dz * dz || 1;
+
+          for (let j = 0; j < pts.length; j++) {
+            const [vx, vz] = pts[j];
+            if (vx >= segMinX && vx <= segMaxX && vz >= segMinZ && vz <= segMaxZ) {
+              const t = Math.max(0, Math.min(1, ((vx - x0) * dx + (vz - z0) * dz) / lenSq));
+              if (Math.hypot(vx - (x0 + t * dx), vz - (z0 + t * dz)) < reqClear) return true;
+            }
+            const [nx, nz] = pts[(j + 1) % pts.length];
+            const mx = (vx + nx) * 0.5;
+            const mz = (vz + nz) * 0.5;
+            if (mx >= segMinX && mx <= segMaxX && mz >= segMinZ && mz <= segMaxZ) {
+              const t = Math.max(0, Math.min(1, ((mx - x0) * dx + (mz - z0) * dz) / lenSq));
+              if (Math.hypot(mx - (x0 + t * dx), mz - (z0 + t * dz)) < reqClear) return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
 
     // Sort closest to player first so immediate neighborhood buildings ALWAYS build first
     const ranked = buildings
@@ -1223,8 +1530,9 @@ export class LiveMapOverlays {
       })
       .sort((a, b) => a.distSq - b.distSq);
 
-    const cap = Math.min(450, ranked.length);
+    const cap = Math.min(420, ranked.length);
     let builtCount = 0;
+    let boardCount = 0;
     const isPitchedZone = region.residentialRoof !== 'flat';
 
     for (let i = 0; i < cap; i++) {
@@ -1245,79 +1553,128 @@ export class LiveMapOverlays {
 
       const rawW = maxX - minX;
       const rawD = maxZ - minZ;
-      if (rawW < 1.2 || rawD < 1.2) continue;
+      if (rawW < 1.8 || rawD < 1.8) continue;
 
-      // Only skip if centroid is literally on top of a road centerline (OSM parser already nudges footprints clear)
-      if (roads.length > 0 && minDistToRoads(cx, cz, roads) < 3.4) continue;
+      // Reject any footprint whose corners or edges actually intrude onto any road
+      if (overlapsRoadFootprint(b.points)) continue;
 
       const sym = b.symbolKind;
       const kind = b.kind;
+      const lowerName = `${b.name || ''} ${b.osmTypeLabel || ''} ${b.subKind || ''}`.toLowerCase();
+
       const isMosque = kind === 'mosque' || sym === 'mosque';
       const isChurch = kind === 'church' || sym === 'church';
       const isTemple = kind === 'temple' || sym === 'temple';
       const isHospital = kind === 'hospital' || sym === 'hospital';
       const isSchool = kind === 'school' || sym === 'school';
+      const isPolice = sym === 'police' || b.subKind === 'police' || /police|പോലീസ്/i.test(lowerName);
+      const isRation = b.subKind === 'ration' || /ration|fair price|maveli|supplyco|റേഷൻ/i.test(lowerName);
       const isFuel = sym === 'fuel';
-      const isTall = (b.levels >= 3 || b.height >= 10) && !isFuel;
+      const isShop =
+        sym === 'shop' ||
+        sym === 'cafe' ||
+        sym === 'office' ||
+        sym === 'bank' ||
+        sym === 'apartments' ||
+        kind === 'commercial' ||
+        isRation;
+      const levels = Math.max(1, b.levels || Math.round((b.height || 6.2) / 3.4));
+      const isTallGlass = isShop && levels >= 3 && !isFuel && !isRation;
+      const isTwoStoryVerandah = isShop && levels === 2 && !isFuel && !isRation;
 
       const h = Math.max(
-        isFuel ? 4.4 : 4.0,
-        Math.min(isTall ? 46 : 26, b.height || (isMosque || isChurch || isTemple ? 9.5 : 6.2)),
+        isFuel ? 4.4 : isShop ? 4.2 : 3.8,
+        Math.min(isTallGlass ? 42 : 24, b.height || (isMosque || isChurch || isTemple ? 9.5 : levels * 3.5)),
       );
 
-      // Build exact real OSM polygon shape in (x, -z) so rotateX(-PI/2) maps to (x, +height, +z)
       const cleaned: [number, number][] = [];
       for (let j = 0; j < b.points.length; j++) {
         const pt = b.points[j];
         const prev = cleaned[cleaned.length - 1];
-        if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 0.35) {
-          cleaned.push(pt);
-        }
+        if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 0.35) cleaned.push(pt);
       }
       if (cleaned.length > 2) {
         const first = cleaned[0];
         const last = cleaned[cleaned.length - 1];
-        if (Math.hypot(first[0] - last[0], first[1] - last[1]) < 0.35) {
-          cleaned.pop();
-        }
+        if (Math.hypot(first[0] - last[0], first[1] - last[1]) < 0.35) cleaned.pop();
       }
       if (cleaned.length < 3 || cleaned.length > 48) continue;
 
       const shape = new THREE.Shape();
       shape.moveTo(cleaned[0][0], -cleaned[0][1]);
-      for (let j = 1; j < cleaned.length; j++) {
-        shape.lineTo(cleaned[j][0], -cleaned[j][1]);
-      }
+      for (let j = 1; j < cleaned.length; j++) shape.lineTo(cleaned[j][0], -cleaned[j][1]);
       shape.closePath();
 
       let wallMat = bodyMats[(b.colorIndex ?? i) % bodyMats.length];
       let roofMat = roofMats[(b.colorIndex ?? i) % roofMats.length];
-      if (isMosque || isChurch || isHospital) {
-        wallMat = whiteMat;
-      } else if (isTemple) {
-        wallMat = schoolMat;
-      } else if (isSchool) {
-        wallMat = schoolMat;
-      }
+      if (isMosque || isChurch || isHospital) wallMat = whiteMat;
+      else if (isPolice) wallMat = policeKhakiMat;
+      else if (isRation) wallMat = rationYellowMat;
+      else if (isTemple || isSchool) wallMat = schoolMat;
+
       if (isMosque) roofMat = mosqueGreenMat;
       else if (isTemple) roofMat = templeGoldMat;
+      else if (isPolice) roofMat = policeBlueMat;
+      else if (isRation) roofMat = crossRedMat;
       else if (isHospital) roofMat = slateMat;
       else if (isFuel) roofMat = crossRedMat;
 
       try {
-        const extrudeGeo = new THREE.ExtrudeGeometry(shape, {
-          depth: isFuel ? 0.9 : h,
-          bevelEnabled: false,
-          curveSegments: 1,
-        });
-        extrudeGeo.rotateX(-Math.PI / 2);
-        const wallMesh = new THREE.Mesh(extrudeGeo, wallMat);
-        if (isFuel) wallMesh.position.y = h - 0.9;
-        wallMesh.castShadow = builtCount < 140;
-        wallMesh.receiveShadow = true;
-        this.buildingsGroup.add(wallMesh);
+        if (isShop && !isFuel && (isTwoStoryVerandah || isTallGlass)) {
+          // Ground floor: authentic Kerala rolling steel shutters + signboard fascia
+          const groundH = Math.min(3.8, h * 0.48);
+          const gfGeo = new THREE.ExtrudeGeometry(shape, { depth: groundH, bevelEnabled: false, curveSegments: 1 });
+          gfGeo.rotateX(-Math.PI / 2);
+          const gfMesh = new THREE.Mesh(gfGeo, isRation ? rationYellowMat : shutterMat);
+          gfMesh.castShadow = builtCount < 110;
+          gfMesh.receiveShadow = true;
+          this.buildingsGroup.add(gfMesh);
 
-        // Matched polygon roof slab so every building silhouette reads cleanly from orbit & street level
+          // Upper floors: 3-4+ story black glass curtain wall OR 2-story verandah + terrace
+          const upperH = Math.max(2.6, h - groundH);
+          const ufGeo = new THREE.ExtrudeGeometry(shape, { depth: upperH, bevelEnabled: false, curveSegments: 1 });
+          ufGeo.rotateX(-Math.PI / 2);
+          const ufMesh = new THREE.Mesh(ufGeo, isTallGlass ? blackGlassMat : wallMat);
+          ufMesh.position.y = groundH;
+          ufMesh.castShadow = builtCount < 110;
+          ufMesh.receiveShadow = true;
+          this.buildingsGroup.add(ufMesh);
+
+          // Balcony / verandah parapet railing ledge on 2-story shops
+          if (isTwoStoryVerandah) {
+            const ledge = new THREE.Mesh(
+              new THREE.BoxGeometry(rawW + 0.9, 0.22, rawD + 0.9),
+              whiteMat,
+            );
+            ledge.position.set(cx, groundH + 0.08, cz);
+            this.buildingsGroup.add(ledge);
+
+            const rail = new THREE.Mesh(
+              new THREE.BoxGeometry(rawW + 0.85, 0.14, rawD + 0.85),
+              verandahRailMat,
+            );
+            rail.position.set(cx, groundH + 1.05, cz);
+            this.buildingsGroup.add(rail);
+          }
+
+          // Clean terrace roof parapet rim
+          const parapet = new THREE.Mesh(new THREE.BoxGeometry(rawW + 0.3, 0.55, rawD + 0.3), roofMat);
+          parapet.position.set(cx, h + 0.25, cz);
+          this.buildingsGroup.add(parapet);
+        } else {
+          const extrudeGeo = new THREE.ExtrudeGeometry(shape, {
+            depth: isFuel ? 0.9 : h,
+            bevelEnabled: false,
+            curveSegments: 1,
+          });
+          extrudeGeo.rotateX(-Math.PI / 2);
+          const wallMesh = new THREE.Mesh(extrudeGeo, isRation ? rationYellowMat : isShop && !isFuel ? shutterMat : wallMat);
+          if (isFuel) wallMesh.position.y = h - 0.9;
+          wallMesh.castShadow = builtCount < 110;
+          wallMesh.receiveShadow = true;
+          this.buildingsGroup.add(wallMesh);
+        }
+
         const roofGeo = new THREE.ShapeGeometry(shape);
         roofGeo.rotateX(-Math.PI / 2);
         const roofMesh = new THREE.Mesh(roofGeo, roofMat);
@@ -1325,7 +1682,7 @@ export class LiveMapOverlays {
         roofMesh.receiveShadow = true;
         this.buildingsGroup.add(roofMesh);
 
-        // Pitched pyramidal cap for smaller residential houses in sloped/tiled regions
+        // Pitched pyramidal cap for smaller residential houses in tiled regions
         const span = Math.min(rawW, rawD);
         if (
           !isMosque &&
@@ -1333,7 +1690,8 @@ export class LiveMapOverlays {
           !isTemple &&
           !isHospital &&
           !isFuel &&
-          !isTall &&
+          !isShop &&
+          !isTallGlass &&
           (isPitchedZone || kind === 'house') &&
           cleaned.length <= 8 &&
           span >= 4.0 &&
@@ -1344,7 +1702,11 @@ export class LiveMapOverlays {
           hipGeo.rotateY(Math.PI / 4);
           const hipMesh = new THREE.Mesh(hipGeo, roofMat);
           hipMesh.position.set(cx, h + ridgeH * 0.5, cz);
-          hipMesh.scale.set(rawW / Math.max(1, rawD) > 1.25 ? 1.15 : 0.95, 1, rawD / Math.max(1, rawW) > 1.25 ? 1.15 : 0.95);
+          hipMesh.scale.set(
+            rawW / Math.max(1, rawD) > 1.25 ? 1.15 : 0.95,
+            1,
+            rawD / Math.max(1, rawW) > 1.25 ? 1.15 : 0.95,
+          );
           this.buildingsGroup.add(hipMesh);
         }
 
@@ -1360,7 +1722,71 @@ export class LiveMapOverlays {
           }
         }
 
-        // Identified landmark roof features built locally on each real OSM footprint
+        // Official Kerala Ration Shop bold Red top fascia stripe
+        if (isRation) {
+          const fascia = new THREE.Mesh(new THREE.BoxGeometry(rawW + 0.4, 0.72, rawD + 0.4), crossRedMat);
+          fascia.position.set(cx, Math.min(3.5, h - 0.35), cz);
+          this.buildingsGroup.add(fascia);
+        }
+
+        // Compound wall & entrance gate around nearby residential/civic plots
+        if (builtCount < 90 && !isFuel && rawW < 28 && rawD < 28) {
+          const pad = 1.6;
+          const hw = rawW * 0.5 + pad;
+          const hd = rawD * 0.5 + pad;
+          const wallH = 1.25;
+          const wallThick = 0.22;
+          // Back, left, right compound walls
+          const backW = new THREE.Mesh(new THREE.BoxGeometry(hw * 2, wallH, wallThick), wallBorderMat);
+          backW.position.set(cx, wallH * 0.5, cz - hd);
+          const leftW = new THREE.Mesh(new THREE.BoxGeometry(wallThick, wallH, hd * 2), wallBorderMat);
+          leftW.position.set(cx - hw, wallH * 0.5, cz);
+          const rightW = new THREE.Mesh(new THREE.BoxGeometry(wallThick, wallH, hd * 2), wallBorderMat);
+          rightW.position.set(cx + hw, wallH * 0.5, cz);
+          // Split front wall leaving clean gate opening + twin gate pillars + iron gate
+          const segW = Math.max(0.8, hw - 1.7);
+          const fLeft = new THREE.Mesh(new THREE.BoxGeometry(segW, wallH, wallThick), wallBorderMat);
+          fLeft.position.set(cx - hw + segW * 0.5, wallH * 0.5, cz + hd);
+          const fRight = new THREE.Mesh(new THREE.BoxGeometry(segW, wallH, wallThick), wallBorderMat);
+          fRight.position.set(cx + hw - segW * 0.5, wallH * 0.5, cz + hd);
+          const pillarL = new THREE.Mesh(new THREE.BoxGeometry(0.42, 1.85, 0.42), wallBorderMat);
+          pillarL.position.set(cx - 1.7, 0.92, cz + hd);
+          const pillarR = new THREE.Mesh(new THREE.BoxGeometry(0.42, 1.85, 0.42), wallBorderMat);
+          pillarR.position.set(cx + 1.7, 0.92, cz + hd);
+          const gate = new THREE.Mesh(new THREE.BoxGeometry(3.0, 1.15, 0.08), gateIronMat);
+          gate.position.set(cx, 0.65, cz + hd);
+          this.buildingsGroup.add(backW, leftW, rightW, fLeft, fRight, pillarL, pillarR, gate);
+        }
+
+        // 4-SIDED BUILDING NAME BOARDS mounted cleanly on all 4 walls for named / identified buildings!
+        const displayTitle = b.name || (isPolice ? 'POLICE STATION' : isRation ? 'RATION SHOP' : isHospital ? 'HOSPITAL' : isMosque ? 'MASJID' : isChurch ? 'CHURCH' : isTemple ? 'TEMPLE' : isSchool ? 'SCHOOL' : undefined);
+        if (displayTitle && boardCount < 65 && rawW >= 4.0 && rawD >= 4.0) {
+          const bgHex = isPolice ? '#1e3a8a' : isRation ? '#b91c1c' : isMosque ? '#065f46' : isHospital ? '#991b1b' : '#0f172a';
+          const borderHex = isRation ? '#facc15' : isPolice ? '#dc2626' : '#f8fafc';
+          const bTex = createNameBoardTex(displayTitle, bgHex, borderHex);
+          const bMat = new THREE.MeshStandardMaterial({ map: bTex, roughness: 0.45 });
+          const bY = Math.min(h - 0.8, isShop ? 3.9 : Math.max(2.9, h * 0.68));
+          const boardW = Math.min(Math.max(3.0, Math.min(rawW, rawD) * 0.72), 6.2);
+          const boardH = Math.min(1.4, boardW * 0.28);
+          const panelGeo = new THREE.PlaneGeometry(boardW, boardH);
+
+          // Front (+Z), Back (-Z), Right (+X), Left (-X)
+          const faces: [number, number, number][] = [
+            [cx, cz + rawD * 0.5 + 0.18, 0],
+            [cx, cz - rawD * 0.5 - 0.18, Math.PI],
+            [cx + rawW * 0.5 + 0.18, cz, Math.PI / 2],
+            [cx - rawW * 0.5 - 0.18, cz, -Math.PI / 2],
+          ];
+          for (const [fx, fz, ry] of faces) {
+            const p = new THREE.Mesh(panelGeo, bMat);
+            p.position.set(fx, bY, fz);
+            p.rotation.y = ry;
+            this.buildingsGroup.add(p);
+          }
+          boardCount++;
+        }
+
+        // Identified landmark roof features
         if (isMosque) {
           const domeR = Math.max(2.2, Math.min(5.2, span * 0.3));
           const dome = new THREE.Mesh(
@@ -1369,16 +1795,13 @@ export class LiveMapOverlays {
           );
           dome.position.set(cx, h, cz);
           this.buildingsGroup.add(dome);
-
           const finial = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 1.8, 6), templeGoldMat);
           finial.position.set(cx, h + domeR + 0.8, cz);
           this.buildingsGroup.add(finial);
-
           const minaretH = h + 8.5;
           const minaret = new THREE.Mesh(new THREE.CylinderGeometry(0.58, 0.82, minaretH, 8), whiteMat);
           minaret.position.set(cx + rawW * 0.36, minaretH * 0.5, cz + rawD * 0.36);
           this.buildingsGroup.add(minaret);
-
           const mCap = new THREE.Mesh(new THREE.ConeGeometry(0.75, 2.2, 8), mosqueGreenMat);
           mCap.position.set(cx + rawW * 0.36, minaretH + 1.0, cz + rawD * 0.36);
           this.buildingsGroup.add(mCap);
@@ -1419,7 +1842,6 @@ export class LiveMapOverlays {
 
         builtCount++;
       } catch {
-        // Fallback box if an irregular polygon fails triangulation
         const fallback = new THREE.Mesh(
           new THREE.BoxGeometry(Math.max(4, Math.min(34, rawW)), h, Math.max(4, Math.min(34, rawD))),
           wallMat,
@@ -1470,9 +1892,9 @@ export class LiveMapOverlays {
       polygonOffsetUnits: -4,
     });
     const footpathMat = new THREE.MeshStandardMaterial({
-      color: 0xc2c9d2,
+      color: 0x3b4450, // Visible dark-slate paved pocket & rural road lanes!
       roughness: 0.92,
-      metalness: 0.02,
+      metalness: 0.03,
       side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -3,
@@ -1483,6 +1905,9 @@ export class LiveMapOverlays {
       roughness: 0.85,
       metalness: 0.05,
     });
+    const curbBlackMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.82 });
+    const curbWhiteMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.65 });
+    const curbYellowMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.55 });
     const guardSteelMat = new THREE.MeshStandardMaterial({
       color: 0xcbd5e1,
       roughness: 0.36,
@@ -1560,6 +1985,9 @@ export class LiveMapOverlays {
     const yellowDashMatrices: THREE.Matrix4[] = [];
     const edgeMatrices: THREE.Matrix4[] = [];
     const curbMatrices: THREE.Matrix4[] = [];
+    const curbBlackMatrices: THREE.Matrix4[] = [];
+    const curbWhiteMatrices: THREE.Matrix4[] = [];
+    const curbYellowMatrices: THREE.Matrix4[] = [];
     const railMatrices: THREE.Matrix4[] = [];
     const postMatrices: THREE.Matrix4[] = [];
     const dummy = new THREE.Object3D();
@@ -1568,7 +1996,7 @@ export class LiveMapOverlays {
       if (r.points.length < 2) continue;
 
       if (r.tier === 'footpath') {
-        const halfW = Math.max(0.85, Math.min(1.8, r.width * 0.5));
+        const halfW = Math.max(1.35, Math.min(2.3, r.width * 0.68));
         for (let i = 1; i < r.points.length; i++) {
           const [x0, z0] = r.points[i - 1];
           const [x1, z1] = r.points[i];
@@ -1638,14 +2066,30 @@ export class LiveMapOverlays {
             roadY + 0.025,
           );
 
-          // Curb lip between asphalt & footpath
-          if (len > 4.5 && curbMatrices.length < 1800) {
-            const cOff = halfW + 0.12;
-            dummy.position.set(midX + perpX * side * cOff, roadY + 0.06, midZ + perpZ * side * cOff);
-            dummy.rotation.set(0, yaw, 0);
-            dummy.scale.set(0.24, 0.14, len);
-            dummy.updateMatrix();
-            curbMatrices.push(dummy.matrix.clone());
+          // Striped alternating Black-and-White (city/secondary) & Yellow-and-Black (highway) kerb blocks!
+          if (len > 4.5 && curbMatrices.length < 1600) {
+            const cOff = halfW + 0.14;
+            if (isMain && len > 6 && (curbBlackMatrices.length + curbWhiteMatrices.length + curbYellowMatrices.length < 2200)) {
+              const blockLen = 2.0;
+              let bIdx = 0;
+              for (let d = 1.0; d < len - 0.5; d += blockLen) {
+                const t = d / len;
+                dummy.position.set(x0 + dx * t + perpX * side * cOff, roadY + 0.1, z0 + dz * t + perpZ * side * cOff);
+                dummy.rotation.set(0, yaw, 0);
+                dummy.scale.set(0.28, 0.22, Math.min(blockLen, len - d));
+                dummy.updateMatrix();
+                if (bIdx % 2 === 0) curbBlackMatrices.push(dummy.matrix.clone());
+                else if (isHighway) curbYellowMatrices.push(dummy.matrix.clone());
+                else curbWhiteMatrices.push(dummy.matrix.clone());
+                bIdx++;
+              }
+            } else {
+              dummy.position.set(midX + perpX * side * cOff, roadY + 0.06, midZ + perpZ * side * cOff);
+              dummy.rotation.set(0, yaw, 0);
+              dummy.scale.set(0.24, 0.14, len);
+              dummy.updateMatrix();
+              curbMatrices.push(dummy.matrix.clone());
+            }
           }
         }
 
@@ -1753,6 +2197,9 @@ export class LiveMapOverlays {
     addInst(unitQuad, yellowDashMatrices, yellowDashMat, 'RoadYellowDashes', 7);
     addInst(unitQuad, edgeMatrices, edgeMat, 'RoadEdgeLines', 7);
     addInst(unitBox, curbMatrices, curbMat, 'RoadCurbs', 7);
+    addInst(unitBox, curbBlackMatrices, curbBlackMat, 'RoadCurbsBlack', 7);
+    addInst(unitBox, curbWhiteMatrices, curbWhiteMat, 'RoadCurbsWhite', 7);
+    addInst(unitBox, curbYellowMatrices, curbYellowMat, 'RoadCurbsYellow', 7);
     addInst(unitBox, railMatrices, guardSteelMat, 'RoadSafetyGuardRails', 8, true);
     addInst(unitBox, postMatrices, guardPostMat, 'RoadGuardRailPosts', 8, true);
 
@@ -1767,6 +2214,7 @@ export class LiveMapOverlays {
   private buildRailwaysAndCrossingsOverlay(
     railways: { points: [number, number][]; kind: string; name?: string; isBridge: boolean }[],
     roads: StreetRoad[],
+    buildings: StreetBuilding[] = [],
   ): void {
     if (!railways || railways.length === 0) return;
 
@@ -1947,25 +2395,40 @@ export class LiveMapOverlays {
                 this.contentGroup.add(arm);
               }
 
-              // Twin red warning beacons
+              // Twin red warning beacons (animated alternately when train approaches!)
+              const crossingLampMats: THREE.MeshStandardMaterial[] = [];
               for (const lx of [-0.28, 0.28]) {
-                const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 8), redMat);
+                const lMat = new THREE.MeshStandardMaterial({
+                  color: 0xdc2626,
+                  emissive: 0xdc2626,
+                  emissiveIntensity: 0.2,
+                  roughness: 0.35,
+                });
+                const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.16, 10, 8), lMat);
                 lamp.position.set(px + rPerpX * lx, 2.55, pz + rPerpZ * lx);
                 this.contentGroup.add(lamp);
+                crossingLampMats.push(lMat);
               }
 
-              // Raised red-and-white striped barrier arm resting beside the track
+              // Animated red-and-white striped boom gate barrier (lowers automatically for approaching trains!)
               const gatePivot = new THREE.Group();
               gatePivot.position.set(px, 1.15, pz);
               gatePivot.rotation.y = rYaw;
-              gatePivot.rotation.z = side > 0 ? 0.45 : -0.45; // open position tilted up so cars drive cleanly through!
+              gatePivot.rotation.z = side > 0 ? 1.12 : -1.12; // starts raised cleanly
               const segCount = 6;
               for (let s = 0; s < segCount; s++) {
-                const seg = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.11, 0.09), s % 2 === 0 ? redMat : whiteMat);
-                seg.position.x = -side * (0.4 + s * 0.68);
+                const seg = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.12, 0.09), s % 2 === 0 ? redMat : whiteMat);
+                seg.position.x = -side * (0.4 + s * 0.72);
                 gatePivot.add(seg);
               }
               this.contentGroup.add(gatePivot);
+              let existing = this.crossingGates.find((g) => Math.hypot(g.x - hx, g.z - hz) < 4);
+              if (!existing) {
+                existing = { x: hx, z: hz, gates: [], lampMats: [], closed: false, closeAmount: 0 };
+                this.crossingGates.push(existing);
+              }
+              existing.gates.push({ pivot: gatePivot, side });
+              existing.lampMats.push(...crossingLampMats);
               void rux;
               void ruz;
             }
@@ -2007,6 +2470,143 @@ export class LiveMapOverlays {
       inst.computeBoundingSphere();
       this.contentGroup.add(inst);
     }
+
+    // Spawn animated trains (Vande Bharat, Metro, Passenger, Goods) on real OSM tracks!
+    const stationPoints: [number, number][] = buildings
+      .filter((b) => b.symbolKind === 'station' || /station|halt|railway|മെട്രോ/i.test(`${b.name || ''} ${b.osmTypeLabel || ''}`))
+      .map((b) => [
+        b.points.reduce((a, p) => a + p[0], 0) / Math.max(1, b.points.length),
+        b.points.reduce((a, p) => a + p[1], 0) / Math.max(1, b.points.length),
+      ]);
+
+    const trainCycle: TrainKind[] = ['vande-bharat', 'passenger', 'metro', 'goods'];
+    const validTracks = railways
+      .map((rw) => {
+        const cumDist: number[] = [0];
+        for (let i = 1; i < rw.points.length; i++) {
+          cumDist.push(
+            cumDist[i - 1] + Math.hypot(rw.points[i][0] - rw.points[i - 1][0], rw.points[i][1] - rw.points[i - 1][1]),
+          );
+        }
+        return { rw, cumDist, totalLen: cumDist[cumDist.length - 1] || 0 };
+      })
+      .filter((t) => t.totalLen >= 110)
+      .sort((a, b) => b.totalLen - a.totalLen)
+      .slice(0, 4);
+
+    validTracks.forEach((tr, idx) => {
+      const kind: TrainKind = tr.rw.kind === 'subway' || tr.rw.kind === 'light_rail' || tr.rw.kind === 'tram'
+        ? 'metro'
+        : trainCycle[idx % trainCycle.length];
+
+      const trainGrp = new THREE.Group();
+      const glassMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.14, metalness: 0.85 });
+      const bogieMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.72, metalness: 0.55 });
+      const carLen = kind === 'goods' ? 8.2 : 9.4;
+      const carCount = kind === 'metro' ? 3 : 4;
+      const gap = 0.65;
+      const bodyColor =
+        kind === 'vande-bharat'
+          ? 0xf8fafc
+          : kind === 'metro'
+            ? 0xe2e8f0
+            : kind === 'passenger'
+              ? 0x1d4ed8
+              : 0x991b1b;
+      const stripeColor =
+        kind === 'vande-bharat'
+          ? 0xf97316
+          : kind === 'metro'
+            ? 0x06b6d4
+            : kind === 'passenger'
+              ? 0xfde68a
+              : 0xfacc15;
+      const bodyMat = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.36, metalness: 0.32 });
+      const stripeMat = new THREE.MeshStandardMaterial({ color: stripeColor, roughness: 0.38, metalness: 0.25 });
+      const freightColors = [0x0284c7, 0x059669, 0xd97706, 0x475569];
+
+      for (let c = 0; c < carCount; c++) {
+        const zOff = (c - (carCount - 1) * 0.5) * (carLen + gap);
+        const coach = new THREE.Group();
+        coach.position.z = zOff;
+
+        const chassis = new THREE.Mesh(new THREE.BoxGeometry(2.55, 0.55, carLen - 0.2), bogieMat);
+        chassis.position.y = 0.55;
+        coach.add(chassis);
+
+        if (kind === 'goods' && c > 0) {
+          const box = new THREE.Mesh(
+            new THREE.BoxGeometry(2.65, 2.3, carLen - 0.4),
+            new THREE.MeshStandardMaterial({ color: freightColors[c % freightColors.length], roughness: 0.65 }),
+          );
+          box.position.y = 1.98;
+          box.castShadow = true;
+          coach.add(box);
+        } else {
+          const body = new THREE.Mesh(new THREE.BoxGeometry(2.72, 2.45, carLen), bodyMat);
+          body.position.y = 2.02;
+          body.castShadow = true;
+          coach.add(body);
+
+          const stripe = new THREE.Mesh(new THREE.BoxGeometry(2.78, 0.34, carLen + 0.04), stripeMat);
+          stripe.position.y = 1.6;
+          coach.add(stripe);
+
+          const win = new THREE.Mesh(new THREE.BoxGeometry(2.76, 0.78, carLen - 1.1), glassMat);
+          win.position.y = 2.38;
+          coach.add(win);
+
+          if (c === 0 && (kind === 'vande-bharat' || kind === 'metro')) {
+            const nose = new THREE.Mesh(new THREE.ConeGeometry(1.42, 3.2, 6).rotateX(-Math.PI / 2), bodyMat);
+            nose.position.set(0, 1.85, -carLen * 0.5 - 1.35);
+            nose.scale.set(0.95, 0.85, 1);
+            coach.add(nose);
+          }
+        }
+        trainGrp.add(coach);
+      }
+
+      this.landmarkAnimGroup.add(trainGrp);
+
+      // Compute station stop distances along this track
+      const stationDists: number[] = [];
+      for (const [sx, sz] of stationPoints) {
+        let bestD = Infinity;
+        let bestTrackDist = -1;
+        for (let i = 1; i < tr.rw.points.length; i++) {
+          const [ax, az] = tr.rw.points[i - 1];
+          const [bx, bz] = tr.rw.points[i];
+          const dx = bx - ax;
+          const dz = bz - az;
+          const segLen = Math.hypot(dx, dz) || 1;
+          const t = Math.max(0, Math.min(1, ((sx - ax) * dx + (sz - az) * dz) / (segLen * segLen)));
+          const d = Math.hypot(sx - (ax + dx * t), sz - (az + dz * t));
+          if (d < bestD) {
+            bestD = d;
+            bestTrackDist = tr.cumDist[i - 1] + t * segLen;
+          }
+        }
+        if (bestD < 38 && bestTrackDist > 18 && bestTrackDist < tr.totalLen - 18) {
+          stationDists.push(bestTrackDist);
+        }
+      }
+
+      this.trains.push({
+        group: trainGrp,
+        kind,
+        path: tr.rw.points,
+        cumDist: tr.cumDist,
+        totalLen: tr.totalLen,
+        dist: tr.totalLen * (0.18 + (idx * 0.21) % 0.6),
+        dir: idx % 2 === 0 ? 1 : -1,
+        speed: kind === 'vande-bharat' ? 18 : kind === 'metro' ? 14 : kind === 'goods' ? 8.5 : 13,
+        maxSpeed: kind === 'vande-bharat' ? 20 : kind === 'metro' ? 15 : kind === 'goods' ? 9.5 : 14,
+        length: carCount * (carLen + gap),
+        pauseTimer: 0,
+        lastStationIdx: -1,
+        stationDists,
+      });
+    });
 
     unitBox.dispose();
   }
@@ -2283,16 +2883,17 @@ export class LiveMapOverlays {
     boardCanvas.height = 80;
     const bctx = boardCanvas.getContext('2d');
     if (bctx) {
-      bctx.fillStyle = '#0f172a';
+      // Authentic KSRTC / Kerala Bus Stop yellow & red/blue signboard
+      bctx.fillStyle = this.zone === 'india' ? '#b91c1c' : '#0f172a';
       bctx.fillRect(0, 0, 256, 80);
-      bctx.strokeStyle = '#38bdf8';
+      bctx.strokeStyle = this.zone === 'india' ? '#facc15' : '#38bdf8';
       bctx.lineWidth = 6;
       bctx.strokeRect(4, 4, 248, 72);
       bctx.fillStyle = '#f8fafc';
-      bctx.font = '800 28px "Plus Jakarta Sans", sans-serif';
+      bctx.font = '800 24px "Plus Jakarta Sans", sans-serif';
       bctx.textAlign = 'center';
       bctx.textBaseline = 'middle';
-      bctx.fillText('BUS STOP', 128, 42);
+      bctx.fillText(this.zone === 'india' ? 'KSRTC BUS STOP' : 'BUS STOP', 128, 42);
     }
     const boardTex = new THREE.CanvasTexture(boardCanvas);
     boardTex.colorSpace = THREE.SRGBColorSpace;
@@ -2515,28 +3116,30 @@ export class LiveMapOverlays {
 
   private buildPoiSignboards(data: StreetWorldData): void {
     const placed: [number, number][] = [];
-    let count = 0;
+    let placeCount = 0;
+    let poiCount = 0;
 
+    // 1. Standing 3D Place Name boards for EVERY real OSM place node on the map!
     for (const p of data.places) {
-      if (count >= 12) break;
-      if (placed.some(([ox, oz]) => Math.hypot(ox - p.x, oz - p.z) < 38)) continue;
+      if (placeCount >= 40) break;
+      if (placed.some(([ox, oz]) => Math.hypot(ox - p.x, oz - p.z) < 22)) continue;
       placed.push([p.x, p.z]);
       const board = this.createSymbolSignboardMesh('place', p.name, p.localName);
       board.position.set(p.x, 0, p.z);
       this.contentGroup.add(board);
-      count += 1;
+      placeCount += 1;
     }
 
-    // Place crisp standing symbol boards for ALL real map POIs (police, hospital, fuel, school, bank, post, worship, station, etc.)
+    // 2. Standing 3D Symbol Boards for real map POIs (police, hospital, fuel, school, bank, worship, station, etc.)
     for (const b of data.buildings) {
-      if (count >= 48) break;
+      if (poiCount >= 52) break;
       if (!b.symbolKind || b.symbolKind === 'house' || b.symbolKind === 'apartments') continue;
       if (!b.name && !b.osmTypeLabel && b.symbolKind !== 'police' && b.symbolKind !== 'hospital' && b.symbolKind !== 'fuel') {
         continue;
       }
       const cx = b.points.reduce((acc, pt) => acc + pt[0], 0) / b.points.length;
       const cz = b.points.reduce((acc, pt) => acc + pt[1], 0) / b.points.length;
-      if (placed.some(([ox, oz]) => Math.hypot(ox - cx, oz - cz) < 22)) continue;
+      if (placed.some(([ox, oz]) => Math.hypot(ox - cx, oz - cz) < 18)) continue;
       placed.push([cx, cz]);
 
       const board = this.createSymbolSignboardMesh(
@@ -2546,7 +3149,35 @@ export class LiveMapOverlays {
       );
       board.position.set(cx, 0, cz);
       this.contentGroup.add(board);
-      count += 1;
+      poiCount += 1;
+    }
+
+    // 3. Standing 3D Road Name signboards along named roads
+    let roadBoardCount = 0;
+    const seenRoadNames = new Set<string>();
+    for (const r of data.roads) {
+      if (roadBoardCount >= 18) break;
+      if (!r.name || r.tier === 'footpath' || r.points.length < 2) continue;
+      const rKey = r.name.toLowerCase();
+      if (seenRoadNames.has(rKey)) continue;
+      const midIdx = Math.floor(r.points.length / 2);
+      const p0 = r.points[Math.max(0, midIdx - 1)];
+      const p1 = r.points[Math.min(r.points.length - 1, midIdx)];
+      const rx = (p0[0] + p1[0]) * 0.5;
+      const rz = (p0[1] + p1[1]) * 0.5;
+      const dx = p1[0] - p0[0];
+      const dz = p1[1] - p0[1];
+      const len = Math.hypot(dx, dz) || 1;
+      const ox = rx + (-dz / len) * (r.width * 0.5 + 3.0);
+      const oz = rz + (dx / len) * (r.width * 0.5 + 3.0);
+      if (placed.some(([px, pz]) => Math.hypot(px - ox, pz - oz) < 28)) continue;
+      placed.push([ox, oz]);
+      seenRoadNames.add(rKey);
+      const board = this.createSymbolSignboardMesh('place', r.name, r.ref || 'ROAD');
+      board.position.set(ox, 0, oz);
+      board.rotation.y = Math.atan2(dx, dz);
+      this.contentGroup.add(board);
+      roadBoardCount += 1;
     }
   }
 
@@ -2812,14 +3443,20 @@ export class LiveMapOverlays {
     halfWidth: number;
     halfLength: number;
     wheels: THREE.Object3D[];
+    mixerDrum?: THREE.Object3D;
   } {
     const g = new THREE.Group();
     const paint = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.34, metalness: 0.42 });
     const glass = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.12, metalness: 0.85 });
     const tire = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.9 });
     const yellow = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.42 });
-    const white = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.35, metalness: 0.35 });
+    const orange = new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.4 });
+    const white = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.35, metalness: 0.25 });
     const red = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.4 });
+    const maroon = new THREE.MeshStandardMaterial({ color: 0x7f1d1d, roughness: 0.42 });
+    const ksrtcBlue = new THREE.MeshStandardMaterial({ color: 0x1d4ed8, roughness: 0.38 });
+    const pvtGreen = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.4 });
+    const skyBlue = new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.38 });
     const wheels: THREE.Object3D[] = [];
 
     const addWheel = (x: number, y: number, z: number, r: number, w: number) => {
@@ -2829,55 +3466,160 @@ export class LiveMapOverlays {
       wheels.push(wg);
     };
 
-    if (kind === 'auto' || kind === 'tuk-tuk') {
-      const lower = new THREE.Mesh(
-        new THREE.BoxGeometry(1.25, 0.72, 2.3),
-        kind === 'auto' ? tire : new THREE.MeshStandardMaterial({ color: 0x1d4ed8 }),
-      );
+    // Auto-Rickshaw (black lower + yellow canopy) vs Auto-Taxi (green lower + yellow canopy + TAXI sign!)
+    if (kind === 'auto' || kind === 'auto-taxi' || kind === 'tuk-tuk') {
+      const lowerMat =
+        kind === 'auto-taxi' ? pvtGreen : kind === 'auto' ? tire : ksrtcBlue;
+      const lower = new THREE.Mesh(new THREE.BoxGeometry(1.28, 0.72, 2.32), lowerMat);
       lower.position.y = 0.56;
+      lower.castShadow = true;
       g.add(lower);
-      const top = new THREE.Mesh(new THREE.BoxGeometry(1.22, 0.52, 1.8), kind === 'auto' ? yellow : red);
+      const top = new THREE.Mesh(new THREE.BoxGeometry(1.24, 0.52, 1.82), kind === 'tuk-tuk' ? red : yellow);
       top.position.set(0, 1.22, 0.1);
       g.add(top);
+      const shield = new THREE.Mesh(new THREE.BoxGeometry(1.16, 0.46, 0.12), glass);
+      shield.position.set(0, 1.1, -0.78);
+      g.add(shield);
+      if (kind === 'auto-taxi') {
+        const sign = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.18, 0.22), white);
+        sign.position.set(0, 1.56, -0.2);
+        g.add(sign);
+      }
       addWheel(0, 0.24, -0.88, 0.24, 0.18);
       addWheel(-0.56, 0.24, 0.75, 0.24, 0.18);
       addWheel(0.56, 0.24, 0.75, 0.24, 0.18);
       return { group: g, halfWidth: 0.68, halfLength: 1.32, wheels };
     }
 
-    if (kind === 'bus' || kind === 'double-decker') {
-      const busMat = kind === 'double-decker' ? red : paint;
-      const body = new THREE.Mesh(new THREE.BoxGeometry(2.3, 1.15, 8.0), busMat);
-      body.position.y = 1.05;
+    // Authentic Kerala KSRTC & Private MVD color-coded buses!
+    if (isBusKind(kind)) {
+      const isLight = kind === 'light-bus';
+      const busLen = isLight ? 5.9 : 8.2;
+      let lowerMat = paint;
+      let upperBandMat = white;
+      if (kind === 'ksrtc-ord') {
+        lowerMat = ksrtcBlue;
+        upperBandMat = white;
+      } else if (kind === 'ksrtc-fp') {
+        lowerMat = red;
+        upperBandMat = yellow;
+      } else if (kind === 'ksrtc-sf') {
+        lowerMat = red;
+        upperBandMat = orange;
+      } else if (kind === 'pvt-city') {
+        lowerMat = pvtGreen;
+        upperBandMat = white;
+      } else if (kind === 'pvt-mofussil') {
+        lowerMat = ksrtcBlue;
+        upperBandMat = white;
+      } else if (kind === 'pvt-ls') {
+        lowerMat = maroon;
+        upperBandMat = white;
+      } else if (kind === 'double-decker') {
+        lowerMat = red;
+        upperBandMat = red;
+      } else if (kind === 'light-bus') {
+        lowerMat = white;
+        upperBandMat = skyBlue;
+      }
+
+      const body = new THREE.Mesh(new THREE.BoxGeometry(2.3, 1.18, busLen), lowerMat);
+      body.position.y = 1.06;
       body.castShadow = true;
       g.add(body);
-      const win = new THREE.Mesh(new THREE.BoxGeometry(2.24, 0.85, 7.8), glass);
-      win.position.y = 2.02;
+      const win = new THREE.Mesh(new THREE.BoxGeometry(2.26, 0.86, busLen - 0.22), glass);
+      win.position.y = 2.04;
       g.add(win);
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(2.32, 0.34, busLen - 0.04), upperBandMat);
+      roof.position.y = 2.62;
+      g.add(roof);
+
+      // Private Limited Stop (LS) signature: THREE horizontal white lines along lower sides!
+      if (kind === 'pvt-ls') {
+        for (const ly of [0.76, 0.98, 1.2]) {
+          const line = new THREE.Mesh(new THREE.BoxGeometry(2.36, 0.08, busLen + 0.02), white);
+          line.position.y = ly;
+          g.add(line);
+        }
+      }
+      // KSRTC Super Fast bright yellow/orange front fascia accent
+      if (kind === 'ksrtc-sf' || kind === 'ksrtc-fp') {
+        const frontBand = new THREE.Mesh(new THREE.BoxGeometry(2.34, 0.52, 0.14), yellow);
+        frontBand.position.set(0, 1.38, -busLen * 0.5 - 0.02);
+        g.add(frontBand);
+      }
       if (kind === 'double-decker') {
-        const up = new THREE.Mesh(new THREE.BoxGeometry(2.28, 1.4, 7.9), red);
+        const up = new THREE.Mesh(new THREE.BoxGeometry(2.28, 1.4, busLen - 0.1), red);
         up.position.y = 3.05;
         g.add(up);
       }
-      addWheel(-1.02, 0.44, -2.4, 0.44, 0.3);
-      addWheel(1.02, 0.44, -2.4, 0.44, 0.3);
-      addWheel(-1.02, 0.44, 2.2, 0.44, 0.3);
-      addWheel(1.02, 0.44, 2.2, 0.44, 0.3);
-      return { group: g, halfWidth: 1.18, halfLength: 4.1, wheels };
+
+      const zAx = busLen * 0.3;
+      addWheel(-1.02, 0.44, -zAx, 0.44, 0.3);
+      addWheel(1.02, 0.44, -zAx, 0.44, 0.3);
+      addWheel(-1.02, 0.44, zAx * 0.92, 0.44, 0.3);
+      addWheel(1.02, 0.44, zAx * 0.92, 0.44, 0.3);
+      return { group: g, halfWidth: 1.18, halfLength: busLen * 0.5 + 0.15, wheels };
     }
 
-    if (kind === 'tanker') {
-      const cab = new THREE.Mesh(new THREE.BoxGeometry(2.2, 1.65, 2.0), yellow);
+    // Specialized Lorries: Oil Tanker, Milk Lorry (Milma blue/white), Water Tanker, Standard Tanker
+    if (kind === 'tanker' || kind === 'oil-tanker' || kind === 'milk-lorry' || kind === 'water-tanker') {
+      const cabMat = kind === 'milk-lorry' ? ksrtcBlue : kind === 'water-tanker' ? skyBlue : yellow;
+      const tankMat = kind === 'water-tanker' ? skyBlue : white;
+      const bandMat = kind === 'milk-lorry' ? ksrtcBlue : kind === 'water-tanker' ? white : red;
+      const cab = new THREE.Mesh(new THREE.BoxGeometry(2.2, 1.65, 2.0), cabMat);
       cab.position.set(0, 1.5, -2.8);
       cab.castShadow = true;
       g.add(cab);
-      const tank = new THREE.Mesh(new THREE.CylinderGeometry(1.0, 1.0, 5.1, 12).rotateX(Math.PI / 2), white);
+      const tank = new THREE.Mesh(new THREE.CylinderGeometry(1.0, 1.0, 5.1, 12).rotateX(Math.PI / 2), tankMat);
       tank.position.set(0, 1.8, 1.1);
       tank.castShadow = true;
       g.add(tank);
-      const band = new THREE.Mesh(new THREE.CylinderGeometry(1.03, 1.03, 0.4, 12).rotateX(Math.PI / 2), red);
+      const band = new THREE.Mesh(new THREE.CylinderGeometry(1.03, 1.03, kind === 'oil-tanker' ? 1.2 : 0.48, 12).rotateX(Math.PI / 2), bandMat);
       band.position.set(0, 1.8, 1.1);
       g.add(band);
+      addWheel(-1.0, 0.45, -2.7, 0.45, 0.32);
+      addWheel(1.0, 0.45, -2.7, 0.45, 0.32);
+      addWheel(-1.0, 0.45, 2.1, 0.45, 0.32);
+      addWheel(1.0, 0.45, 2.1, 0.45, 0.32);
+      return { group: g, halfWidth: 1.18, halfLength: 4.0, wheels };
+    }
+
+    // Cement Mixer Lorry (rotating angled drum!)
+    if (kind === 'cement-mixer') {
+      const cab = new THREE.Mesh(new THREE.BoxGeometry(2.2, 1.65, 2.0), orange);
+      cab.position.set(0, 1.5, -2.8);
+      cab.castShadow = true;
+      g.add(cab);
+      const drumPivot = new THREE.Group();
+      drumPivot.position.set(0, 2.05, 1.0);
+      drumPivot.rotation.x = 0.25;
+      const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 1.15, 4.4, 12).rotateX(Math.PI / 2), white);
+      drum.castShadow = true;
+      drumPivot.add(drum);
+      const stripe = new THREE.Mesh(new THREE.CylinderGeometry(1.06, 1.06, 0.55, 12).rotateX(Math.PI / 2), orange);
+      drumPivot.add(stripe);
+      g.add(drumPivot);
+      addWheel(-1.0, 0.45, -2.7, 0.45, 0.32);
+      addWheel(1.0, 0.45, -2.7, 0.45, 0.32);
+      addWheel(-1.0, 0.45, 2.1, 0.45, 0.32);
+      addWheel(1.0, 0.45, 2.1, 0.45, 0.32);
+      return { group: g, halfWidth: 1.18, halfLength: 4.0, wheels, mixerDrum: drum };
+    }
+
+    // Tipper Lorry & Container Lorry
+    if (kind === 'tipper' || kind === 'container-lorry') {
+      const cab = new THREE.Mesh(new THREE.BoxGeometry(2.2, 1.68, 2.0), kind === 'tipper' ? red : white);
+      cab.position.set(0, 1.52, -2.85);
+      cab.castShadow = true;
+      g.add(cab);
+      const bed = new THREE.Mesh(
+        new THREE.BoxGeometry(2.3, kind === 'container-lorry' ? 2.45 : 1.55, 5.2),
+        kind === 'container-lorry' ? paint : yellow,
+      );
+      bed.position.set(0, kind === 'container-lorry' ? 2.08 : 1.62, 1.05);
+      bed.castShadow = true;
+      g.add(bed);
       addWheel(-1.0, 0.45, -2.7, 0.45, 0.32);
       addWheel(1.0, 0.45, -2.7, 0.45, 0.32);
       addWheel(-1.0, 0.45, 2.1, 0.45, 0.32);
@@ -2930,6 +3672,11 @@ export class LiveMapOverlays {
     );
     cabin.position.set(0, kind === 'suv' ? 1.28 : 1.08, kind === 'pickup' ? -0.35 : 0.12);
     g.add(cabin);
+    if (kind === 'taxi') {
+      const sign = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.18, 0.26), white);
+      sign.position.set(0, 1.4, -0.05);
+      g.add(sign);
+    }
     addWheel(-0.84, 0.32, -1.22, 0.32, 0.22);
     addWheel(0.84, 0.32, -1.22, 0.32, 0.22);
     addWheel(-0.84, 0.32, 1.22, 0.32, 0.22);
@@ -2975,21 +3722,20 @@ export class LiveMapOverlays {
             ? 1
             : -1;
 
-    // Spawn up to 24 colorful regional vehicles, strongly favoring segments right near the player
-    const count = Math.min(24, Math.max(12, Math.floor(segCandidates.length * 0.65)));
+    // Spawn up to 30 colorful regional vehicles right near the player so streets stay lively!
+    const count = Math.min(30, Math.max(16, Math.floor(segCandidates.length * 0.72)));
     const usedPositions: [number, number][] = [];
 
     for (let i = 0; i < count; i++) {
-      // Pick from nearby pool first, spreading cleanly so cars never overlap
       let pickIdx = i % segCandidates.length;
       for (let attempt = 0; attempt < 8; attempt++) {
-        const candIdx = (i * 2 + attempt * 3) % Math.min(segCandidates.length, 48);
+        const candIdx = (i * 2 + attempt * 3) % Math.min(segCandidates.length, 56);
         const cand = segCandidates[candIdx];
         const p0 = cand.road.points[cand.segIdx];
         const p1 = cand.road.points[cand.segIdx + 1];
         const mx = (p0[0] + p1[0]) * 0.5;
         const mz = (p0[1] + p1[1]) * 0.5;
-        if (!usedPositions.some(([ux, uz]) => Math.hypot(ux - mx, uz - mz) < 16)) {
+        if (!usedPositions.some(([ux, uz]) => Math.hypot(ux - mx, uz - mz) < 14)) {
           pickIdx = candIdx;
           usedPositions.push([mx, mz]);
           break;
@@ -3034,7 +3780,7 @@ export class LiveMapOverlays {
             ? 5.5
             : kind === 'jcb'
               ? 6.2
-              : kind === 'bus' || kind === 'tanker' || kind === 'double-decker'
+              : isBusKind(kind) || kind === 'tanker' || kind === 'oil-tanker' || kind === 'milk-lorry' || kind === 'water-tanker' || kind === 'tipper' || kind === 'cement-mixer' || kind === 'container-lorry'
                 ? 8.5
                 : 11.4,
         speed: 7.5,
@@ -3044,6 +3790,7 @@ export class LiveMapOverlays {
         halfWidth: built.halfWidth,
         halfLength: built.halfLength,
         wheels: built.wheels,
+        mixerDrum: built.mixerDrum,
       });
     }
   }
@@ -3151,10 +3898,81 @@ export class LiveMapOverlays {
       for (const r of sc.rotors) r.rotation.y += dt * 18;
     }
 
-    // 5. Ambient Regional Road Traffic (obeys red lights + proximity collision braking!)
+    // 4b. Animate Trains (Vande Bharat, Metro, Passenger, Goods) with real station stops!
+    const trainPositions: { x: number; z: number }[] = [];
+    for (const tr of this.trains) {
+      if (tr.pauseTimer > 0) {
+        tr.pauseTimer -= dt;
+        tr.speed = THREE.MathUtils.damp(tr.speed, 0, 5.0, dt);
+      } else {
+        tr.speed = THREE.MathUtils.damp(tr.speed, tr.maxSpeed, 2.2, dt);
+        tr.dist += tr.dir * tr.speed * dt;
+        if (tr.dist >= tr.totalLen - 20) {
+          tr.dist = tr.totalLen - 20;
+          tr.dir = -1;
+          tr.pauseTimer = 3.2;
+          tr.lastStationIdx = -1;
+        } else if (tr.dist <= 20) {
+          tr.dist = 20;
+          tr.dir = 1;
+          tr.pauseTimer = 3.2;
+          tr.lastStationIdx = -1;
+        }
+        // Pause briefly when passing an OSM railway station!
+        for (let sIdx = 0; sIdx < tr.stationDists.length; sIdx++) {
+          if (tr.lastStationIdx === sIdx) continue;
+          if (Math.abs(tr.dist - tr.stationDists[sIdx]) < 5.0) {
+            tr.pauseTimer = 4.6;
+            tr.lastStationIdx = sIdx;
+            tr.speed = 0;
+            break;
+          }
+        }
+      }
+
+      // Sample position & tangent along track polyline
+      let segI = 0;
+      while (segI < tr.cumDist.length - 2 && tr.cumDist[segI + 1] < tr.dist) segI++;
+      const d0 = tr.cumDist[segI];
+      const d1 = tr.cumDist[segI + 1] || d0 + 1;
+      const u = Math.max(0, Math.min(1, (tr.dist - d0) / Math.max(0.01, d1 - d0)));
+      const p0 = tr.path[segI];
+      const p1 = tr.path[segI + 1];
+      const tx = p0[0] + (p1[0] - p0[0]) * u;
+      const tz = p0[1] + (p1[1] - p0[1]) * u;
+      const dx = (p1[0] - p0[0]) * tr.dir;
+      const dz = (p1[1] - p0[1]) * tr.dir;
+      tr.group.position.set(tx, OVERLAY_ROAD_Y + 0.14, tz);
+      tr.group.rotation.y = Math.atan2(-dx, -dz);
+      trainPositions.push({ x: tx, z: tz });
+    }
+
+    // 4c. Automatic Level-Crossing Boom Gates & Flashing Red Warning Beacons!
+    for (const cg of this.crossingGates) {
+      let approaching = false;
+      for (const tp of trainPositions) {
+        if (Math.hypot(tp.x - cg.x, tp.z - cg.z) < 72) {
+          approaching = true;
+          break;
+        }
+      }
+      cg.closed = approaching;
+      cg.closeAmount = THREE.MathUtils.damp(cg.closeAmount, approaching ? 1 : 0, approaching ? 4.5 : 3.2, dt);
+      for (const g of cg.gates) {
+        // 1.12 rad = raised open, 0 rad = horizontal closed across road!
+        g.pivot.rotation.z = g.side * (1 - cg.closeAmount) * 1.12;
+      }
+      const blink = Math.floor(this.elapsedSec * 5) % 2 === 0;
+      cg.lampMats.forEach((lm, li) => {
+        lm.emissiveIntensity = approaching ? ((li % 2 === 0) === blink ? 3.2 : 0.2) : 0.15;
+      });
+    }
+
+    // 5. Ambient Regional Road Traffic (obeys red lights, closed railway gates, & stops at bus stops!)
     this.colliderPool.length = 0;
     for (let i = 0; i < this.ambientVehicles.length; i++) {
       const v = this.ambientVehicles[i];
+      if (v.mixerDrum && v.speed > 0.2) v.mixerDrum.rotation.z += dt * 1.6;
       const fwdX = -Math.sin(v.heading);
       const fwdZ = -Math.cos(v.heading);
       let blocked = false;
@@ -3202,8 +4020,24 @@ export class LiveMapOverlays {
         }
       }
 
-      // Ambient buses pause cleanly at roadside Bus Stops then continue forward!
-      if (!blocked && (v.kind === 'bus' || v.kind === 'double-decker') && this.busStops.length > 0) {
+      // Stop before closed railway level-crossing gates!
+      if (!blocked && this.crossingGates.length > 0) {
+        for (let gIdx = 0; gIdx < this.crossingGates.length; gIdx++) {
+          const cg = this.crossingGates[gIdx];
+          if (!cg.closed && cg.closeAmount < 0.25) continue;
+          const gx = cg.x + this.chunkOffsetX - v.x;
+          const gz = cg.z + this.chunkOffsetZ - v.z;
+          const along = gx * fwdX + gz * fwdZ - v.halfLength;
+          const lat = Math.abs(-gx * fwdZ + gz * fwdX);
+          if (along > 0 && along < 18 && lat < 6.5) {
+            blocked = true;
+            break;
+          }
+        }
+      }
+
+      // Ambient KSRTC & Private buses pause cleanly at roadside Bus Stops then continue forward!
+      if (!blocked && isBusKind(v.kind) && this.busStops.length > 0) {
         if (v.busPauseTimer && v.busPauseTimer > 0) {
           v.busPauseTimer -= dt;
           blocked = true;

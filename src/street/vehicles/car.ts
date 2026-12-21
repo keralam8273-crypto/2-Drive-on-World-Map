@@ -13,7 +13,7 @@ export const CAR_SPEC: VehicleSpec = {
   name: 'Apex GT Sedan',
   shortName: 'Sedan',
   tagline: 'Sculpted sport sedan with balanced handling & brisk speed',
-  badgeColor: '#dc2626',
+  badgeColor: '#f8fafc',
   maxForwardSpeed: 26.0, // ~94 km/h
   maxReverseSpeed: 9.5,
   accelRate: 16.5,
@@ -39,11 +39,11 @@ export function createCarRig(): VehicleModelRig {
   // Rich clearcoat metallic sport-sedan PBR materials
   const paintMat = track(
     new THREE.MeshPhysicalMaterial({
-      color: 0xdc2626,
-      roughness: 0.2,
-      metalness: 0.62,
+      color: 0xf8fafc,
+      roughness: 0.22,
+      metalness: 0.35,
       clearcoat: 1.0,
-      clearcoatRoughness: 0.06,
+      clearcoatRoughness: 0.05,
     }),
   );
   const glossBlackMat = track(

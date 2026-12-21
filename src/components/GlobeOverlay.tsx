@@ -1086,9 +1086,9 @@ export default function GlobeOverlay({
   );
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 top-0 h-[100dvh] max-h-[100dvh] z-10 flex flex-col justify-between safe-hud-insets overflow-hidden">
+    <div className="pointer-events-none fixed inset-0 z-10 overflow-hidden">
       {/* Ultra-Minimal Top Bar */}
-      <div className="relative flex items-start justify-between w-full min-w-0 gap-2">
+      <div className="relative flex items-start justify-between w-full min-w-0 gap-2 safe-hud-insets">
         {isCleanDriveHud ? (
           <div className="pointer-events-none shrink-0 flex flex-col gap-1.5 pt-1">
             <div className="flex items-baseline gap-2 text-slate-100 drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)]">
@@ -1157,7 +1157,7 @@ export default function GlobeOverlay({
             )}
 
             {/* Circular Rotating Radar Minimap (car, bus, taxi, helicopter & airplane) */}
-            <div className="pt-0.5 flex flex-col items-start gap-1">
+            <div className="pt-0.5 flex flex-col items-start gap-1 origin-top-left max-[920px]:[@media(max-height:480px)]:scale-[0.76]">
               <MiniMapRadar
                 radarRef={radarRef}
                 onPinDestination={onPinDestination}
@@ -1599,10 +1599,10 @@ export default function GlobeOverlay({
         </div>
       </div>
 
-      {/* Bottom Area: Steer & Gas/Brake/Horn (reversible Left/Right side) */}
-      <div className="relative flex flex-col items-center justify-end gap-2">
+      {/* Bottom Area: Steer & Gas/Brake/Horn pinned safely inside visible viewport (never clipped on landscape!) */}
+      <div className="pointer-events-none fixed inset-x-0 bottom-0 z-10 flex flex-col items-center justify-end gap-1.5 safe-hud-insets">
         {isCleanDriveHud && (
-          <div className="pointer-events-none w-full max-w-full flex items-end justify-between gap-2">
+          <div className="pointer-events-none w-full max-w-full flex items-end justify-between gap-2 origin-bottom [@media(max-height:480px)]:scale-[0.84]">
             {vehicleControlSettings.steeringSide === 'right' ? (
               <>
                 {pedalsPadElement}

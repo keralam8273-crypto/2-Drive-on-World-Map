@@ -23,18 +23,27 @@
 }
 
 .safe-hud-insets {
-  padding-top: max(0.75rem, env(safe-area-inset-top));
-  padding-right: max(0.75rem, env(safe-area-inset-right));
-  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
-  padding-left: max(0.75rem, env(safe-area-inset-left));
+  padding-top: max(0.5rem, env(safe-area-inset-top));
+  padding-right: max(0.65rem, env(safe-area-inset-right));
+  padding-bottom: max(0.65rem, env(safe-area-inset-bottom));
+  padding-left: max(0.65rem, env(safe-area-inset-left));
 }
 
-@media (min-width: 640px) {
+@media (min-width: 640px) and (min-height: 521px) {
   .safe-hud-insets {
-    padding-top: max(1.25rem, env(safe-area-inset-top));
-    padding-right: max(1.25rem, env(safe-area-inset-right));
-    padding-bottom: max(1.25rem, env(safe-area-inset-bottom));
-    padding-left: max(1.25rem, env(safe-area-inset-left));
+    padding-top: max(1.1rem, env(safe-area-inset-top));
+    padding-right: max(1.1rem, env(safe-area-inset-right));
+    padding-bottom: max(1.1rem, env(safe-area-inset-bottom));
+    padding-left: max(1.1rem, env(safe-area-inset-left));
+  }
+}
+
+@media (max-height: 520px) {
+  .safe-hud-insets {
+    padding-top: max(0.35rem, env(safe-area-inset-top));
+    padding-right: max(0.5rem, env(safe-area-inset-right));
+    padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+    padding-left: max(0.5rem, env(safe-area-inset-left));
   }
 }
 
