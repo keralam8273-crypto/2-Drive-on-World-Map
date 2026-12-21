@@ -22,11 +22,22 @@ function getPos(options: PositionOptions): Promise<GeolocationPosition> {
 function mapGeolocationError(err: unknown): PlayerLocationFailure {
   const code =
     err && typeof err === 'object' && 'code' in err ? Number((err as { code?: unknown }).code) : 0;
+  const rawMsg =
+    err && typeof err === 'object' && 'message' in err
+      ? String((err as { message?: unknown }).message || '').toLowerCase()
+      : '';
+  if (rawMsg.includes('permissions policy') || rawMsg.includes('feature policy')) {
+    return {
+      ok: false,
+      reason: 'denied',
+      message: 'Location blocked by frame policy — reload preview or open shared URL',
+    };
+  }
   if (code === 1) {
     return {
       ok: false,
       reason: 'denied',
-      message: 'Location denied — allow GPS in browser settings',
+      message: 'Location denied — allow GPS in browser settings & reload',
     };
   }
   if (code === 3) {
