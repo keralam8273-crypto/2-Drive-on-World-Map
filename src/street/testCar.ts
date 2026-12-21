@@ -58,6 +58,8 @@ export interface TestCarHandle {
     chunkOffsetZ?: number,
     collisionIndex?: WorldCollisionIndex | null,
     trafficColliders?: ColliderBox[],
+    railways?: { points: [number, number][]; kind: string; name?: string; isBridge: boolean }[],
+    waterPolygons?: [number, number][][],
   ) => { dx: number; dy: number; dz: number; speedKmh: number; collided: boolean };
   dispose: () => void;
 }
@@ -795,6 +797,8 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
       chunkOffsetZ = 0,
       collisionIndex = null,
       trafficColliders = [],
+      railways = [],
+      waterPolygons = [],
     ) => {
       const prevX = state.x;
       const prevY = state.y;
@@ -807,6 +811,8 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
       const isRocket = spec.id === 'rocket';
       const isHeli = spec.category === 'air' && !isPlane && !isRocket;
       const isAir = isHeli || isPlane || isRocket;
+      const isWater = spec.category === 'water';
+      const isRail = spec.category === 'rail';
 
       const throttle = input.forward ? 1 : 0;
       const reverse = input.backward ? 1 : 0;
@@ -818,23 +824,25 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
       state.steerAngle = THREE.MathUtils.damp(state.steerAngle, targetSteer * spec.maxSteerAngle, isPlane ? 6.5 : 12.0, dt);
 
       if (isRocket) {
-        const maxAlt = 2400; // High-altitude sub-orbital rocket ceiling
+        const maxAlt = 150000; // 150 km orbital Earth-globe altitude!
         const airborne = state.altitudeAboveGround > 0.25;
         const thrusting = throttle > 0 || input.climb;
         const retro = input.descend || reverse > 0;
+        // Progressive vertical speed scaling so reaching orbit feels thrilling (fast climb above stratosphere)
+        const altScale = 1 + Math.min(28, state.altitudeAboveGround / 650);
 
         // Vertical launch / ascent / retro descent
         let targetVert = 0;
         if (input.brake) {
           targetVert = 0;
         } else if (thrusting && !retro) {
-          targetVert = input.climb ? 82 : 64;
+          targetVert = (input.climb ? 115 : 85) * altScale;
         } else if (retro && !thrusting) {
-          targetVert = input.descend ? -52 : -36;
+          targetVert = (input.descend ? -95 : -65) * altScale;
         } else if (airborne) {
           targetVert = 0;
         }
-        state.verticalSpeedMps = THREE.MathUtils.damp(state.verticalSpeedMps, targetVert, 3.2, dt);
+        state.verticalSpeedMps = THREE.MathUtils.damp(state.verticalSpeedMps, targetVert, 3.0, dt);
         state.altitudeAboveGround = THREE.MathUtils.clamp(
           state.altitudeAboveGround + state.verticalSpeedMps * dt,
           0,
@@ -845,15 +853,15 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
           state.verticalSpeedMps = Math.max(0, state.verticalSpeedMps);
         }
 
-        // Horizontal cruise drift when steering in flight (keeps rocket exciting over the map)
+        // Horizontal hypersonic cruise drift when steering in flight
         if (airborne) {
           const targetHoriz =
-            input.brake ? 0 : throttle > 0 ? Math.min(spec.maxForwardSpeed * 0.52, 130) : Math.abs(state.speedMps) > 4 ? state.speedMps * 0.94 : 0;
-          state.speedMps = THREE.MathUtils.damp(state.speedMps, targetHoriz, 1.35, dt);
-          state.heading += state.steerAngle * 0.95 * dt;
+            input.brake ? 0 : throttle > 0 ? spec.maxForwardSpeed * 0.72 : Math.abs(state.speedMps) > 4 ? state.speedMps * 0.96 : 0;
+          state.speedMps = THREE.MathUtils.damp(state.speedMps, targetHoriz, 1.15, dt);
+          state.heading += state.steerAngle * 0.92 * dt;
           const steerNorm = state.steerAngle / Math.max(0.1, spec.maxSteerAngle);
           planeBank = THREE.MathUtils.damp(planeBank, steerNorm * 0.26, 4.2, dt);
-          planePitch = THREE.MathUtils.damp(planePitch, -(state.speedMps / 150) * 0.22, 3.6, dt);
+          planePitch = THREE.MathUtils.damp(planePitch, -(state.speedMps / 900) * 0.26, 3.6, dt);
         } else {
           state.speedMps = 0;
           planeBank = THREE.MathUtils.damp(planeBank, 0, 8.0, dt);
@@ -864,12 +872,12 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
         const airborne = state.altitudeAboveGround > 0.25;
         const isSupersonic = spec.id === 'supersonic-jet';
         const isFighter = spec.id === 'fighter-jet';
-        const minCruiseSpeed = isSupersonic ? 88.0 : isFighter ? 52.0 : 30.0;
-        const minApproachSpeed = isSupersonic ? 44.0 : isFighter ? 30.0 : 20.0;
-        const vrSpeed = isSupersonic ? 46.0 : isFighter ? 32.0 : 24.0;
-        const maxAlt = isSupersonic ? 1250 : isFighter ? 680 : 280;
+        const minCruiseSpeed = isSupersonic ? 140.0 : isFighter ? 95.0 : 58.0;
+        const minApproachSpeed = isSupersonic ? 58.0 : isFighter ? 42.0 : 28.0;
+        const vrSpeed = isSupersonic ? 56.0 : isFighter ? 40.0 : 30.0;
+        const maxAlt = isSupersonic ? 22000 : isFighter ? 18000 : 12000;
         const bankMax = isFighter ? 0.92 : isSupersonic ? 0.72 : 0.66;
-        const pitchMax = isFighter ? 0.48 : isSupersonic ? 0.36 : 0.30;
+        const pitchMax = isFighter ? 0.52 : isSupersonic ? 0.42 : 0.34;
 
         if (airborne) {
           // Fixed-wing jet throttle — never stops dead at 0 km/h in mid-air!
@@ -983,20 +991,21 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
           if (Math.abs(state.speedMps) < 0.05) state.speedMps = 0;
         }
 
-        // Helicopter collective vertical thrust & hover stabilization
+        // Helicopter collective vertical thrust & hover stabilization (realistic ~4,000 m ceiling!)
         if (isHeli) {
-          const targetVert = input.climb ? 11.5 : input.descend ? -9.5 : 0;
+          const heliAltScale = 1 + Math.min(4.5, state.altitudeAboveGround / 320);
+          const targetVert = input.climb ? 22.0 * heliAltScale : input.descend ? -18.0 * heliAltScale : 0;
           state.verticalSpeedMps = THREE.MathUtils.damp(state.verticalSpeedMps, targetVert, 5.2, dt);
           state.altitudeAboveGround = THREE.MathUtils.clamp(
             state.altitudeAboveGround + state.verticalSpeedMps * dt,
             0,
-            120,
+            4000,
           );
           if (state.altitudeAboveGround <= 0.05) {
             state.altitudeAboveGround = 0;
             state.verticalSpeedMps = Math.max(0, state.verticalSpeedMps);
             if (Math.abs(state.speedMps) > 3.5 && throttle) {
-              state.altitudeAboveGround = Math.min(120, state.altitudeAboveGround + 1.8 * dt);
+              state.altitudeAboveGround = Math.min(4000, state.altitudeAboveGround + 2.4 * dt);
             }
           }
         }
@@ -1037,13 +1046,50 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
       let nextX = state.x + (fwdX * state.speedMps + rightX * lateralSpeedMps) * dt;
       let nextZ = state.z + (fwdZ * state.speedMps + rightZ * lateralSpeedMps) * dt;
 
+      // Train follows nearest real OSM railway track smoothly if within 18m
+      if (isRail && railways && railways.length > 0 && Math.abs(state.speedMps) > 0.05) {
+        const lx = nextX - chunkOffsetX;
+        const lz = nextZ - chunkOffsetZ;
+        let bestDist = 18;
+        let bestPx = lx;
+        let bestPz = lz;
+        let bestHeading = state.heading;
+        for (const rw of railways) {
+          if (rw.points.length < 2) continue;
+          for (let i = 0; i < rw.points.length - 1; i++) {
+            const [x0, z0] = rw.points[i];
+            const [x1, z1] = rw.points[i + 1];
+            const dx = x1 - x0;
+            const dz = z1 - z0;
+            const lenSq = dx * dx + dz * dz;
+            if (lenSq < 0.5) continue;
+            const t = Math.max(0, Math.min(1, ((lx - x0) * dx + (lz - z0) * dz) / lenSq));
+            const px = x0 + t * dx;
+            const pz = z0 + t * dz;
+            const d = Math.hypot(lx - px, lz - pz);
+            if (d < bestDist) {
+              bestDist = d;
+              bestPx = px;
+              bestPz = pz;
+              bestHeading = alignHeadingNearCurrent(Math.atan2(-dx, -dz), state.heading);
+            }
+          }
+        }
+        if (bestDist < 18) {
+          const snapAlpha = 1 - Math.exp(-10 * dt);
+          nextX = THREE.MathUtils.lerp(nextX, bestPx + chunkOffsetX, snapAlpha);
+          nextZ = THREE.MathUtils.lerp(nextZ, bestPz + chunkOffsetZ, snapAlpha);
+          const hDiff = Math.atan2(Math.sin(bestHeading - state.heading), Math.cos(bestHeading - state.heading));
+          state.heading += hDiff * snapAlpha;
+        }
+      }
+
       // Ground vehicles smoothly slide along coastal shoreline instead of freezing hard,
-      // and can always reverse out cleanly if touching shallow surf.
-      if ((!isAir || state.altitudeAboveGround < 0.8) && elevation?.isCoastal) {
+      // while ships freely cruise across sea/water!
+      if (!isWater && !isRail && (!isAir || state.altitudeAboveGround < 0.8) && elevation?.isCoastal) {
         const curRawE = elevation.sampleRawElevation(state.x - chunkOffsetX, state.z - chunkOffsetZ);
         const nextRawE = elevation.sampleRawElevation(nextX - chunkOffsetX, nextZ - chunkOffsetZ);
         if (nextRawE <= 0.16 && nextRawE <= curRawE) {
-          // Estimate shore normal by finite differences and keep only tangential motion
           const eRight = elevation.sampleRawElevation(nextX - chunkOffsetX + 2.5, nextZ - chunkOffsetZ);
           const eLeft = elevation.sampleRawElevation(nextX - chunkOffsetX - 2.5, nextZ - chunkOffsetZ);
           const eDown = elevation.sampleRawElevation(nextX - chunkOffsetX, nextZ - chunkOffsetZ + 2.5);
@@ -1064,8 +1110,12 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
         }
       }
 
-      // Skip building/traffic collisions when aircraft clears rooftops (~8.5m+)
-      const skipGroundCollisions = isAir && state.altitudeAboveGround > 8.5;
+      // Skip building/traffic collisions for high-altitude aircraft, ships on open water, and rail trains
+      const skipGroundCollisions =
+        (isAir && state.altitudeAboveGround > 8.5) ||
+        isWater ||
+        isRail;
+      void waterPolygons;
       const col = skipGroundCollisions
         ? { x: nextX, z: nextZ, speedMps: state.speedMps, collided: false }
         : resolveVehicleCollision(
@@ -1190,6 +1240,17 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
         if (activeRig.tailRotorMeshes) {
           for (const tm of activeRig.tailRotorMeshes) tm.rotation.x = rotorSpin * 1.45;
         }
+      } else if (isWater) {
+        const waveT = performance.now() * 0.0018;
+        const bob = Math.sin(waveT) * 0.14 + Math.cos(waveT * 1.4) * 0.07;
+        state.y = THREE.MathUtils.damp(state.y, 0.05 + bob, 5.0, dt);
+        if (activeRig.jetGlowMeshes) {
+          const wakeScale = Math.min(1.6, 0.4 + Math.abs(state.speedMps) / 14);
+          for (const wm of activeRig.jetGlowMeshes) {
+            wm.visible = Math.abs(state.speedMps) > 0.6;
+            wm.scale.set(0.8 + wakeScale * 0.2, 1, wakeScale);
+          }
+        }
       } else {
         const probeSpan = Math.max(1.2, spec.halfLength * 0.72);
         const hFront = sampleDrivableGroundY(
@@ -1233,7 +1294,12 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
         }
       }
 
-      syncTransform(elevation, roads, chunkOffsetX, chunkOffsetZ, dt);
+      syncTransform(isWater ? null : elevation, roads, chunkOffsetX, chunkOffsetZ, dt);
+      if (isWater) {
+        const wt = performance.now() * 0.0014;
+        group.rotation.x = Math.sin(wt * 1.1) * 0.025 - (state.speedMps / spec.maxForwardSpeed) * 0.03;
+        group.rotation.z = Math.cos(wt * 0.85) * 0.028;
+      }
 
       return {
         dx: state.x - prevX,

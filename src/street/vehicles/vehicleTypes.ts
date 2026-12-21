@@ -24,9 +24,11 @@ export type VehicleId =
   | 'jdm-taxi'
   | 'kei-van'
   | 'supercar'
-  | 'tuk-tuk';
+  | 'tuk-tuk'
+  | 'ship'
+  | 'train';
 
-export type VehicleCategory = 'car' | 'heavy' | 'two-wheeler' | 'three-wheeler' | 'air';
+export type VehicleCategory = 'car' | 'heavy' | 'two-wheeler' | 'three-wheeler' | 'air' | 'water' | 'rail';
 
 export type HornKind = 'car' | 'auto' | 'heavy' | 'bike' | 'heli';
 

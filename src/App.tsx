@@ -27,6 +27,7 @@ import {
   ActiveMissionSnapshot,
   BusServiceType,
   createEmptyRadarSnapshot,
+  EnvironmentSettings,
   GeoNavDestination,
   PhoneSmsKind,
   PhoneSmsMessage,
@@ -73,6 +74,10 @@ export default function App() {
   const [showGraticule, setShowGraticule] = useState(true);
   const [showAtmosphere, setShowAtmosphere] = useState(true);
   const [solarLighting, setSolarLighting] = useState(false);
+  const [environment, setEnvironment] = useState<EnvironmentSettings>({
+    weather: 'clear',
+    timeOfDay: 'day',
+  });
   const [autoSpin, setAutoSpin] = useState(false);
   const [forceOffline, setForceOffline] = useState(false);
 
@@ -705,6 +710,7 @@ export default function App() {
         showGraticule={showGraticule}
         showAtmosphere={showAtmosphere}
         solarLighting={solarLighting}
+        environment={environment}
         autoSpin={autoSpin}
         forceOffline={forceOffline}
         driveMode={driveMode}
@@ -753,6 +759,8 @@ export default function App() {
         onToggleAtmosphere={() => setShowAtmosphere((v) => !v)}
         solarLighting={solarLighting}
         onToggleSolarLighting={() => setSolarLighting((v) => !v)}
+        environment={environment}
+        onChangeEnvironment={setEnvironment}
         autoSpin={autoSpin}
         onToggleAutoSpin={() => setAutoSpin((v) => !v)}
         forceOffline={forceOffline}

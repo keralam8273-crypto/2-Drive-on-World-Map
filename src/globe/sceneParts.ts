@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLOBE_RADIUS, latLonToVector3 } from './projection';
+import { getEquirectangularWorldTexture } from './worldMapTexture';
 
 export interface GlobeCoreHandle {
   group: THREE.Group;
@@ -10,16 +11,21 @@ export function createGlobeCore(_initialPolarColor: string): GlobeCoreHandle {
   const group = new THREE.Group();
   group.name = 'GlobeCore';
 
-  // Neutral deep earthy slate core so uncached regions never flash bright ocean-blue over land
-  const coreGeom = new THREE.SphereGeometry(GLOBE_RADIUS * 0.9985, 64, 48);
+  // Always-visible equirectangular world map base texture so the globe NEVER flashes blank blue or yellow!
+  // OSM tiles load and layer smoothly on top of this world map.
+  const worldMapTex = getEquirectangularWorldTexture(4);
+  const coreGeom = new THREE.SphereGeometry(GLOBE_RADIUS * 0.999, 72, 54);
   const coreMaterial = new THREE.MeshStandardMaterial({
-    color: new THREE.Color(0x1f2d24),
-    roughness: 0.94,
+    map: worldMapTex,
+    color: new THREE.Color(0xffffff),
+    roughness: 0.92,
     metalness: 0.04,
   });
 
   const coreMesh = new THREE.Mesh(coreGeom, coreMaterial);
   coreMesh.name = 'GlobeInnerSphere';
+  // Align SphereGeometry UV lon=0° directly to latLonToVector3 lon=0° (+Z axis)
+  coreMesh.rotation.y = -Math.PI / 2;
   coreMesh.renderOrder = 0;
   group.add(coreMesh);
 

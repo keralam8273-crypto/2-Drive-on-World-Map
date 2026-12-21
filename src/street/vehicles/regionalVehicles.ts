@@ -141,12 +141,12 @@ export const SUPERCAR_SPEC: VehicleSpec = {
   tagline: 'Low-slung twin-turbo coupe built for grand boulevards',
   badgeColor: '#f97316',
   regions: ['uae', 'usa', 'europe', 'global'],
-  maxForwardSpeed: 39.5, // ~142 km/h
-  maxReverseSpeed: 11.5,
-  accelRate: 24.5,
-  reverseRate: 13.0,
-  brakeDecel: 34.0,
-  coastDrag: 2.2,
+  maxForwardSpeed: 89.0, // ~320 km/h authentic GT supercar top speed!
+  maxReverseSpeed: 16.0,
+  accelRate: 38.0,
+  reverseRate: 16.0,
+  brakeDecel: 44.0,
+  coastDrag: 1.85,
   maxSteerAngle: 0.43,
   turnRateScale: 2.65,
   wheelRadius: 0.34,
@@ -525,7 +525,9 @@ export function createTukTukRig(): VehicleModelRig {
   const canopyMat = track(new THREE.MeshStandardMaterial({ color: 0xe11d48, roughness: 0.65 }));
   const tireMat = track(new THREE.MeshStandardMaterial({ color: 0x090d16, roughness: 0.92 }));
   const rimMat = track(new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.22, metalness: 0.88 }));
-  const glassMat = track(new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.1, metalness: 0.8 }));
+  const glassMat = track(
+    new THREE.MeshPhysicalMaterial({ color: 0x05070b, roughness: 0.04, metalness: 0.92, clearcoat: 1.0 }),
+  );
   const hlMat = track(
     new THREE.MeshStandardMaterial({ color: 0xfffbeb, emissive: 0xfef08a, emissiveIntensity: 1.55 }),
   );
@@ -538,32 +540,48 @@ export function createTukTukRig(): VehicleModelRig {
   floor.castShadow = true;
   group.add(floor);
 
-  const frontCowl = new THREE.Mesh(track(new THREE.BoxGeometry(0.96, 0.82, 0.8)), blueMat);
+  const frontCowl = new THREE.Mesh(track(new THREE.BoxGeometry(1.22, 0.82, 0.86)), blueMat);
   frontCowl.position.set(0, 0.72, -0.84);
   frontCowl.castShadow = true;
   group.add(frontCowl);
 
-  const rearBench = new THREE.Mesh(track(new THREE.BoxGeometry(1.36, 0.65, 1.38)), blueMat);
-  rearBench.position.set(0, 0.64, 0.56);
+  const rearBench = new THREE.Mesh(track(new THREE.BoxGeometry(1.38, 0.7, 1.58)), blueMat);
+  rearBench.position.set(0, 0.66, 0.46);
   rearBench.castShadow = true;
   group.add(rearBench);
 
-  const trim = new THREE.Mesh(track(new THREE.BoxGeometry(1.4, 0.16, 1.44)), stripeMat);
-  trim.position.set(0, 0.98, 0.56);
+  const trim = new THREE.Mesh(track(new THREE.BoxGeometry(1.42, 0.16, 1.64)), stripeMat);
+  trim.position.set(0, 1.04, 0.46);
   group.add(trim);
 
-  const windshield = new THREE.Mesh(track(new THREE.BoxGeometry(1.0, 0.54, 0.08)), glassMat);
-  windshield.position.set(0, 1.36, -0.7);
-  windshield.rotation.x = 0.2;
+  // Enclosed dark-tinted cabin shell with closed sides so empty interior is hidden
+  const cabinShell = new THREE.Mesh(track(new THREE.BoxGeometry(1.28, 0.66, 1.88)), blueMat);
+  cabinShell.position.set(0, 1.42, 0.28);
+  cabinShell.castShadow = true;
+  group.add(cabinShell);
+
+  const windshield = new THREE.Mesh(track(new THREE.BoxGeometry(1.18, 0.6, 0.08)), glassMat);
+  windshield.position.set(0, 1.42, -0.72);
+  windshield.rotation.x = 0.24;
   group.add(windshield);
 
-  const roof = new THREE.Mesh(track(new THREE.BoxGeometry(1.34, 0.16, 2.02)), canopyMat);
-  roof.position.set(0, 1.78, 0.26);
+  for (const side of [-1, 1]) {
+    const sw = new THREE.Mesh(track(new THREE.BoxGeometry(0.05, 0.46, 1.46)), glassMat);
+    sw.position.set(side * 0.65, 1.44, 0.26);
+    group.add(sw);
+  }
+
+  const rearWin = new THREE.Mesh(track(new THREE.BoxGeometry(1.1, 0.44, 0.06)), glassMat);
+  rearWin.position.set(0, 1.44, 1.24);
+  group.add(rearWin);
+
+  const roof = new THREE.Mesh(track(new THREE.BoxGeometry(1.36, 0.16, 2.06)), canopyMat);
+  roof.position.set(0, 1.81, 0.26);
   roof.castShadow = true;
   group.add(roof);
 
   const hl = new THREE.Mesh(track(new THREE.CylinderGeometry(0.13, 0.13, 0.08, 12)).rotateX(Math.PI / 2), hlMat);
-  hl.position.set(0, 0.74, -1.25);
+  hl.position.set(0, 0.74, -1.29);
   group.add(hl);
 
   const tlGeom = track(new THREE.BoxGeometry(0.22, 0.12, 0.06));

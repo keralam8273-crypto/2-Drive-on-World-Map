@@ -20,6 +20,12 @@ import {
   createStarfield,
 } from '../globe/sceneParts';
 import { OsmTileManager, TileStats } from '../globe/tileManager';
+import { getEquirectangularWorldTexture } from '../globe/worldMapTexture';
+import {
+  actuatorCommandToDriveInput,
+  AutoDriveController,
+  buildTerraOsmPerceptionFrame,
+} from '../autodrive';
 import { installGlobalErrorCapture, pushAppLog } from '../street/appLog';
 import { latLonToLocalMeters, localMetersToLatLon } from '../street/elevationProvider';
 import { LiveMapOverlays } from '../street/liveMapOverlays';
@@ -29,6 +35,7 @@ import {
   ActiveMissionSnapshot,
   BUS_VEHICLE_IDS,
   BusServiceType,
+  EnvironmentSettings,
   GeoNavDestination,
   PhoneSmsKind,
   RadarSnapshot,
@@ -112,6 +119,7 @@ interface GlobeCanvasProps {
   showGraticule: boolean;
   showAtmosphere: boolean;
   solarLighting: boolean;
+  environment?: EnvironmentSettings;
   autoSpin: boolean;
   forceOffline: boolean;
   driveMode: boolean;
@@ -175,6 +183,14 @@ const _spaceColor = new THREE.Color(0x060913);
 const _orbitalHorizonColor = new THREE.Color(0x0e1a2b);
 const _mapHorizonColor = new THREE.Color(0xd9ecfb);
 const _bgColorWork = new THREE.Color();
+const _skyTopWork = new THREE.Color();
+const _skyHorizonWork = new THREE.Color();
+const _skyGroundWork = new THREE.Color();
+const _upUnit = new THREE.Vector3(0, 1, 0);
+const _geoUnit = new THREE.Vector3();
+const DEFAULT_ENVIRONMENT: EnvironmentSettings = { weather: 'clear', timeOfDay: 'day' };
+const HIGH_ALT_GLOBE_R = 160000;
+const RAIN_DROP_COUNT = 360;
 
 function findNearestKnownPlace(lat: number, lon: number): string | null {
   let bestName: string | null = null;
@@ -241,6 +257,7 @@ export default function GlobeCanvas({
   showGraticule,
   showAtmosphere,
   solarLighting,
+  environment = DEFAULT_ENVIRONMENT,
   autoSpin,
   forceOffline,
   driveMode,
@@ -288,6 +305,7 @@ export default function GlobeCanvas({
   const showGraticuleRef = useRef(showGraticule);
   const showAtmosphereRef = useRef(showAtmosphere);
   const solarLightingRef = useRef(solarLighting);
+  const environmentRef = useRef<EnvironmentSettings>(environment);
   const autoSpinRef = useRef(autoSpin);
   const forceOfflineRef = useRef(forceOffline);
   const driveModeRef = useRef(driveMode);
@@ -316,6 +334,7 @@ export default function GlobeCanvas({
   showGraticuleRef.current = showGraticule;
   showAtmosphereRef.current = showAtmosphere;
   solarLightingRef.current = solarLighting;
+  environmentRef.current = environment;
   autoSpinRef.current = autoSpin;
   forceOfflineRef.current = forceOffline;
   driveModeRef.current = driveMode;
@@ -345,6 +364,7 @@ export default function GlobeCanvas({
     setGraticule: (v: boolean) => void;
     setAtmosphere: (v: boolean) => void;
     setSolarLighting: (v: boolean) => void;
+    setEnvironment: (env: EnvironmentSettings) => void;
     setAutoSpin: (v: boolean) => void;
     setForceOffline: (v: boolean) => void;
     setDriveMode: (v: boolean) => void;
@@ -416,8 +436,10 @@ export default function GlobeCanvas({
     const mapFog = new THREE.Fog(0xd9ecfb, 520, 3800);
     const updateMapFogForDist = (distMeters: number, altMeters = 0) => {
       const altBoost = Math.max(0, altMeters);
-      mapFog.near = Math.max(420, distMeters * 1.1 + 260 + altBoost * 1.45);
-      mapFog.far = Math.max(1950, Math.min(16000, distMeters * 3.8 + 1650 + altBoost * 5.2));
+      const baseNear = Math.max(420, distMeters * 1.1 + 260 + altBoost * 1.45);
+      const baseFar = Math.max(1950, Math.min(16000, distMeters * 3.8 + 1650 + altBoost * 5.2));
+      mapFog.near = Math.max(90, baseNear * activeFogNearScale);
+      mapFog.far = Math.max(mapFog.near + 260, baseFar * activeFogFarScale);
     };
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
@@ -450,7 +472,11 @@ export default function GlobeCanvas({
 
     const keyLight = new THREE.DirectionalLight(0xfff4dc, 0.72);
     keyLight.position.set(3200, 1600, 3600);
-    keyLight.shadow.mapSize.set(isSoftwareGl ? 1024 : 2048, isSoftwareGl ? 1024 : 2048);
+    const isMobileDevice =
+      typeof navigator !== 'undefined' &&
+      /iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent);
+    const shadowSize = isSoftwareGl || isMobileDevice ? 1024 : 2048;
+    keyLight.shadow.mapSize.set(shadowSize, shadowSize);
     keyLight.shadow.camera.near = 10;
     keyLight.shadow.camera.far = 960;
     keyLight.shadow.camera.left = -160;
@@ -500,12 +526,98 @@ export default function GlobeCanvas({
     const skyDome = createHorizonSkyDome();
     streetRoot.add(skyDome.mesh);
 
+    // High-altitude curved Earth globe reveal (seamless transition above ~1.2 km up to 150 km rocket orbit!)
+    const highAltGlobePivot = new THREE.Group();
+    highAltGlobePivot.name = 'HighAltitudeEarthGlobe';
+    highAltGlobePivot.visible = false;
+    streetRoot.add(highAltGlobePivot);
+
+    const highAltGlobeTex = getEquirectangularWorldTexture(4);
+    const highAltGlobeGeo = new THREE.SphereGeometry(HIGH_ALT_GLOBE_R, 48, 32);
+    const highAltGlobeMat = new THREE.MeshBasicMaterial({
+      map: highAltGlobeTex,
+      fog: false,
+    });
+    const highAltGlobeMesh = new THREE.Mesh(highAltGlobeGeo, highAltGlobeMat);
+    highAltGlobeMesh.rotation.y = -Math.PI / 2;
+    highAltGlobeMesh.renderOrder = -6;
+    highAltGlobePivot.add(highAltGlobeMesh);
+
+    const highAltAtmoGeo = new THREE.SphereGeometry(HIGH_ALT_GLOBE_R * 1.032, 48, 32);
+    const highAltAtmoMat = new THREE.ShaderMaterial({
+      uniforms: {
+        glowColor: { value: new THREE.Color(0x52b7ff) },
+      },
+      vertexShader: `
+        varying vec3 vNormalView;
+        varying vec3 vViewPos;
+        void main() {
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          vViewPos = -mvPos.xyz;
+          vNormalView = normalize(normalMatrix * normal);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 glowColor;
+        varying vec3 vNormalView;
+        varying vec3 vViewPos;
+        void main() {
+          float rim = pow(clamp(0.72 - dot(normalize(vNormalView), normalize(vViewPos)), 0.0, 1.0), 2.4);
+          gl_FragColor = vec4(glowColor, rim * 0.72);
+        }
+      `,
+      side: THREE.BackSide,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+    });
+    const highAltAtmoMesh = new THREE.Mesh(highAltAtmoGeo, highAltAtmoMat);
+    highAltAtmoMesh.renderOrder = -5;
+    highAltGlobePivot.add(highAltAtmoMesh);
+
+    // 3D Rain streaks (active when weather is 'rain' or 'storm')
+    const rainPositions = new Float32Array(RAIN_DROP_COUNT * 2 * 3);
+    const rainOffsets = new Float32Array(RAIN_DROP_COUNT * 4); // ox, oy, oz, speed
+    for (let i = 0; i < RAIN_DROP_COUNT; i++) {
+      rainOffsets[i * 4 + 0] = (Math.random() - 0.5) * 84;
+      rainOffsets[i * 4 + 1] = Math.random() * 48;
+      rainOffsets[i * 4 + 2] = (Math.random() - 0.5) * 84;
+      rainOffsets[i * 4 + 3] = 28 + Math.random() * 22;
+    }
+    const rainGeo = new THREE.BufferGeometry();
+    rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPositions, 3));
+    const rainMat = new THREE.LineBasicMaterial({
+      color: 0xcfe8ff,
+      transparent: true,
+      opacity: 0.52,
+      depthWrite: false,
+      fog: false,
+    });
+    const rainLines = new THREE.LineSegments(rainGeo, rainMat);
+    rainLines.name = 'StreetRainStreaks';
+    rainLines.frustumCulled = false;
+    rainLines.visible = false;
+    rainLines.renderOrder = 20;
+    streetRoot.add(rainLines);
+
+    let lightningFlashUntilMs = 0;
+    let nextLightningAtMs = performance.now() + 4500;
+    let activeBaseHemi = 1.65;
+    let activeBaseKey = 1.55;
+    let activeFogNearScale = 1.0;
+    let activeFogFarScale = 1.0;
+    let activeSkyTopHex = 0x63a4e5;
+    let activeSkyHorizonHex = 0xd9ecfb;
+    let activeSkyGroundHex = 0xcbddec;
+
     let frameId = 0;
     let renderBusy = false;
     let renderDirty = false;
     let disposed = false;
 
-    const maxAnisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    const maxAnisotropy = Math.min(isMobileDevice ? 2 : 4, renderer.capabilities.getMaxAnisotropy());
     const tileManager = new OsmTileManager(layerRef.current, maxAnisotropy, () => {
       requestRender();
     });
@@ -536,6 +648,9 @@ export default function GlobeCanvas({
 
     const vehicleAudio = createVehicleAudioController();
     vehicleAudio.setMuted(audioMutedRef.current);
+
+    const autoDriveCtrl = new AutoDriveController('GAME_ARCADE');
+    let autoDriveFrameId = 0;
 
     let viewMode: 'orbital' | 'street' = 'orbital';
     let streetAnchorLat = DEFAULT_LAT;
@@ -652,19 +767,103 @@ export default function GlobeCanvas({
 
     const applyLightingForMode = (mode: 'orbital' | 'street', solar: boolean, altKm: number) => {
       if (mode === 'street') {
-        hemiLight.color.setHex(0xeaf5ff);
-        hemiLight.groundColor.setHex(0x8899a6);
-        hemiLight.intensity = 1.65;
-        keyLight.color.setHex(0xfff7e6);
-        keyLight.intensity = 1.55;
-        keyLight.castShadow = !isSoftwareGl && qualityRef.current !== 'low';
-        rimLight.intensity = 0.2;
-        scene.environmentIntensity = 0.28;
+        const env = environmentRef.current;
+        const { weather, timeOfDay } = env;
+
+        // Time of day base palette
+        if (timeOfDay === 'night') {
+          activeSkyTopHex = 0x050b1c;
+          activeSkyHorizonHex = 0x13203b;
+          activeSkyGroundHex = 0x0d1526;
+          hemiLight.color.setHex(0x6c8cc4);
+          hemiLight.groundColor.setHex(0x161f30);
+          activeBaseHemi = 0.68;
+          keyLight.color.setHex(0x9fbef0);
+          activeBaseKey = 0.58;
+          rimLight.intensity = 0.28;
+          scene.environmentIntensity = 0.14;
+        } else if (timeOfDay === 'sunset') {
+          activeSkyTopHex = 0x3b4d8c;
+          activeSkyHorizonHex = 0xf59e62;
+          activeSkyGroundHex = 0x805445;
+          hemiLight.color.setHex(0xffd7b0);
+          hemiLight.groundColor.setHex(0x524040);
+          activeBaseHemi = 1.15;
+          keyLight.color.setHex(0xffb36b);
+          activeBaseKey = 1.38;
+          rimLight.intensity = 0.24;
+          scene.environmentIntensity = 0.22;
+        } else {
+          activeSkyTopHex = 0x63a4e5;
+          activeSkyHorizonHex = 0xd9ecfb;
+          activeSkyGroundHex = 0xcbddec;
+          hemiLight.color.setHex(0xeaf5ff);
+          hemiLight.groundColor.setHex(0x8899a6);
+          activeBaseHemi = 1.65;
+          keyLight.color.setHex(0xfff7e6);
+          activeBaseKey = 1.55;
+          rimLight.intensity = 0.2;
+          scene.environmentIntensity = 0.28;
+        }
+
+        // Weather adjustments on top of time of day
+        activeFogNearScale = 1.0;
+        activeFogFarScale = 1.0;
+        if (weather === 'cloudy') {
+          activeSkyTopHex = timeOfDay === 'night' ? 0x0c1322 : timeOfDay === 'sunset' ? 0x615d75 : 0x8b9eb2;
+          activeSkyHorizonHex = timeOfDay === 'night' ? 0x1d283a : timeOfDay === 'sunset' ? 0xaa8478 : 0xc2ccd6;
+          activeBaseHemi *= 0.88;
+          activeBaseKey *= 0.62;
+          activeFogNearScale = 0.72;
+          activeFogFarScale = 0.78;
+        } else if (weather === 'rain') {
+          activeSkyTopHex = timeOfDay === 'night' ? 0x09101c : timeOfDay === 'sunset' ? 0x3b4257 : 0x56697d;
+          activeSkyHorizonHex = timeOfDay === 'night' ? 0x162133 : timeOfDay === 'sunset' ? 0x665e68 : 0x8e9fae;
+          activeBaseHemi *= 0.78;
+          activeBaseKey *= 0.48;
+          activeFogNearScale = 0.48;
+          activeFogFarScale = 0.56;
+        } else if (weather === 'fog') {
+          activeSkyTopHex = timeOfDay === 'night' ? 0x192334 : timeOfDay === 'sunset' ? 0x9b8984 : 0xc6d3dc;
+          activeSkyHorizonHex = timeOfDay === 'night' ? 0x263245 : timeOfDay === 'sunset' ? 0xc0aa9e : 0xdde6ec;
+          activeBaseHemi *= 0.94;
+          activeBaseKey *= 0.52;
+          activeFogNearScale = 0.22;
+          activeFogFarScale = 0.26;
+        } else if (weather === 'storm') {
+          activeSkyTopHex = timeOfDay === 'night' ? 0x04070e : 0x2b3647;
+          activeSkyHorizonHex = timeOfDay === 'night' ? 0x111a2b : 0x526072;
+          activeBaseHemi *= 0.62;
+          activeBaseKey *= 0.34;
+          activeFogNearScale = 0.38;
+          activeFogFarScale = 0.44;
+        }
+
+        hemiLight.intensity = activeBaseHemi;
+        keyLight.intensity = activeBaseKey;
+        keyLight.castShadow = !isSoftwareGl && qualityRef.current !== 'low' && weather !== 'storm' && weather !== 'rain';
+
+        const uniforms = skyDome.mesh.material.uniforms;
+        uniforms.topColor.value.setHex(activeSkyTopHex);
+        uniforms.horizonColor.value.setHex(activeSkyHorizonHex);
+        uniforms.groundColor.value.setHex(activeSkyGroundHex);
+        mapFog.color.setHex(activeSkyHorizonHex);
+        _mapHorizonColor.setHex(activeSkyHorizonHex);
         scene.background = _mapHorizonColor;
         scene.fog = mapFog;
-        starfield.points.visible = false;
+        rainLines.visible = weather === 'rain' || weather === 'storm';
+        rainMat.opacity = weather === 'storm' ? 0.68 : 0.48;
+        starfield.points.visible = timeOfDay === 'night' || altKm > 7;
         return;
       }
+
+      rainLines.visible = false;
+      highAltGlobePivot.visible = false;
+      mapSurface.group.visible = true;
+      mapOverlays.group.visible = true;
+      skyDome.mesh.scale.setScalar(1);
+      starfield.points.position.set(0, 0, 0);
+      starfield.points.scale.setScalar(1);
 
       keyLight.castShadow = false;
       keyLight.position.set(3200, 1600, 3600);
@@ -897,6 +1096,7 @@ export default function GlobeCanvas({
       testCar.shiftOrigin(focusX, focusZ);
       vehicleDispatch.shiftOrigin(focusX, focusZ);
       mapOverlays.shiftOrigin(focusX, focusZ);
+      autoDriveCtrl.shiftOrigin(focusX, focusZ);
       if (pinnedTarget) {
         pinnedTarget.x -= focusX;
         pinnedTarget.z -= focusZ;
@@ -1084,6 +1284,17 @@ export default function GlobeCanvas({
 
       viewMode = 'orbital';
       streetRoot.visible = false;
+      highAltGlobePivot.visible = false;
+      rainLines.visible = false;
+      mapSurface.group.visible = true;
+      mapOverlays.group.visible = true;
+      skyDome.mesh.scale.setScalar(1);
+      starfield.points.position.set(0, 0, 0);
+      starfield.points.scale.setScalar(1);
+      if (Math.abs(camera.fov - 44) > 0.1) {
+        camera.fov = 44;
+        camera.updateProjectionMatrix();
+      }
       globeGroup.visible = true;
       testCar.group.visible = false;
       vehicleDispatch.cancel();
@@ -1392,59 +1603,32 @@ export default function GlobeCanvas({
                 (typeof rawInp.steerAnalog === 'number' && Math.abs(rawInp.steerAnalog) > 0.12);
 
               if (autoDriveEnabledRef.current) {
-                let autoSteer = 0;
-                // Follow nearest detected road segment forward tangent smoothly
-                if (!manualSteer && overlayRoads.length > 0) {
-                  const lx = testCar.state.x - overlayOff.x;
-                  const lz = testCar.state.z - overlayOff.z;
-                  let bestD = 32;
-                  let targetTx = fwdX;
-                  let targetTz = fwdZ;
-                  for (let i = 0; i < overlayRoads.length; i++) {
-                    const r = overlayRoads[i];
-                    for (let j = 1; j < r.points.length; j++) {
-                      const [x0, z0] = r.points[j - 1];
-                      const [x1, z1] = r.points[j];
-                      const rdx = x1 - x0;
-                      const rdz = z1 - z0;
-                      const lenSq = rdx * rdx + rdz * rdz || 1;
-                      const t = Math.max(0, Math.min(1, ((lx - x0) * rdx + (lz - z0) * rdz) / lenSq));
-                      const px = x0 + t * rdx;
-                      const pz = z0 + t * rdz;
-                      const d = Math.hypot(lx - px, lz - pz);
-                      if (d < bestD) {
-                        bestD = d;
-                        const slen = Math.sqrt(lenSq);
-                        let tx = rdx / slen;
-                        let tz = rdz / slen;
-                        if (tx * fwdX + tz * fwdZ < 0) {
-                          tx = -tx;
-                          tz = -tz;
-                        }
-                        // Blend slightly toward the road centerline so car stays neatly on road
-                        const toRoadX = px - lx;
-                        const toRoadZ = pz - lz;
-                        const blendX = tx + toRoadX * 0.06;
-                        const blendZ = tz + toRoadZ * 0.06;
-                        const bl = Math.hypot(blendX, blendZ) || 1;
-                        targetTx = blendX / bl;
-                        targetTz = blendZ / bl;
-                      }
-                    }
-                  }
-                  const targetHeading = Math.atan2(-targetTx, -targetTz);
-                  let hDiff = ((targetHeading - testCar.state.heading + Math.PI) % (Math.PI * 2)) - Math.PI;
-                  if (hDiff < -Math.PI) hDiff += Math.PI * 2;
-                  autoSteer = THREE.MathUtils.clamp(hDiff * 2.1, -1, 1);
+                const nowSec = performance.now() / 1000;
+                autoDriveCtrl.heartbeat(nowSec);
+                const envW = environmentRef.current.weather;
+                const vis =
+                  envW === 'fog' ? 0.42 : envW === 'storm' ? 0.55 : envW === 'rain' ? 0.72 : 1.0;
+                const frame = buildTerraOsmPerceptionFrame({
+                  frameId: ++autoDriveFrameId,
+                  nowSec,
+                  x: testCar.state.x,
+                  y: testCar.state.y,
+                  z: testCar.state.z,
+                  heading: testCar.state.heading,
+                  speedMps: testCar.state.speedMps,
+                  steerAngleRad: testCar.state.steerAngle,
+                  roads: overlayRoads,
+                  offsetX: overlayOff.x,
+                  offsetZ: overlayOff.z,
+                  colliders: trafficColliders,
+                  signal: sigAhead ? { color: sigAhead.color, distanceM: sigAhead.distanceM } : null,
+                  visibility: vis,
+                });
+                const adRes = autoDriveCtrl.step(frame, Math.max(0.016, simDelta || 0.016));
+                effectiveInp = actuatorCommandToDriveInput(adRes.command, rawInp, manualSteer);
+                if (adRes.command.recoveryState !== 'L0_NORMAL' || adRes.command.mode === 'emergency_brake') {
+                  currentSensorAlert = adRes.command.reason;
                 }
-
-                const mustStop = obstacleAhead || redAhead || rawInp.backward || rawInp.brake;
-                effectiveInp = {
-                  ...rawInp,
-                  forward: !mustStop,
-                  brake: obstacleAhead || redAhead || rawInp.brake,
-                  steerAnalog: manualSteer ? rawInp.steerAnalog : autoSteer,
-                };
               } else if (obstacleAhead && !rawInp.backward && testCar.state.speedMps > 2.0) {
                 // Active forward collision prevention braking even in manual mode
                 effectiveInp = {
@@ -1468,6 +1652,8 @@ export default function GlobeCanvas({
               overlayOff.z,
               null,
               trafficColliders,
+              mapOverlays.getRailways(),
+              mapOverlays.getWaterPolygons(),
             );
             carSpeedKmh = move.speedKmh;
             const nowMs = performance.now();
@@ -1986,10 +2172,12 @@ export default function GlobeCanvas({
           recenterFloatingOriginIfNeeded(focusX, focusZ);
 
           const curStreetDist = camera.position.distanceTo(controls.target);
-          updateMapFogForDist(curStreetDist, testCar.state.altitudeAboveGround);
+          const airAltM = Math.max(0, testCar.state.altitudeAboveGround);
+          updateMapFogForDist(curStreetDist, airAltM);
 
-          // Seamlessly exit back up to full 3D globe whenever user zooms out past STREET_EXIT_METERS (even in driveMode!)
-          if (curStreetDist > STREET_EXIT_METERS) {
+          // Seamlessly exit back up to full 3D globe whenever user zooms out past STREET_EXIT_METERS on the ground
+          // (never kick airborne jets/rockets out of flight mode while climbing to 12–150 km!)
+          if (curStreetDist > STREET_EXIT_METERS && airAltM < 150) {
             exitStreetMode(Math.max(2.35, curStreetDist / 1000));
             const done = () => {
               renderBusy = false;
@@ -2000,24 +2188,134 @@ export default function GlobeCanvas({
             return;
           }
 
+          // Dynamic FOV speed rush (subtle, cinematic punch at jet / supersonic / rocket speeds!)
+          const speedRatio = driveModeRef.current
+            ? THREE.MathUtils.clamp((carSpeedKmh - 90) / 1600, 0, 1)
+            : 0;
+          const targetFov = 44 + speedRatio * 16;
+          if (Math.abs(camera.fov - targetFov) > 0.18) {
+            camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 6.0, delta);
+            camera.updateProjectionMatrix();
+          }
+
           const nowMs = performance.now();
+          const liveFocusX = driveModeRef.current ? testCar.state.x : controls.target.x;
+          const liveFocusZ = driveModeRef.current ? testCar.state.z : controls.target.z;
+          const liveGeo = localMetersToLatLon(liveFocusX, liveFocusZ, streetAnchorLat, streetAnchorLon);
+
           if (nowMs - lastMapUpdateMs > 180 || drivingActive) {
             lastMapUpdateMs = nowMs;
-            const liveFocusX = driveModeRef.current ? testCar.state.x : controls.target.x;
-            const liveFocusZ = driveModeRef.current ? testCar.state.z : controls.target.z;
-            const liveGeo = localMetersToLatLon(liveFocusX, liveFocusZ, streetAnchorLat, streetAnchorLon);
-            mapSurface.update(
-              liveGeo.lat,
-              liveGeo.lon,
+            if (airAltM < 28000) {
+              mapSurface.update(
+                liveGeo.lat,
+                liveGeo.lon,
+                liveFocusX,
+                liveFocusZ,
+                curStreetDist,
+                testCar.state.heading,
+                testCar.state.speedMps,
+              );
+              mapOverlays.ensureAreaLoaded(liveGeo.lat, liveGeo.lon, forceOfflineRef.current, liveFocusX, liveFocusZ);
+              if (!findNearestKnownPlace(liveGeo.lat, liveGeo.lon) && nowMs % 3000 < 200) {
+                lookupPlaceNameAsync(liveGeo.lat, liveGeo.lon, false);
+              }
+            }
+          }
+
+          // High-altitude curved 3D Earth globe reveal + space sky fade
+          const showCurvedEarth = airAltM > 1200;
+          highAltGlobePivot.visible = showCurvedEarth;
+          if (showCurvedEarth) {
+            latLonToVector3(liveGeo.lat, liveGeo.lon, 1, _geoUnit).normalize();
+            highAltGlobePivot.quaternion.setFromUnitVectors(_geoUnit, _upUnit);
+            highAltGlobePivot.position.set(
               liveFocusX,
+              -HIGH_ALT_GLOBE_R - 450 - Math.max(0, airAltM - 1500) * 0.12,
               liveFocusZ,
-              curStreetDist,
-              testCar.state.heading,
-              testCar.state.speedMps,
             );
-            mapOverlays.ensureAreaLoaded(liveGeo.lat, liveGeo.lon, forceOfflineRef.current, liveFocusX, liveFocusZ);
-            if (!findNearestKnownPlace(liveGeo.lat, liveGeo.lon) && nowMs % 3000 < 200) {
-              lookupPlaceNameAsync(liveGeo.lat, liveGeo.lon, false);
+            const desiredFar = Math.max(32000, airAltM * 4.5 + 380000);
+            if (Math.abs(camera.far - desiredFar) > 2000) {
+              camera.far = desiredFar;
+              camera.updateProjectionMatrix();
+            }
+            const spaceBlend = THREE.MathUtils.clamp((airAltM - 6000) / 18000, 0, 1);
+            _skyTopWork.setHex(activeSkyTopHex).lerp(_spaceColor, spaceBlend);
+            _skyHorizonWork.setHex(activeSkyHorizonHex).lerp(_spaceColor, spaceBlend * 0.96);
+            _skyGroundWork.setHex(activeSkyGroundHex).lerp(_spaceColor, spaceBlend);
+            skyDome.mesh.material.uniforms.topColor.value.copy(_skyTopWork);
+            skyDome.mesh.material.uniforms.horizonColor.value.copy(_skyHorizonWork);
+            skyDome.mesh.material.uniforms.groundColor.value.copy(_skyGroundWork);
+            scene.background = _skyHorizonWork;
+            scene.fog = spaceBlend > 0.65 ? null : mapFog;
+            skyDome.mesh.scale.setScalar(Math.max(1, (airAltM * 2.8 + 32000) / 28000));
+            mapSurface.group.visible = airAltM < 28000;
+            mapOverlays.group.visible = airAltM < 18000;
+          } else {
+            if (camera.far > 36000) {
+              camera.far = 32000;
+              camera.updateProjectionMatrix();
+            }
+            skyDome.mesh.scale.setScalar(1);
+            mapSurface.group.visible = true;
+            mapOverlays.group.visible = true;
+            skyDome.mesh.material.uniforms.topColor.value.setHex(activeSkyTopHex);
+            skyDome.mesh.material.uniforms.horizonColor.value.setHex(activeSkyHorizonHex);
+            skyDome.mesh.material.uniforms.groundColor.value.setHex(activeSkyGroundHex);
+            scene.background = _mapHorizonColor;
+            scene.fog = mapFog;
+          }
+
+          // Keep starfield centered on camera at night or high altitude
+          const showStars = environmentRef.current.timeOfDay === 'night' || airAltM > 7000;
+          starfield.points.visible = showStars;
+          if (showStars) {
+            starfield.points.position.copy(camera.position);
+            starfield.points.scale.setScalar(Math.max(1, (airAltM * 0.55 + 14000) / 5200));
+          }
+
+          // Animate 3D rain streaks & subtle storm lightning flash
+          const activeWeather = environmentRef.current.weather;
+          const raining = (activeWeather === 'rain' || activeWeather === 'storm') && airAltM < 8500;
+          rainLines.visible = raining;
+          if (raining) {
+            const posAttr = rainGeo.getAttribute('position') as THREE.BufferAttribute;
+            const arr = posAttr.array as Float32Array;
+            const cx = camera.position.x;
+            const cy = camera.position.y;
+            const cz = camera.position.z;
+            const windX = activeWeather === 'storm' ? 0.55 : 0.18;
+            const windZ = activeWeather === 'storm' ? 0.25 : 0.08;
+            const streakLen = activeWeather === 'storm' ? 2.4 : 1.5;
+            for (let i = 0; i < RAIN_DROP_COUNT; i++) {
+              const base = i * 4;
+              const spd = rainOffsets[base + 3] * (activeWeather === 'storm' ? 1.35 : 1.0);
+              let oy = rainOffsets[base + 1] - spd * delta;
+              if (oy < -18) oy += 48;
+              rainOffsets[base + 1] = oy;
+              const x = cx + rainOffsets[base + 0];
+              const y = cy + oy - 14;
+              const z = cz + rainOffsets[base + 2];
+              const p = i * 6;
+              arr[p] = x;
+              arr[p + 1] = y;
+              arr[p + 2] = z;
+              arr[p + 3] = x + windX * streakLen;
+              arr[p + 4] = y + streakLen;
+              arr[p + 5] = z + windZ * streakLen;
+            }
+            posAttr.needsUpdate = true;
+
+            if (activeWeather === 'storm') {
+              if (nowMs > nextLightningAtMs) {
+                lightningFlashUntilMs = nowMs + 130;
+                nextLightningAtMs = nowMs + 4200 + Math.random() * 5500;
+              }
+              const flashing = nowMs < lightningFlashUntilMs;
+              hemiLight.intensity = flashing ? activeBaseHemi + 2.8 : activeBaseHemi;
+              keyLight.intensity = flashing ? activeBaseKey + 2.2 : activeBaseKey;
+            } else {
+              hemiLight.intensity = activeBaseHemi;
+              keyLight.intensity = activeBaseKey;
             }
           }
 
@@ -2033,7 +2331,12 @@ export default function GlobeCanvas({
           pushTelemetry(false);
 
           const camMoved = _prevCamPos.distanceToSquared(camera.position) > 1e-4;
-          const needsNext = zoomState.active || camMoved || drivingActive || mapSurface.getProgress().loading > 0;
+          const needsNext =
+            zoomState.active ||
+            camMoved ||
+            drivingActive ||
+            raining ||
+            mapSurface.getProgress().loading > 0;
           const done = () => {
             renderBusy = false;
             if (renderDirty || needsNext) requestRender();
@@ -2427,6 +2730,16 @@ export default function GlobeCanvas({
         applyLightingForMode(viewMode, v, altKm);
         requestRender();
       },
+      setEnvironment: (env: EnvironmentSettings) => {
+        environmentRef.current = env;
+        const altKm =
+          viewMode === 'street'
+            ? Math.max(camera.position.distanceTo(controls.target), testCar.state.altitudeAboveGround) / 1000
+            : ((camera.position.length() - GLOBE_RADIUS) / GLOBE_RADIUS) * EARTH_RADIUS_KM;
+        applyLightingForMode(viewMode, solarLightingRef.current, altKm);
+        updateMapFogForDist(camera.position.distanceTo(controls.target), testCar.state.altitudeAboveGround);
+        requestRender();
+      },
       setAutoSpin: (v: boolean) => {
         controls.autoRotate = viewMode === 'orbital' && !isSoftwareGl && v;
         requestRender();
@@ -2759,6 +3072,13 @@ export default function GlobeCanvas({
       vehicleDispatch.dispose();
       testCar.dispose();
       skyDome.dispose();
+      rainGeo.dispose();
+      rainMat.dispose();
+      highAltGlobeGeo.dispose();
+      highAltGlobeMat.dispose();
+      highAltGlobeTex.dispose();
+      highAltAtmoGeo.dispose();
+      highAltAtmoMat.dispose();
       controls.dispose();
       tileManager.dispose();
       oceanFleet.dispose();
@@ -2799,6 +3119,10 @@ export default function GlobeCanvas({
   useEffect(() => {
     engineRef.current?.setSolarLighting(solarLighting);
   }, [solarLighting]);
+
+  useEffect(() => {
+    engineRef.current?.setEnvironment(environment);
+  }, [environment]);
 
   useEffect(() => {
     engineRef.current?.setAutoSpin(autoSpin);

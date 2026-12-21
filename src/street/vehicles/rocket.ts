@@ -8,12 +8,12 @@ export const ROCKET_SPEC: VehicleSpec = {
   shortName: 'Rocket',
   tagline: 'Vertical-launch multi-stage orbital rocket reaching stratosphere altitudes',
   badgeColor: '#f97316',
-  maxForwardSpeed: 320.0, // high-altitude hypersonic horizontal cruise (~1150 km/h)
+  maxForwardSpeed: 1200.0, // ~4,320 km/h hypersonic horizontal glide
   maxReverseSpeed: 0,
-  accelRate: 62.0,
-  reverseRate: 15.0,
-  brakeDecel: 40.0,
-  coastDrag: 0.25,
+  accelRate: 185.0,
+  reverseRate: 24.0,
+  brakeDecel: 120.0,
+  coastDrag: 0.14,
   maxSteerAngle: 0.65,
   turnRateScale: 1.4,
   wheelRadius: 0.3,
@@ -144,11 +144,32 @@ export function createRocketRig(): VehicleModelRig {
   topBeacon.position.set(0, 19.58, 0);
   group.add(topBeacon);
 
+  // Dark-tinted orbital capsule viewport ring & external avionics raceways
+  const capsuleGlassMat = track(
+    new THREE.MeshPhysicalMaterial({ color: 0x05080f, roughness: 0.04, metalness: 0.94, clearcoat: 1.0 }),
+  );
+  for (let i = 0; i < 4; i++) {
+    const ang = (i * Math.PI) / 2;
+    const port = new THREE.Mesh(
+      track(new THREE.CylinderGeometry(0.18, 0.18, 0.08, 14)).rotateX(Math.PI / 2),
+      capsuleGlassMat,
+    );
+    port.position.set(Math.sin(ang) * 1.4, 14.5, Math.cos(ang) * 1.4);
+    port.rotation.y = ang;
+    group.add(port);
+
+    // Side avionics cable raceway spine
+    const raceway = new THREE.Mesh(track(new THREE.BoxGeometry(0.14, 10.6, 0.22)), carbonMat);
+    raceway.position.set(Math.sin(ang) * 1.18, 6.9, Math.cos(ang) * 1.18);
+    raceway.rotation.y = ang;
+    group.add(raceway);
+  }
+
   // 4 Titanium hypersonic grid fins near upper booster interstage
   for (let i = 0; i < 4; i++) {
     const ang = (i * Math.PI) / 2 + Math.PI / 4;
-    const fin = new THREE.Mesh(track(new THREE.BoxGeometry(0.68, 0.92, 0.14)), nozzleMat);
-    fin.position.set(Math.cos(ang) * 1.48, 10.65, Math.sin(ang) * 1.48);
+    const fin = new THREE.Mesh(track(new THREE.BoxGeometry(0.76, 1.04, 0.16)), nozzleMat);
+    fin.position.set(Math.cos(ang) * 1.52, 10.65, Math.sin(ang) * 1.52);
     fin.rotation.y = -ang + Math.PI / 2;
     fin.rotation.x = 0.25;
     group.add(fin);

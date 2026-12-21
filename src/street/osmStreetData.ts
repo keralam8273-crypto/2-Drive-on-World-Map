@@ -3118,12 +3118,17 @@ export async function fetchFastOsmRoads(
   radiusMeters: number,
   region: RegionProfile,
   forceOffline = false,
-): Promise<{ roads: StreetRoad[]; mirrorName: string } | null> {
+): Promise<{ roads: StreetRoad[]; mirrorName: string; centerLat: number; centerLon: number } | null> {
   if (forceOffline || typeof navigator === 'undefined' || !navigator.onLine) return null;
 
   const memCached = liveOsmCache.get(cacheKey(centerLat, centerLon));
   if (memCached && memCached.roads.length > 0) {
-    return { roads: memCached.roads, mirrorName: memCached.sourceMirror || 'cache' };
+    return {
+      roads: memCached.roads,
+      mirrorName: memCached.sourceMirror || 'cache',
+      centerLat: Number.isFinite(memCached.centerLat) ? memCached.centerLat : centerLat,
+      centerLon: Number.isFinite(memCached.centerLon) ? memCached.centerLon : centerLon,
+    };
   }
 
   const queryRadius = Math.min(radiusMeters, 580);
@@ -3161,7 +3166,7 @@ export async function fetchFastOsmRoads(
           if (els.length < 3) throw new Error('Too few elements');
           const parsed = parseOverpassJson(els, centerLat, centerLon, radiusMeters, region, mirror.name);
           if (parsed.roads.length === 0) throw new Error('No roads');
-          return { roads: parsed.roads, mirrorName: mirror.name };
+          return { roads: parsed.roads, mirrorName: mirror.name, centerLat, centerLon };
         } finally {
           window.clearTimeout(timer);
         }

@@ -336,10 +336,12 @@ function drawFullNameOnBoard(
   ctx.restore();
 }
 
-function disposeObjectTree(obj: THREE.Object3D): void {
-  const seenGeo = new Set<THREE.BufferGeometry>();
-  const seenMat = new Set<THREE.Material>();
-  const seenTex = new Set<THREE.Texture>();
+function disposeObjectTree(
+  obj: THREE.Object3D,
+  seenGeo = new Set<THREE.BufferGeometry>(),
+  seenMat = new Set<THREE.Material>(),
+  seenTex = new Set<THREE.Texture>(),
+): void {
   obj.traverse((child) => {
     if (child instanceof THREE.Mesh) {
       if (child.geometry && !seenGeo.has(child.geometry)) {
@@ -562,6 +564,16 @@ export class LiveMapOverlays {
 
   public getRoads(): StreetRoad[] {
     return this.activeRoads;
+  }
+
+  public getRailways(): { points: [number, number][]; kind: string; name?: string; isBridge: boolean }[] {
+    return this.activeData?.railways ?? [];
+  }
+
+  public getWaterPolygons(): [number, number][][] {
+    const polys = this.activeData?.polygons;
+    if (!polys) return [];
+    return polys.filter((p) => p.kind === 'water' && p.points.length >= 3).map((p) => p.points);
   }
 
   public getStageLabel(): string {
@@ -873,9 +885,14 @@ export class LiveMapOverlays {
         if (this.disposed || myGen !== this.loadGen || !fast || fast.roads.length === 0 || gotFullOsm) return;
         gotFastRoads = true;
         fastRoadsRef = fast.roads;
+        // Lock chunk origin strictly to the projection origin used for fast.roads!
+        this.dataCenterLat = Number.isFinite(fast.centerLat) ? fast.centerLat : lat;
+        this.dataCenterLon = Number.isFinite(fast.centerLon) ? fast.centerLon : lon;
+        this.hasLoadedData = true;
+        this.recomputeChunkOffset();
         this.stageLabel = `Live roads (${fast.mirrorName})`;
         this.applyRoadsStage(fast.roads, region, [], playerX, playerZ);
-        this.buildTreesAndGrass(lat, lon, fast.roads, [], region);
+        this.buildTreesAndGrass(this.dataCenterLat, this.dataCenterLon, fast.roads, [], region);
         this.onDataUpdated();
       });
     }
@@ -943,10 +960,13 @@ export class LiveMapOverlays {
   }
 
   private clearGroup(g: THREE.Group): void {
+    const seenGeo = new Set<THREE.BufferGeometry>();
+    const seenMat = new Set<THREE.Material>();
+    const seenTex = new Set<THREE.Texture>();
     while (g.children.length > 0) {
       const child = g.children[0];
       g.remove(child);
-      disposeObjectTree(child);
+      disposeObjectTree(child, seenGeo, seenMat, seenTex);
     }
   }
 
@@ -1003,13 +1023,15 @@ export class LiveMapOverlays {
     playerX: number,
     playerZ: number,
   ): void {
-    this.dataCenterLat = lat;
-    this.dataCenterLon = lon;
+    // CRITICAL: Anchor chunk to the EXACT centerLat/centerLon that data's vertex coordinates were projected around!
+    // Otherwise cached chunks (~309m cells) shift all 3D roads & buildings far off the OSM map tile roads.
+    this.dataCenterLat = Number.isFinite(data.centerLat) ? data.centerLat : lat;
+    this.dataCenterLon = Number.isFinite(data.centerLon) ? data.centerLon : lon;
     this.hasLoadedData = true;
     this.activeData = data;
     this.activeRoads = data.roads;
     this.elevationSource = elevation.source;
-    this.zone = classifyCountryZone(lat, lon);
+    this.zone = classifyCountryZone(this.dataCenterLat, this.dataCenterLon);
     this.recomputeChunkOffset();
 
     this.clearGroup(this.terrainGroup);
@@ -1847,14 +1869,18 @@ export class LiveMapOverlays {
       })
       .sort((a, b) => a.distSq - b.distSq);
 
-    const cap = Math.min(260, ranked.length);
+    const cap = Math.min(180, ranked.length);
     let builtCount = 0;
-    let boardCount = 0;
     const isPitchedZone = region.residentialRoof !== 'flat';
 
-    // Shared unit geometry + InstancedMesh batches for compound walls & iron gates (2 draw calls instead of 720!)
+    // Shared unit geometries + InstancedMesh batches for compound walls, accent caps, gate pillars & iron gates
+    // (only 4 GPU draw calls total for ALL buildings, keeping iOS Safari silky smooth!)
     const unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+    const sharedBoardPlaneGeo = new THREE.PlaneGeometry(1, 1);
+    const nameBoardMatCache = new Map<string, THREE.MeshStandardMaterial>();
     const compoundWallMatrices: THREE.Matrix4[] = [];
+    const compoundWhiteWallMatrices: THREE.Matrix4[] = [];
+    const compoundGreenTrimMatrices: THREE.Matrix4[] = [];
     const compoundGateMatrices: THREE.Matrix4[] = [];
     const bDummy = new THREE.Object3D();
 
@@ -2056,13 +2082,16 @@ export class LiveMapOverlays {
           this.buildingsGroup.add(fascia);
         }
 
-        // Batched compound wall & entrance gate around nearby residential/civic plots (2 InstancedMesh draw calls!)
-        if (builtCount < 65 && !isFuel && rawW < 26 && rawD < 26) {
-          const pad = 1.1;
+        // Batched compound wall, gate pillars, entrance gate & archway around EVERY building (incl. mosques, churches, temples, schools, hospitals!)
+        if (!isFuel && rawW <= 68 && rawD <= 68) {
+          const isReligiousOrCivic = isMosque || isChurch || isTemple || isHospital || isSchool || isPolice;
+          const pad = isReligiousOrCivic ? 1.85 : 1.15;
           const hw = rawW * 0.5 + pad;
           const hd = rawD * 0.5 + pad;
-          const wallH = 1.25;
-          const wallThick = 0.22;
+          const wallH = isMosque ? 1.55 : isReligiousOrCivic ? 1.45 : 1.25;
+          const wallThick = 0.24;
+          const gateHalfW = isReligiousOrCivic ? Math.min(2.2, Math.max(1.55, hw * 0.28)) : Math.min(1.65, Math.max(1.15, hw * 0.3));
+          const pillarH = isMosque ? 2.85 : isReligiousOrCivic ? 2.35 : 1.9;
           const pushBox = (arr: THREE.Matrix4[], px: number, py: number, pz: number, sx: number, sy: number, sz: number) => {
             bDummy.position.set(px, py, pz);
             bDummy.rotation.set(0, 0, 0);
@@ -2070,28 +2099,97 @@ export class LiveMapOverlays {
             bDummy.updateMatrix();
             arr.push(bDummy.matrix.clone());
           };
-          pushBox(compoundWallMatrices, cx, wallH * 0.5, cz - hd, hw * 2, wallH, wallThick);
-          pushBox(compoundWallMatrices, cx - hw, wallH * 0.5, cz, wallThick, wallH, hd * 2);
-          pushBox(compoundWallMatrices, cx + hw, wallH * 0.5, cz, wallThick, wallH, hd * 2);
-          const segW = Math.max(0.6, hw - 1.65);
-          pushBox(compoundWallMatrices, cx - hw + segW * 0.5, wallH * 0.5, cz + hd, segW, wallH, wallThick);
-          pushBox(compoundWallMatrices, cx + hw - segW * 0.5, wallH * 0.5, cz + hd, segW, wallH, wallThick);
-          pushBox(compoundWallMatrices, cx - 1.65, 0.92, cz + hd, 0.42, 1.85, 0.42);
-          pushBox(compoundWallMatrices, cx + 1.65, 0.92, cz + hd, 0.42, 1.85, 0.42);
-          pushBox(compoundGateMatrices, cx, 0.65, cz + hd, 2.9, 1.15, 0.08);
+          const wallTarget = isMosque || isChurch ? compoundWhiteWallMatrices : compoundWallMatrices;
+
+          // Back, left, right walls
+          pushBox(wallTarget, cx, wallH * 0.5, cz - hd, hw * 2, wallH, wallThick);
+          pushBox(wallTarget, cx - hw, wallH * 0.5, cz, wallThick, wallH, hd * 2);
+          pushBox(wallTarget, cx + hw, wallH * 0.5, cz, wallThick, wallH, hd * 2);
+          // Front wall split cleanly for gate entrance
+          const segW = Math.max(0.55, hw - gateHalfW);
+          pushBox(wallTarget, cx - hw + segW * 0.5, wallH * 0.5, cz + hd, segW, wallH, wallThick);
+          pushBox(wallTarget, cx + hw - segW * 0.5, wallH * 0.5, cz + hd, segW, wallH, wallThick);
+          // Twin gate pillars + iron gate
+          pushBox(wallTarget, cx - gateHalfW, pillarH * 0.5, cz + hd, 0.46, pillarH, 0.46);
+          pushBox(wallTarget, cx + gateHalfW, pillarH * 0.5, cz + hd, 0.46, pillarH, 0.46);
+          pushBox(compoundGateMatrices, cx, Math.min(1.25, wallH * 0.88), cz + hd, Math.max(1.2, gateHalfW * 2 - 0.35), Math.min(1.25, wallH * 0.85), 0.1);
+
+          // Decorative emerald-green top coping & entrance arch beam for Mosques
+          if (isMosque) {
+            pushBox(compoundGreenTrimMatrices, cx, wallH + 0.08, cz - hd, hw * 2 + 0.1, 0.16, wallThick + 0.08);
+            pushBox(compoundGreenTrimMatrices, cx - hw, wallH + 0.08, cz, wallThick + 0.08, 0.16, hd * 2 + 0.1);
+            pushBox(compoundGreenTrimMatrices, cx + hw, wallH + 0.08, cz, wallThick + 0.08, 0.16, hd * 2 + 0.1);
+            pushBox(compoundGreenTrimMatrices, cx - hw + segW * 0.5, wallH + 0.08, cz + hd, segW + 0.06, 0.16, wallThick + 0.08);
+            pushBox(compoundGreenTrimMatrices, cx + hw - segW * 0.5, wallH + 0.08, cz + hd, segW + 0.06, 0.16, wallThick + 0.08);
+            // Arch beam & pillar caps over Mosque gate
+            pushBox(compoundGreenTrimMatrices, cx, pillarH + 0.14, cz + hd, gateHalfW * 2 + 0.72, 0.28, 0.52);
+            pushBox(compoundGreenTrimMatrices, cx - gateHalfW, pillarH + 0.34, cz + hd, 0.56, 0.18, 0.56);
+            pushBox(compoundGreenTrimMatrices, cx + gateHalfW, pillarH + 0.34, cz + hd, 0.56, 0.18, 0.56);
+          }
         }
 
-        // 4-SIDED BUILDING NAME BOARDS (FULL name wrapped across lines in original map language!)
-        const displayTitle = b.name || (isPolice ? 'POLICE STATION' : isRation ? 'RATION SHOP' : isHospital ? 'HOSPITAL' : isMosque ? 'MASJID' : isChurch ? 'CHURCH' : isTemple ? 'TEMPLE' : isSchool ? 'SCHOOL' : undefined);
-        if (displayTitle && boardCount < 45 && rawW >= 3.8 && rawD >= 3.8) {
-          const bgHex = isPolice ? '#1e3a8a' : isRation ? '#b91c1c' : isMosque ? '#065f46' : isHospital ? '#991b1b' : '#0f172a';
-          const borderHex = isRation ? '#facc15' : isPolice ? '#dc2626' : '#f8fafc';
-          const bTex = createNameBoardTex(displayTitle, bgHex, borderHex);
-          const bMat = new THREE.MeshStandardMaterial({ map: bTex, roughness: 0.45 });
-          const bY = Math.min(h - 0.7, isShop ? 4.0 : Math.max(2.9, h * 0.7));
-          const boardW = Math.min(Math.max(3.6, Math.min(rawW, rawD) * 0.78), 7.4);
-          const boardH = Math.min(2.15, Math.max(1.35, boardW * 0.3));
-          const panelGeo = new THREE.PlaneGeometry(boardW, boardH);
+        // 4-SIDED BUILDING NAME BOARDS on EVERY building (shared cached textures + single unit PlaneGeometry!)
+        const fallbackLabel = isPolice
+          ? 'POLICE STATION'
+          : isRation
+            ? 'RATION SHOP'
+            : isHospital
+              ? 'HOSPITAL'
+              : isMosque
+                ? 'MASJID'
+                : isChurch
+                  ? 'CHURCH'
+                  : isTemple
+                    ? 'TEMPLE'
+                    : isSchool
+                      ? 'SCHOOL'
+                      : isFuel
+                        ? 'PETROL PUMP'
+                        : isShop
+                          ? 'SHOP'
+                          : kind === 'office' || kind === 'apartments'
+                            ? 'BUILDING'
+                            : 'HOUSE';
+        const displayTitle = (b.name && b.name.trim()) ? b.name.trim() : fallbackLabel;
+        if (rawW >= 3.0 && rawD >= 3.0) {
+          const bgHex = isPolice
+            ? '#1e3a8a'
+            : isRation
+              ? '#b91c1c'
+              : isMosque
+                ? '#065f46'
+                : isChurch
+                  ? '#1e3a5f'
+                  : isTemple
+                    ? '#92400e'
+                    : isHospital
+                      ? '#991b1b'
+                      : isSchool
+                        ? '#1d4ed8'
+                        : isFuel
+                          ? '#b45309'
+                          : isShop
+                            ? '#0f172a'
+                            : '#1e293b';
+          const borderHex = isRation
+            ? '#facc15'
+            : isPolice
+              ? '#dc2626'
+              : isMosque
+                ? '#34d399'
+                : isTemple
+                  ? '#fcd34d'
+                  : '#f8fafc';
+          const matCacheKey = `${bgHex}|${borderHex}|${displayTitle}`;
+          let bMat = nameBoardMatCache.get(matCacheKey);
+          if (!bMat) {
+            const bTex = createNameBoardTex(displayTitle, bgHex, borderHex);
+            bMat = new THREE.MeshStandardMaterial({ map: bTex, roughness: 0.45 });
+            nameBoardMatCache.set(matCacheKey, bMat);
+          }
+          const bY = Math.min(h - 0.6, isShop ? 3.8 : Math.max(2.6, h * 0.68));
+          const boardW = Math.min(Math.max(3.2, Math.min(rawW, rawD) * 0.72), 7.2);
+          const boardH = Math.min(2.05, Math.max(1.15, boardW * 0.3));
 
           // Front (+Z), Back (-Z), Right (+X), Left (-X)
           const faces: [number, number, number][] = [
@@ -2101,12 +2199,12 @@ export class LiveMapOverlays {
             [cx - rawW * 0.5 - 0.18, cz, -Math.PI / 2],
           ];
           for (const [fx, fz, ry] of faces) {
-            const p = new THREE.Mesh(panelGeo, bMat);
+            const p = new THREE.Mesh(sharedBoardPlaneGeo, bMat);
             p.position.set(fx, bY, fz);
+            p.scale.set(boardW, boardH, 1);
             p.rotation.y = ry;
             this.buildingsGroup.add(p);
           }
-          boardCount++;
         }
 
         // Identified landmark roof features
@@ -2179,6 +2277,20 @@ export class LiveMapOverlays {
       wInst.instanceMatrix.needsUpdate = true;
       wInst.computeBoundingSphere();
       this.buildingsGroup.add(wInst);
+    }
+    if (compoundWhiteWallMatrices.length > 0) {
+      const wwInst = new THREE.InstancedMesh(unitBoxGeo, whiteMat, compoundWhiteWallMatrices.length);
+      for (let i = 0; i < compoundWhiteWallMatrices.length; i++) wwInst.setMatrixAt(i, compoundWhiteWallMatrices[i]);
+      wwInst.instanceMatrix.needsUpdate = true;
+      wwInst.computeBoundingSphere();
+      this.buildingsGroup.add(wwInst);
+    }
+    if (compoundGreenTrimMatrices.length > 0) {
+      const gtInst = new THREE.InstancedMesh(unitBoxGeo, mosqueGreenMat, compoundGreenTrimMatrices.length);
+      for (let i = 0; i < compoundGreenTrimMatrices.length; i++) gtInst.setMatrixAt(i, compoundGreenTrimMatrices[i]);
+      gtInst.instanceMatrix.needsUpdate = true;
+      gtInst.computeBoundingSphere();
+      this.buildingsGroup.add(gtInst);
     }
     if (compoundGateMatrices.length > 0) {
       const gInst = new THREE.InstancedMesh(unitBoxGeo, gateIronMat, compoundGateMatrices.length);

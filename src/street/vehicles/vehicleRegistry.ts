@@ -30,7 +30,9 @@ import {
   SUPERCAR_SPEC,
   TUK_TUK_SPEC,
 } from './regionalVehicles';
+import { createShipRig, SHIP_SPEC } from './ship';
 import { createSuvJeepRig, SUV_JEEP_SPEC } from './suvJeep';
+import { createTrainRig, TRAIN_SPEC } from './train';
 import { VehicleId, VehicleModelRig, VehicleSpec } from './vehicleTypes';
 
 export const VEHICLE_LIST: VehicleSpec[] = [
@@ -39,6 +41,8 @@ export const VEHICLE_LIST: VehicleSpec[] = [
   FIGHTER_JET_SPEC,
   SUPERSONIC_JET_SPEC,
   ROCKET_SPEC,
+  SHIP_SPEC,
+  TRAIN_SPEC,
   CAR_SPEC,
   SUV_JEEP_SPEC,
   MOTORBIKE_SPEC,
@@ -68,6 +72,8 @@ export const VEHICLE_SPECS: Record<VehicleId, VehicleSpec> = {
   'fighter-jet': FIGHTER_JET_SPEC,
   'supersonic-jet': SUPERSONIC_JET_SPEC,
   rocket: ROCKET_SPEC,
+  ship: SHIP_SPEC,
+  train: TRAIN_SPEC,
   autorickshaw: AUTORICKSHAW_SPEC,
   'ksrtc-bus': KSRTC_BUS_SPEC,
   'local-bus': LOCAL_BUS_SPEC,
@@ -95,23 +101,23 @@ export function isVehicleAvailableInZone(spec: VehicleSpec, zone: CountryVehicle
 }
 
 /**
- * Returns country-appropriate vehicles for the player's current coordinates.
- * Strictly enforces geographic locks (e.g. Auto-Rickshaw ONLY in India, Tuk-Tuk ONLY in Thailand),
- * while surfacing local iconic vehicles first and keeping Helicopter + universal classes available everywhere.
+ * Returns ALL playable vehicles sorted with local regional icons + air/water/rail featured prominently
+ * so every single vehicle (including Ship, Train, Auto, Jets, Rocket, Cars, Buses) is callable from the phone.
  */
 export function getVehiclesForLocation(lat: number, lon: number): {
   zone: CountryVehicleZone;
   vehicles: VehicleSpec[];
 } {
   const zone = classifyCountryZone(lat, lon);
-  const allowed = VEHICLE_LIST.filter((v) => isVehicleAvailableInZone(v, zone));
+  const allowed = [...VEHICLE_LIST];
 
   allowed.sort((a, b) => {
+    const aSpecial = a.category === 'air' || a.category === 'water' || a.category === 'rail' ? 0 : 1;
+    const bSpecial = b.category === 'air' || b.category === 'water' || b.category === 'rail' ? 0 : 1;
+    if (aSpecial !== bSpecial) return aSpecial - bSpecial;
     const aLocal = a.regions?.includes(zone) ? 0 : !a.regions ? 1 : 2;
     const bLocal = b.regions?.includes(zone) ? 0 : !b.regions ? 1 : 2;
     if (aLocal !== bLocal) return aLocal - bLocal;
-    if (a.category === 'air' && b.category !== 'air') return -1;
-    if (b.category === 'air' && a.category !== 'air') return 1;
     return 0;
   });
 
@@ -162,6 +168,10 @@ export function createVehicleRig(id: VehicleId): VehicleModelRig {
       return createTankerRig();
     case 'tractor':
       return createTractorRig();
+    case 'ship':
+      return createShipRig();
+    case 'train':
+      return createTrainRig();
     case 'jcb':
       return createJcbRig();
     case 'car':

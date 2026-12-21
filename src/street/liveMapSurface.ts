@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { OsmLayerConfig } from '../globe/osmLayers';
+import { drawWorldMapRegionCrop } from '../globe/worldMapTexture';
 import { localMetersToLatLon } from './elevationProvider';
 import {
   computeCoveringTiles,
@@ -38,7 +39,7 @@ interface RingSpec {
   label: string;
 }
 
-const MAX_SURFACE_TILES = 160;
+const MAX_SURFACE_TILES = 96;
 
 /**
  * Continuous, multi-resolution live OSM tile map plane in local floating-origin meters.
@@ -69,6 +70,10 @@ export class LiveMapSurface {
   };
 
   private baseMesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshStandardMaterial>;
+  private baseCanvas: HTMLCanvasElement;
+  private baseTex: THREE.CanvasTexture;
+  private lastBaseLat = NaN;
+  private lastBaseLon = NaN;
   private readonly sharedUnitPlane: THREE.PlaneGeometry;
 
   constructor(
@@ -86,11 +91,23 @@ export class LiveMapSurface {
     this.sharedUnitPlane = new THREE.PlaneGeometry(1, 1, 1, 1);
     this.sharedUnitPlane.rotateX(-Math.PI / 2);
 
-    // Wide seamless horizon backing plane matching layer ocean/cartography base so there are never void holes
-    const baseGeom = new THREE.PlaneGeometry(42000, 42000, 1, 1);
+    // Wide seamless world-map-backed horizon backing plane (NEVER solid blue or yellow!)
+    this.baseCanvas = document.createElement('canvas');
+    this.baseCanvas.width = 512;
+    this.baseCanvas.height = 512;
+    drawWorldMapRegionCrop(this.baseCanvas, this.anchorLat, this.anchorLon, 1.8);
+    this.baseTex = new THREE.CanvasTexture(this.baseCanvas);
+    this.baseTex.colorSpace = THREE.SRGBColorSpace;
+    this.baseTex.wrapS = THREE.ClampToEdgeWrapping;
+    this.baseTex.wrapT = THREE.ClampToEdgeWrapping;
+    this.lastBaseLat = this.anchorLat;
+    this.lastBaseLon = this.anchorLon;
+
+    const baseGeom = new THREE.PlaneGeometry(64000, 64000, 1, 1);
     baseGeom.rotateX(-Math.PI / 2);
     const baseMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(initialLayer.oceanFallbackColor || '#aad3df'),
+      map: this.baseTex,
+      color: 0xffffff,
       roughness: 0.96,
       metalness: 0.02,
       depthWrite: true,
@@ -102,10 +119,23 @@ export class LiveMapSurface {
     this.group.add(this.baseMesh);
   }
 
+  private refreshBaseMapUnderlay(lat: number, lon: number, force = false): void {
+    if (!force && !Number.isNaN(this.lastBaseLat)) {
+      if (Math.abs(lat - this.lastBaseLat) < 0.08 && Math.abs(lon - this.lastBaseLon) < 0.08) {
+        return;
+      }
+    }
+    this.lastBaseLat = lat;
+    this.lastBaseLon = lon;
+    drawWorldMapRegionCrop(this.baseCanvas, lat, lon, 1.8);
+    this.baseTex.needsUpdate = true;
+  }
+
   public setAnchor(lat: number, lon: number, placeName?: string): void {
     this.anchorLat = lat;
     this.anchorLon = lon;
     if (placeName) this.placeName = placeName;
+    this.refreshBaseMapUnderlay(lat, lon, true);
     this.repositionAllMeshes();
   }
 
@@ -123,7 +153,7 @@ export class LiveMapSurface {
     if (this.layer.id === next.id) return;
     this.layer = next;
     this.layerGen += 1;
-    this.baseMesh.material.color.set(next.oceanFallbackColor || '#aad3df');
+    this.refreshBaseMapUnderlay(this.anchorLat, this.anchorLon, true);
     this.clearTiles();
     this.onUpdate();
   }
@@ -187,6 +217,14 @@ export class LiveMapSurface {
         renderOrder: 1,
         polygonOffsetFactor: -1,
         label: 'Region',
+      },
+      {
+        z: Math.min(10, maxZ),
+        halfExtentM: 26000,
+        y: -0.22,
+        renderOrder: 0,
+        polygonOffsetFactor: 0,
+        label: 'World',
       },
     );
 
@@ -363,6 +401,7 @@ export class LiveMapSurface {
     if (this.disposed) return this.lastProgress;
     this.frameCounter += 1;
     this.baseMesh.position.set(focusX, -0.35, focusZ);
+    this.refreshBaseMapUnderlay(focusLat, focusLon, false);
 
     const rings = this.getRingsForDist(camDistMeters);
     const gen = this.layerGen;
@@ -389,8 +428,8 @@ export class LiveMapSurface {
         const db = Math.hypot((bb.x0 + bb.x1) * 0.5 - biasX, (bb.z0 + bb.z1) * 0.5 - biasZ);
         return da - db;
       });
-      // Balanced ring caps keep browser HTTP slots focused on visible tiles under the player
-      const maxPerRing = ring.z <= 13 ? 9 : ring.z <= 16 ? 12 : 9;
+      // Balanced ring caps keep browser HTTP slots & mobile GPU RAM safe while prioritizing roads under player
+      const maxPerRing = ring.z <= 13 ? 6 : ring.z <= 16 ? 9 : 6;
       const slice = coords.length > maxPerRing ? coords.slice(0, maxPerRing) : coords;
       for (const c of slice) {
         const entry = this.ensureTile(ring, c.x, c.y, gen);
@@ -482,5 +521,6 @@ export class LiveMapSurface {
     this.sharedUnitPlane.dispose();
     this.baseMesh.geometry.dispose();
     this.baseMesh.material.dispose();
+    this.baseTex.dispose();
   }
 }

@@ -12,12 +12,12 @@ export const AIRPLANE_SPEC: VehicleSpec = {
   shortName: 'Plane',
   tagline: 'Twin-jet fixed-wing airliner with retractable gear & banked cruise',
   badgeColor: '#0284c7',
-  maxForwardSpeed: 74.0, // ~266 km/h top airspeed
-  maxReverseSpeed: 7.5,
-  accelRate: 17.5,
-  reverseRate: 6.0,
-  brakeDecel: 18.0,
-  coastDrag: 0.34,
+  maxForwardSpeed: 256.0, // ~922 km/h realistic commercial jet cruise!
+  maxReverseSpeed: 8.5,
+  accelRate: 44.0,
+  reverseRate: 8.0,
+  brakeDecel: 34.0,
+  coastDrag: 0.22,
   maxSteerAngle: 0.56,
   turnRateScale: 1.05,
   wheelRadius: 0.32,
@@ -270,11 +270,12 @@ export function createAirplaneRig(): VehicleModelRig {
   );
   const cockpitGlassMat = track(
     new THREE.MeshPhysicalMaterial({
-      color: 0x081a30,
-      roughness: 0.05,
-      metalness: 0.86,
+      color: 0x050912,
+      roughness: 0.03,
+      metalness: 0.94,
       clearcoat: 1.0,
-      clearcoatRoughness: 0.03,
+      clearcoatRoughness: 0.02,
+      envMapIntensity: 1.5,
     }),
   );
   const tireMat = track(new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.92 }));
@@ -418,16 +419,16 @@ export function createAirplaneRig(): VehicleModelRig {
   apuNozzle.position.set(0, 2.02, 7.06);
   group.add(apuNozzle);
 
-  // 2. Sculpted 6-pane wrap-around 3D cockpit windshield band seated flush outside the nose brow
+  // 2. Sculpted 6-pane flush dark-tinted cockpit windshield seated cleanly along nose brow
   const cockpitPanes = [
-    { x: -0.21, y: 2.52, z: -5.42, ry: 0.22, rx: -0.52, w: 0.37, h: 0.32 },
-    { x: 0.21, y: 2.52, z: -5.42, ry: -0.22, rx: -0.52, w: 0.37, h: 0.32 },
-    { x: -0.56, y: 2.49, z: -5.16, ry: 0.78, rx: -0.34, w: 0.37, h: 0.30 },
-    { x: 0.56, y: 2.49, z: -5.16, ry: -0.78, rx: -0.34, w: 0.37, h: 0.30 },
-    { x: -0.82, y: 2.44, z: -4.80, ry: 1.24, rx: -0.14, w: 0.36, h: 0.27 },
-    { x: 0.82, y: 2.44, z: -4.80, ry: -1.24, rx: -0.14, w: 0.36, h: 0.27 },
+    { x: -0.20, y: 2.48, z: -5.54, ry: 0.24, rx: -0.58, w: 0.36, h: 0.28 },
+    { x: 0.20, y: 2.48, z: -5.54, ry: -0.24, rx: -0.58, w: 0.36, h: 0.28 },
+    { x: -0.54, y: 2.45, z: -5.26, ry: 0.78, rx: -0.36, w: 0.35, h: 0.26 },
+    { x: 0.54, y: 2.45, z: -5.26, ry: -0.78, rx: -0.36, w: 0.35, h: 0.26 },
+    { x: -0.79, y: 2.41, z: -4.90, ry: 1.24, rx: -0.16, w: 0.34, h: 0.24 },
+    { x: 0.79, y: 2.41, z: -4.90, ry: -1.24, rx: -0.16, w: 0.34, h: 0.24 },
   ];
-  const paneGeom = track(new THREE.BoxGeometry(1, 1, 0.08));
+  const paneGeom = track(new THREE.BoxGeometry(1, 1, 0.055));
 
   for (const p of cockpitPanes) {
     const pane = new THREE.Mesh(paneGeom, cockpitGlassMat);
@@ -438,6 +439,10 @@ export function createAirplaneRig(): VehicleModelRig {
     pane.rotation.x = p.rx;
     group.add(pane);
   }
+  const centerMullion = new THREE.Mesh(track(new THREE.BoxGeometry(0.036, 0.29, 0.07)), whiteBodyMat);
+  centerMullion.position.set(0, 2.48, -5.59);
+  centerMullion.rotation.x = -0.58;
+  group.add(centerMullion);
 
   // Dorsal VHF/SATCOM antennas
   const satcom = new THREE.Mesh(

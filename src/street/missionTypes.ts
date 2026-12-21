@@ -2,6 +2,14 @@ import type { StreetRoad } from './osmStreetData';
 
 export type BusServiceType = 'ordinary' | 'limited' | 'private';
 
+export type WeatherMode = 'clear' | 'cloudy' | 'rain' | 'fog' | 'storm';
+export type TimeOfDayMode = 'day' | 'sunset' | 'night';
+
+export interface EnvironmentSettings {
+  weather: WeatherMode;
+  timeOfDay: TimeOfDayMode;
+}
+
 export type PhoneSmsKind = 'camera' | 'signal' | 'bus' | 'taxi' | 'dispatch' | 'info';
 
 export interface PhoneSmsMessage {

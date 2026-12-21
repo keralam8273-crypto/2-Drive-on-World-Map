@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   Cloud,
+  CloudFog,
   CloudRain,
   Compass,
   Construction,
@@ -27,6 +28,7 @@ import {
   MapPin,
   MessageSquare,
   Minus,
+  Moon,
   Navigation,
   Palette,
   PhoneCall,
@@ -41,6 +43,7 @@ import {
   Sliders,
   Smartphone,
   Sun,
+  Sunrise,
   Trash2,
   Users,
   Volume2,
@@ -49,6 +52,7 @@ import {
   WifiOff,
   Wind,
   X,
+  Zap,
 } from 'lucide-react';
 import type { BackgroundDownloadJob } from '../App';
 import { LANDMARK_PRESETS, OSM_LAYERS, OsmLayerConfig, resolveTileUrl } from '../globe/osmLayers';
@@ -76,7 +80,14 @@ import {
   SubdivisionSearchResult,
 } from '../street/regionHierarchy';
 import { COUNTRY_ZONE_LABELS } from '../street/regionProfile';
-import type { GeoNavDestination, PhoneSmsKind, PhoneSmsMessage } from '../street/missionTypes';
+import type {
+  EnvironmentSettings,
+  GeoNavDestination,
+  PhoneSmsKind,
+  PhoneSmsMessage,
+  TimeOfDayMode,
+  WeatherMode,
+} from '../street/missionTypes';
 import { GraphicsQuality } from '../street/streetWorldBuilder';
 import { VehicleDispatchSnapshot } from '../street/vehicleDispatch';
 import {
@@ -107,6 +118,7 @@ export type PhoneAppId =
   | 'whereami'
   | 'gps'
   | 'downloads'
+  | 'weather'
   | 'mapstyle'
   | 'settings'
   | 'about';
@@ -122,6 +134,8 @@ interface InGamePhoneProps {
   onToggleAtmosphere: () => void;
   solarLighting: boolean;
   onToggleSolarLighting: () => void;
+  environment: EnvironmentSettings;
+  onChangeEnvironment: (next: EnvironmentSettings) => void;
   autoSpin: boolean;
   onToggleAutoSpin: () => void;
   driveMode: boolean;
@@ -224,6 +238,10 @@ function getVehicleEmoji(id: VehicleId): string {
       return '⚡';
     case 'rocket':
       return '🚀';
+    case 'ship':
+      return '🚢';
+    case 'train':
+      return '🚂';
     case 'car':
       return '🚗';
     case 'suv-jeep':
@@ -718,6 +736,8 @@ export default function InGamePhone({
   onToggleAtmosphere,
   solarLighting,
   onToggleSolarLighting,
+  environment,
+  onChangeEnvironment,
   autoSpin,
   onToggleAutoSpin,
   driveMode,
@@ -1396,6 +1416,12 @@ export default function InGamePhone({
       icon: <Download className="h-5 w-5 text-white" aria-hidden="true" />,
     },
     {
+      id: 'weather',
+      label: 'Weather',
+      color: 'from-sky-400 to-indigo-600',
+      icon: <CloudRain className="h-5 w-5 text-white" aria-hidden="true" />,
+    },
+    {
       id: 'mapstyle',
       label: 'Map & Sky',
       color: 'from-rose-500 to-pink-600',
@@ -1428,6 +1454,7 @@ export default function InGamePhone({
     whereami: 'Where Am I',
     gps: 'GPS Places',
     downloads: 'Region Downloads',
+    weather: 'Weather & Time',
     mapstyle: 'Map & Sky',
     settings: 'Settings & Logs',
     about: 'Map Attribution',
@@ -1604,13 +1631,24 @@ export default function InGamePhone({
                     </div>
                     <div className="text-xs font-medium text-sky-200 mt-1">{dateText}</div>
                   </div>
-                  <div className="text-right">
+                  <button
+                    type="button"
+                    onClick={() => setActiveApp('weather')}
+                    className="text-right rounded-2xl px-2.5 py-1.5 -mr-1.5 hover:bg-white/10 transition-colors"
+                    title="Adjust weather & time of day"
+                  >
                     {liveWeather && weatherStatus === 'ready' ? (
                       <div className="flex flex-col items-end">
                         <div className="flex items-center gap-1.5 text-white">
-                          {liveWeather.kind === 'rain' ? (
+                          {environment.weather === 'storm' ? (
+                            <Zap className="h-5 w-5 text-amber-300" aria-hidden="true" />
+                          ) : environment.weather === 'rain' || liveWeather.kind === 'rain' ? (
                             <CloudRain className="h-5 w-5 text-sky-300" aria-hidden="true" />
-                          ) : liveWeather.kind === 'cloud' ? (
+                          ) : environment.weather === 'fog' ? (
+                            <CloudFog className="h-5 w-5 text-slate-300" aria-hidden="true" />
+                          ) : environment.timeOfDay === 'night' ? (
+                            <Moon className="h-5 w-5 text-indigo-200" aria-hidden="true" />
+                          ) : environment.weather === 'cloudy' || liveWeather.kind === 'cloud' ? (
                             <Cloud className="h-5 w-5 text-slate-200" aria-hidden="true" />
                           ) : (
                             <Sun className="h-5 w-5 text-amber-300" aria-hidden="true" />
@@ -1619,18 +1657,32 @@ export default function InGamePhone({
                             {liveWeather.tempC}°C
                           </span>
                         </div>
-                        <div className="text-[10px] text-slate-300 mt-1">{liveWeather.label}</div>
+                        <div className="text-[10px] text-sky-200 mt-1 capitalize">
+                          {environment.weather} · {environment.timeOfDay}
+                        </div>
                         <div className="text-[10px] text-slate-400 flex items-center gap-1">
                           <Wind className="h-2.5 w-2.5" aria-hidden="true" />
                           <span>{liveWeather.windKmh} km/h</span>
                         </div>
                       </div>
                     ) : (
-                      <div className="text-[10px] text-slate-400 mt-1">
-                        {weatherStatus === 'loading' ? 'Weather...' : 'Offline'}
+                      <div className="flex flex-col items-end">
+                        <div className="flex items-center gap-1 text-sky-200 text-xs font-semibold capitalize">
+                          {environment.timeOfDay === 'night' ? (
+                            <Moon className="h-4 w-4 text-indigo-200" aria-hidden="true" />
+                          ) : environment.weather === 'rain' || environment.weather === 'storm' ? (
+                            <CloudRain className="h-4 w-4 text-sky-300" aria-hidden="true" />
+                          ) : (
+                            <Sun className="h-4 w-4 text-amber-300" aria-hidden="true" />
+                          )}
+                          <span>{environment.weather}</span>
+                        </div>
+                        <div className="text-[10px] text-slate-400 mt-0.5 capitalize">
+                          {environment.timeOfDay} · Tap to edit
+                        </div>
                       </div>
                     )}
-                  </div>
+                  </button>
                 </div>
 
                 <div className="h-px bg-white/10" />
@@ -1758,6 +1810,89 @@ export default function InGamePhone({
             </div>
           )}
 
+          {/* WEATHER & TIME OF DAY APP */}
+          {activeApp === 'weather' && (
+            <div className="space-y-3">
+              <div className="rounded-2xl border border-sky-400/35 bg-gradient-to-br from-[#102646] to-[#0b1325] p-3.5 space-y-2.5">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-sky-300">
+                  Weather Condition
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: 'clear', label: 'Clear', icon: <Sun className="h-4 w-4 text-amber-300" aria-hidden="true" /> },
+                      { id: 'cloudy', label: 'Cloudy', icon: <Cloud className="h-4 w-4 text-slate-200" aria-hidden="true" /> },
+                      { id: 'rain', label: 'Rain', icon: <CloudRain className="h-4 w-4 text-sky-300" aria-hidden="true" /> },
+                      { id: 'fog', label: 'Fog', icon: <CloudFog className="h-4 w-4 text-slate-300" aria-hidden="true" /> },
+                      { id: 'storm', label: 'Storm', icon: <Zap className="h-4 w-4 text-yellow-300" aria-hidden="true" /> },
+                    ] as { id: WeatherMode; label: string; icon: ReactNode }[]
+                  ).map((opt) => {
+                    const active = environment.weather === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onChangeEnvironment({ ...environment, weather: opt.id })}
+                        className={`h-16 rounded-2xl border flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors ${
+                          active
+                            ? 'border-sky-300 bg-sky-500/28 text-white shadow-md'
+                            : 'border-white/10 bg-[#0d1527] text-slate-300 hover:bg-[#13203b]'
+                        }`}
+                      >
+                        {opt.icon}
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-indigo-400/35 bg-gradient-to-br from-[#1b1c3e] to-[#0b1325] p-3.5 space-y-2.5">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-indigo-300">
+                  Time of Day
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: 'day', label: 'Day', icon: <Sun className="h-4 w-4 text-amber-300" aria-hidden="true" /> },
+                      { id: 'sunset', label: 'Sunset', icon: <Sunrise className="h-4 w-4 text-orange-300" aria-hidden="true" /> },
+                      { id: 'night', label: 'Night', icon: <Moon className="h-4 w-4 text-indigo-200" aria-hidden="true" /> },
+                    ] as { id: TimeOfDayMode; label: string; icon: ReactNode }[]
+                  ).map((opt) => {
+                    const active = environment.timeOfDay === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onChangeEnvironment({ ...environment, timeOfDay: opt.id })}
+                        className={`h-16 rounded-2xl border flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors ${
+                          active
+                            ? 'border-indigo-300 bg-indigo-500/30 text-white shadow-md'
+                            : 'border-white/10 bg-[#0d1527] text-slate-300 hover:bg-[#13203b]'
+                        }`}
+                      >
+                        {opt.icon}
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setActiveApp('vehicles')}
+                className="w-full h-12 rounded-2xl border border-emerald-400/45 bg-emerald-500/15 hover:bg-emerald-500/25 px-3.5 flex items-center justify-between text-xs font-semibold text-emerald-200 transition-colors"
+              >
+                <span className="flex items-center gap-2">
+                  <Palette className="h-4 w-4 text-emerald-300" aria-hidden="true" />
+                  <span>Change Vehicle Color</span>
+                </span>
+                <span className="text-[10px] text-emerald-300">Open &rarr;</span>
+              </button>
+            </div>
+          )}
+
           {/* DEDICATED CRANE APP */}
           {activeApp === 'crane' && (
             <div className="space-y-3">
@@ -1807,7 +1942,7 @@ export default function InGamePhone({
                 <div className="text-xs text-slate-300">{locationLine}</div>
               </div>
               <div className="grid grid-cols-2 gap-2">
-                {regionalFleet.vehicles.slice(0, 6).map((spec, idx) => {
+                {regionalFleet.vehicles.map((spec, idx) => {
                   const vid = spec.id;
                   const dial = buildRandomPhone(regionalFleet.zone, idx + 1 + Math.round(Math.abs(currentLat + currentLon)));
                   return (

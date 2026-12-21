@@ -450,8 +450,14 @@ export class OsmTileManager {
           }
         }, 350);
       } else {
-        const fallbackTex = this.createFallbackTileTexture(entry.z, entry.x, entry.y);
-        this.attachTextureToEntry(entry, fallbackTex);
+        // Keep entry marked as loaded/errored without hiding the world map globe core underneath!
+        const ancestor = entry.z > BASE_ZOOM ? this.getBestAncestorTile(entry.z - 1, entry.x >> 1, entry.y >> 1) : null;
+        if (ancestor) {
+          const fallbackTex = this.createFallbackTileTexture(entry.z, entry.x, entry.y);
+          this.attachTextureToEntry(entry, fallbackTex);
+        } else {
+          entry.status = 'error';
+        }
         this.onTileUpdate();
       }
       this.pumpQueue();
@@ -618,12 +624,8 @@ export class OsmTileManager {
         128,
       );
     } else {
-      // Earth-neutral dark green/slate cartographic grid (never solid ocean blue over land)
-      ctx.fillStyle = '#243328';
-      ctx.fillRect(0, 0, 128, 128);
-      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(0.5, 0.5, 127, 127);
+      // Leave fully transparent so the always-visible world map globe core shows through cleanly!
+      ctx.clearRect(0, 0, 128, 128);
     }
 
     const tex = new THREE.CanvasTexture(canvas);

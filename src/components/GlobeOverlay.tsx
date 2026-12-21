@@ -37,6 +37,7 @@ import {
   ActiveMissionSnapshot,
   BUS_VEHICLE_IDS,
   BusServiceType,
+  EnvironmentSettings,
   FIXED_WING_IDS,
   GeoNavDestination,
   PhoneSmsKind,
@@ -69,6 +70,8 @@ interface GlobeOverlayProps {
   onToggleAtmosphere: () => void;
   solarLighting: boolean;
   onToggleSolarLighting: () => void;
+  environment: EnvironmentSettings;
+  onChangeEnvironment: (next: EnvironmentSettings) => void;
   autoSpin: boolean;
   onToggleAutoSpin: () => void;
   forceOffline: boolean;
@@ -374,6 +377,8 @@ export default function GlobeOverlay({
   onToggleAtmosphere,
   solarLighting,
   onToggleSolarLighting,
+  environment,
+  onChangeEnvironment,
   autoSpin,
   onToggleAutoSpin,
   forceOffline,
@@ -1103,8 +1108,57 @@ export default function GlobeOverlay({
     </div>
   );
 
+  const speedFxIntensity =
+    driveMode && telemetry.carSpeedKmh > 110
+      ? Math.min(1, (telemetry.carSpeedKmh - 110) / 1400)
+      : 0;
+  const rainFxActive =
+    driveMode &&
+    telemetry.altitudeAboveGroundM < 8500 &&
+    (environment.weather === 'rain' || environment.weather === 'storm');
+
   return (
     <div className="pointer-events-none fixed inset-0 z-10 overflow-hidden">
+      {/* Subtle rain / storm atmospheric overlay */}
+      {rainFxActive && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-[4]"
+          style={{
+            background:
+              environment.weather === 'storm'
+                ? 'radial-gradient(circle at 50% 45%, rgba(20,32,54,0.06) 35%, rgba(8,15,28,0.42) 100%)'
+                : 'radial-gradient(circle at 50% 45%, rgba(160,200,235,0.02) 40%, rgba(18,38,62,0.22) 100%)',
+          }}
+        />
+      )}
+
+      {/* High-speed radial speed-lines & edge vignette (scales up smoothly on jets / supersonic / rocket!) */}
+      {speedFxIntensity > 0.02 && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-[5]"
+          style={{
+            opacity: Math.min(0.82, speedFxIntensity * 0.85),
+            background:
+              'repeating-conic-gradient(from 0deg at 50% 50%, rgba(255,255,255,0.0) 0deg 8deg, rgba(210,238,255,0.28) 8.4deg 9.1deg, rgba(255,255,255,0.0) 9.6deg 18deg)',
+            maskImage: 'radial-gradient(circle at 50% 50%, transparent 42%, black 92%)',
+            WebkitMaskImage: 'radial-gradient(circle at 50% 50%, transparent 42%, black 92%)',
+          }}
+        />
+      )}
+      {speedFxIntensity > 0.05 && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-[5]"
+          style={{
+            opacity: Math.min(0.6, speedFxIntensity * 0.65),
+            background:
+              'radial-gradient(circle at 50% 50%, transparent 52%, rgba(4,10,24,0.72) 100%)',
+          }}
+        />
+      )}
+
       {/* Ultra-Minimal Top Bar */}
       <div className="relative flex items-start justify-between w-full min-w-0 gap-2 safe-hud-insets">
         {isCleanDriveHud ? (
@@ -1677,6 +1731,8 @@ export default function GlobeOverlay({
           onToggleAtmosphere={onToggleAtmosphere}
           solarLighting={solarLighting}
           onToggleSolarLighting={onToggleSolarLighting}
+          environment={environment}
+          onChangeEnvironment={onChangeEnvironment}
           autoSpin={autoSpin}
           onToggleAutoSpin={onToggleAutoSpin}
           driveMode={driveMode}

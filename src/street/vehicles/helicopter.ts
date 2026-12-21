@@ -13,12 +13,12 @@ export const HELICOPTER_SPEC: VehicleSpec = {
   shortName: 'Heli',
   tagline: 'Twin-turbine vertical takeoff, shrouded tail rotor & aerial cruise',
   badgeColor: '#0ea5e9',
-  maxForwardSpeed: 38.0, // ~137 km/h airspeed
-  maxReverseSpeed: 12.0,
-  accelRate: 14.5,
-  reverseRate: 10.5,
-  brakeDecel: 16.0,
-  coastDrag: 1.45,
+  maxForwardSpeed: 74.0, // ~266 km/h realistic H145 cruise!
+  maxReverseSpeed: 22.0,
+  accelRate: 24.0,
+  reverseRate: 16.0,
+  brakeDecel: 26.0,
+  coastDrag: 1.25,
   maxSteerAngle: 0.55,
   turnRateScale: 1.9,
   wheelRadius: 0.35,
