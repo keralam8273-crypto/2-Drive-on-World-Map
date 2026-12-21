@@ -414,9 +414,10 @@ export default function GlobeCanvas({
     scene.background = _spaceColor.clone();
 
     const mapFog = new THREE.Fog(0xd9ecfb, 520, 3800);
-    const updateMapFogForDist = (distMeters: number) => {
-      mapFog.near = Math.max(420, distMeters * 1.1 + 260);
-      mapFog.far = Math.max(1950, Math.min(8200, distMeters * 3.8 + 1650));
+    const updateMapFogForDist = (distMeters: number, altMeters = 0) => {
+      const altBoost = Math.max(0, altMeters);
+      mapFog.near = Math.max(420, distMeters * 1.1 + 260 + altBoost * 1.45);
+      mapFog.far = Math.max(1950, Math.min(16000, distMeters * 3.8 + 1650 + altBoost * 5.2));
     };
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
@@ -697,6 +698,8 @@ export default function GlobeCanvas({
       targetDir: new THREE.Vector3(),
       targetDist: GLOBE_RADIUS * 2.65,
       pendingStreetAltMeters: null as number | null,
+      pendingStreetLat: null as number | null,
+      pendingStreetLon: null as number | null,
       pendingStreetTilt: false,
       pendingAutoDrive: false,
     };
@@ -1972,7 +1975,7 @@ export default function GlobeCanvas({
           recenterFloatingOriginIfNeeded(focusX, focusZ);
 
           const curStreetDist = camera.position.distanceTo(controls.target);
-          updateMapFogForDist(curStreetDist);
+          updateMapFogForDist(curStreetDist, testCar.state.altitudeAboveGround);
 
           // Seamlessly exit back up to full 3D globe whenever user zooms out past STREET_EXIT_METERS (even in driveMode!)
           if (curStreetDist > STREET_EXIT_METERS) {
@@ -2052,19 +2055,24 @@ export default function GlobeCanvas({
           camera.position.copy(_currentDir).multiplyScalar(nextDist);
           camera.lookAt(0, 0, 0);
 
-          const angleTol = Math.min(0.001, Math.max(0.00004, (targetAlt / GLOBE_RADIUS) * 0.04));
-          if (angle < angleTol && Math.abs(nextLogAlt - Math.log(targetAlt)) < 0.025) {
+          const angleTol = Math.min(0.002, Math.max(0.00012, (targetAlt / GLOBE_RADIUS) * 0.08));
+          if (angle < angleTol && Math.abs(nextLogAlt - Math.log(targetAlt)) < 0.06) {
             camera.position.copy(flyState.targetDir).multiplyScalar(flyState.targetDist);
             camera.lookAt(0, 0, 0);
             flyState.active = false;
             zoomState.targetDist = flyState.targetDist;
 
             if (flyState.pendingStreetAltMeters !== null) {
-              const targetGeo = vector3ToLatLon(flyState.targetDir);
+              const targetGeo =
+                flyState.pendingStreetLat !== null && flyState.pendingStreetLon !== null
+                  ? { lat: flyState.pendingStreetLat, lon: flyState.pendingStreetLon }
+                  : vector3ToLatLon(flyState.targetDir);
               const altM = flyState.pendingStreetAltMeters;
               const tilted = flyState.pendingStreetTilt;
               const autoDrive = flyState.pendingAutoDrive;
               flyState.pendingStreetAltMeters = null;
+              flyState.pendingStreetLat = null;
+              flyState.pendingStreetLon = null;
               flyState.pendingAutoDrive = false;
               enterStreetMode(targetGeo.lat, targetGeo.lon, altM, tilted, autoDrive);
             }
@@ -2157,6 +2165,8 @@ export default function GlobeCanvas({
       userOrbiting = true;
       flyState.active = false;
       flyState.pendingStreetAltMeters = null;
+      flyState.pendingStreetLat = null;
+      flyState.pendingStreetLon = null;
       flyState.pendingAutoDrive = false;
       requestRender();
     };
@@ -2430,6 +2440,13 @@ export default function GlobeCanvas({
         }
 
         if (viewMode !== 'street') {
+          if (flyState.active && flyState.pendingStreetAltMeters !== null) {
+            // Already flying down to a requested GPS/search location — arm driving on arrival
+            // instead of accidentally spawning over the previous orbital camera coordinate.
+            flyState.pendingAutoDrive = true;
+            requestRender();
+            return;
+          }
           // Smoothly descend directly to the current map coordinate on the globe & drive there!
           const geo = vector3ToLatLon(camera.position);
           enterStreetMode(geo.lat, geo.lon, 32, false, true);
@@ -2437,7 +2454,11 @@ export default function GlobeCanvas({
         }
 
         vehicleAudio.setDriveActive(true);
-        if (!carPlacedInStreet) {
+        const targetDistFromCar = Math.hypot(
+          controls.target.x - testCar.state.x,
+          controls.target.z - testCar.state.z,
+        );
+        if (!carPlacedInStreet || (!testCar.group.visible && targetDistFromCar > 40)) {
           testCar.placeAt(controls.target.x, controls.target.z, testCar.state.heading || 0, 0.2);
           carPlacedInStreet = true;
         }
@@ -2613,6 +2634,8 @@ export default function GlobeCanvas({
           latLonToVector3(target.lat, target.lon, 1, flyState.targetDir).normalize();
           flyState.targetDist = GLOBE_RADIUS + MIN_ORBITAL_ALTITUDE * 1.15;
           flyState.pendingStreetAltMeters = targetMeters;
+          flyState.pendingStreetLat = target.lat;
+          flyState.pendingStreetLon = target.lon;
           flyState.pendingStreetTilt = false;
           flyState.pendingAutoDrive = Boolean(target.autoDrive);
           flyState.active = true;
@@ -2626,6 +2649,8 @@ export default function GlobeCanvas({
         latLonToVector3(target.lat, target.lon, 1, _targetDir).normalize();
         flyState.targetDir.copy(_targetDir);
         flyState.pendingStreetAltMeters = null;
+        flyState.pendingStreetLat = null;
+        flyState.pendingStreetLon = null;
         flyState.pendingAutoDrive = false;
         flyState.targetDist =
           GLOBE_RADIUS +
@@ -2636,6 +2661,8 @@ export default function GlobeCanvas({
       nudgeZoom: (factor: number) => {
         flyState.active = false;
         flyState.pendingStreetAltMeters = null;
+        flyState.pendingStreetLat = null;
+        flyState.pendingStreetLon = null;
         flyState.pendingAutoDrive = false;
 
         if (viewMode === 'street') {
@@ -2668,6 +2695,8 @@ export default function GlobeCanvas({
       },
       resetView: () => {
         flyState.pendingStreetAltMeters = null;
+        flyState.pendingStreetLat = null;
+        flyState.pendingStreetLon = null;
         flyState.pendingAutoDrive = false;
         zoomState.active = false;
         activeStreetMarker = null;
@@ -2761,6 +2790,10 @@ export default function GlobeCanvas({
   }, [autoSpin]);
 
   useEffect(() => {
+    if (flyTo) engineRef.current?.startFlyTo(flyTo);
+  }, [flyTo]);
+
+  useEffect(() => {
     engineRef.current?.setDriveMode(driveMode);
   }, [driveMode]);
 
@@ -2829,10 +2862,6 @@ export default function GlobeCanvas({
   useEffect(() => {
     engineRef.current?.setForceOffline(forceOffline);
   }, [forceOffline]);
-
-  useEffect(() => {
-    if (flyTo) engineRef.current?.startFlyTo(flyTo);
-  }, [flyTo]);
 
   useEffect(() => {
     if (zoomCommand) engineRef.current?.nudgeZoom(zoomCommand.delta);

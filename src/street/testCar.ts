@@ -648,9 +648,20 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
     group.rotation.order = 'YXZ';
     group.rotation.y = state.heading;
 
-    if (currentSpec.id === 'airplane') {
+    if (
+      currentSpec.id === 'airplane' ||
+      currentSpec.id === 'fighter-jet' ||
+      currentSpec.id === 'supersonic-jet'
+    ) {
       group.rotation.x = THREE.MathUtils.damp(group.rotation.x, planePitch, 6.0, dt);
       group.rotation.z = THREE.MathUtils.damp(group.rotation.z, planeBank, 6.5, dt);
+      return;
+    }
+
+    if (currentSpec.id === 'rocket') {
+      // Dramatic upright launch stance; subtle tilt while steering horizontally
+      group.rotation.x = THREE.MathUtils.damp(group.rotation.x, planePitch, 4.8, dt);
+      group.rotation.z = THREE.MathUtils.damp(group.rotation.z, planeBank, 5.2, dt);
       return;
     }
 
@@ -789,9 +800,13 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
       const prevY = state.y;
       const prevZ = state.z;
       const spec = currentSpec;
-      const isPlane = spec.id === 'airplane';
-      const isHeli = spec.category === 'air' && !isPlane;
-      const isAir = isHeli || isPlane;
+      const isPlane =
+        spec.id === 'airplane' ||
+        spec.id === 'fighter-jet' ||
+        spec.id === 'supersonic-jet';
+      const isRocket = spec.id === 'rocket';
+      const isHeli = spec.category === 'air' && !isPlane && !isRocket;
+      const isAir = isHeli || isPlane || isRocket;
 
       const throttle = input.forward ? 1 : 0;
       const reverse = input.backward ? 1 : 0;
@@ -802,15 +817,64 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
         : (input.left ? 1 : 0) - (input.right ? 1 : 0);
       state.steerAngle = THREE.MathUtils.damp(state.steerAngle, targetSteer * spec.maxSteerAngle, isPlane ? 6.5 : 12.0, dt);
 
-      if (isPlane) {
+      if (isRocket) {
+        const maxAlt = 2400; // High-altitude sub-orbital rocket ceiling
         const airborne = state.altitudeAboveGround > 0.25;
-        const minCruiseSpeed = 30.0; // ~108 km/h natural forward cruise when airborne
-        const minApproachSpeed = 20.0; // ~72 km/h lowest safe landing flare speed
+        const thrusting = throttle > 0 || input.climb;
+        const retro = input.descend || reverse > 0;
+
+        // Vertical launch / ascent / retro descent
+        let targetVert = 0;
+        if (input.brake) {
+          targetVert = 0;
+        } else if (thrusting && !retro) {
+          targetVert = input.climb ? 82 : 64;
+        } else if (retro && !thrusting) {
+          targetVert = input.descend ? -52 : -36;
+        } else if (airborne) {
+          targetVert = 0;
+        }
+        state.verticalSpeedMps = THREE.MathUtils.damp(state.verticalSpeedMps, targetVert, 3.2, dt);
+        state.altitudeAboveGround = THREE.MathUtils.clamp(
+          state.altitudeAboveGround + state.verticalSpeedMps * dt,
+          0,
+          maxAlt,
+        );
+        if (state.altitudeAboveGround <= 0.05) {
+          state.altitudeAboveGround = 0;
+          state.verticalSpeedMps = Math.max(0, state.verticalSpeedMps);
+        }
+
+        // Horizontal cruise drift when steering in flight (keeps rocket exciting over the map)
+        if (airborne) {
+          const targetHoriz =
+            input.brake ? 0 : throttle > 0 ? Math.min(spec.maxForwardSpeed * 0.52, 130) : Math.abs(state.speedMps) > 4 ? state.speedMps * 0.94 : 0;
+          state.speedMps = THREE.MathUtils.damp(state.speedMps, targetHoriz, 1.35, dt);
+          state.heading += state.steerAngle * 0.95 * dt;
+          const steerNorm = state.steerAngle / Math.max(0.1, spec.maxSteerAngle);
+          planeBank = THREE.MathUtils.damp(planeBank, steerNorm * 0.26, 4.2, dt);
+          planePitch = THREE.MathUtils.damp(planePitch, -(state.speedMps / 150) * 0.22, 3.6, dt);
+        } else {
+          state.speedMps = 0;
+          planeBank = THREE.MathUtils.damp(planeBank, 0, 8.0, dt);
+          planePitch = THREE.MathUtils.damp(planePitch, 0, 8.0, dt);
+        }
+        lateralSpeedMps = 0;
+      } else if (isPlane) {
+        const airborne = state.altitudeAboveGround > 0.25;
+        const isSupersonic = spec.id === 'supersonic-jet';
+        const isFighter = spec.id === 'fighter-jet';
+        const minCruiseSpeed = isSupersonic ? 88.0 : isFighter ? 52.0 : 30.0;
+        const minApproachSpeed = isSupersonic ? 44.0 : isFighter ? 30.0 : 20.0;
+        const vrSpeed = isSupersonic ? 46.0 : isFighter ? 32.0 : 24.0;
+        const maxAlt = isSupersonic ? 1250 : isFighter ? 680 : 280;
+        const bankMax = isFighter ? 0.92 : isSupersonic ? 0.72 : 0.66;
+        const pitchMax = isFighter ? 0.48 : isSupersonic ? 0.36 : 0.30;
 
         if (airborne) {
           // Fixed-wing jet throttle — never stops dead at 0 km/h in mid-air!
           if (throttle && !reverse && !input.brake) {
-            state.speedMps = Math.min(spec.maxForwardSpeed, state.speedMps + spec.accelRate * 0.92 * dt);
+            state.speedMps = Math.min(spec.maxForwardSpeed, state.speedMps + spec.accelRate * 0.95 * dt);
           } else if (reverse || input.brake) {
             state.speedMps = Math.max(minApproachSpeed, state.speedMps - spec.brakeDecel * 0.85 * dt);
           } else {
@@ -823,12 +887,11 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
 
           // Pitch up/down (climb/dive) with slight airspeed coupling in dives/climbs
           const pitchInput = (input.climb ? 1 : 0) - (input.descend ? 1 : 0);
-          const targetPitch = pitchInput * 0.30; // ~17° nose up / nose down
-          planePitch = THREE.MathUtils.damp(planePitch, targetPitch, 4.2, dt);
+          const targetPitch = pitchInput * pitchMax;
+          planePitch = THREE.MathUtils.damp(planePitch, targetPitch, isFighter ? 5.8 : 4.2, dt);
 
-          const speedLiftRatio = THREE.MathUtils.clamp(state.speedMps / 34.0, 0.55, 1.45);
-          const targetVert = Math.sin(planePitch) * state.speedMps * 0.95 * speedLiftRatio;
-          // Dive slightly accelerates, climb slightly bleeds excess boost
+          const speedLiftRatio = THREE.MathUtils.clamp(state.speedMps / (vrSpeed * 1.4), 0.55, 1.65);
+          const targetVert = Math.sin(planePitch) * state.speedMps * 0.98 * speedLiftRatio;
           state.speedMps = THREE.MathUtils.clamp(
             state.speedMps - Math.sin(planePitch) * 6.5 * dt,
             minApproachSpeed,
@@ -839,7 +902,7 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
           state.altitudeAboveGround = THREE.MathUtils.clamp(
             state.altitudeAboveGround + state.verticalSpeedMps * dt,
             0,
-            260,
+            maxAlt,
           );
 
           // Touchdown when descending back to ground level
@@ -851,12 +914,12 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
 
           // Coordinated banked aviation turns — rolling left/right carves sweeping turns
           const bankTarget = THREE.MathUtils.clamp(
-            (state.steerAngle / Math.max(0.1, spec.maxSteerAngle)) * 0.64,
-            -0.66,
-            0.66,
+            (state.steerAngle / Math.max(0.1, spec.maxSteerAngle)) * bankMax,
+            -bankMax,
+            bankMax,
           );
-          planeBank = THREE.MathUtils.damp(planeBank, bankTarget, 4.5, dt);
-          const turnFromBank = Math.sin(planeBank) * (0.72 + Math.min(0.45, state.speedMps / 95));
+          planeBank = THREE.MathUtils.damp(planeBank, bankTarget, isFighter ? 6.2 : 4.5, dt);
+          const turnFromBank = Math.sin(planeBank) * ((isFighter ? 0.95 : 0.72) + Math.min(0.45, state.speedMps / 120));
           state.heading += turnFromBank * dt;
         } else {
           // Ground runway / taxi roll physics
@@ -884,13 +947,13 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
             state.heading += state.steerAngle * 0.92 * dirSign * taxiFactor * dt;
           }
 
-          // Takeoff rotation (Vr ≈ 24 m/s ≈ 86 km/h) when pulling Nose Up, or smooth auto-rotation at high thrust
-          const vrReady = state.speedMps >= 24.0;
-          const autoRotate = state.speedMps >= 42.0 && throttle > 0 && !input.descend;
+          // Takeoff rotation (Vr) when pulling Nose Up, or smooth auto-rotation at high thrust
+          const vrReady = state.speedMps >= vrSpeed;
+          const autoRotate = state.speedMps >= vrSpeed * 1.75 && throttle > 0 && !input.descend;
           if (vrReady && (input.climb || autoRotate)) {
-            planePitch = THREE.MathUtils.damp(planePitch, 0.22, 4.0, dt);
-            state.verticalSpeedMps = THREE.MathUtils.damp(state.verticalSpeedMps, 10.5, 4.5, dt);
-            state.altitudeAboveGround = Math.min(260, state.altitudeAboveGround + Math.max(1.8, state.verticalSpeedMps) * dt);
+            planePitch = THREE.MathUtils.damp(planePitch, 0.24, 4.2, dt);
+            state.verticalSpeedMps = THREE.MathUtils.damp(state.verticalSpeedMps, isSupersonic ? 18 : isFighter ? 16 : 10.5, 4.5, dt);
+            state.altitudeAboveGround = Math.min(maxAlt, state.altitudeAboveGround + Math.max(2.2, state.verticalSpeedMps) * dt);
           } else {
             planePitch = THREE.MathUtils.damp(planePitch, 0, 7.5, dt);
             state.verticalSpeedMps = 0;
@@ -1059,7 +1122,19 @@ export function createTestCar(initialVehicleId: VehicleId = 'car'): TestCarHandl
 
       // Smooth ground elevation + helicopter / airplane altitude & animations
       const hCenter = sampleDrivableGroundY(state.x, state.z, elevation, roads, chunkOffsetX, chunkOffsetZ);
-      if (isPlane) {
+      if (isRocket) {
+        const targetY = hCenter + state.altitudeAboveGround;
+        state.y = THREE.MathUtils.damp(state.y, targetY, 8.5, dt);
+        if (activeRig.jetGlowMeshes) {
+          const igniting = throttle > 0 || input.climb || state.altitudeAboveGround > 0.4;
+          const thrustBoost = (throttle > 0 || input.climb) ? 1.55 : input.descend ? 0.55 : 0.82;
+          const flicker = 0.92 + Math.sin(performance.now() * 0.055) * 0.14;
+          for (const jm of activeRig.jetGlowMeshes) {
+            jm.visible = igniting;
+            jm.scale.set(1, thrustBoost * flicker, 1);
+          }
+        }
+      } else if (isPlane) {
         const targetY = hCenter + state.altitudeAboveGround;
         state.y = THREE.MathUtils.damp(state.y, targetY, 8.5, dt);
 

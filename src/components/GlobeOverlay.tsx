@@ -7,6 +7,7 @@ import {
   Car,
   CheckCircle2,
   Download,
+  Flame,
   Globe2,
   Info,
   LocateFixed,
@@ -32,10 +33,12 @@ import {
   subscribeActivityTracker,
 } from '../street/activityTracker';
 import { getAppErrorCount, subscribeAppLogs } from '../street/appLog';
+import { requestPlayerLocation } from '../street/geolocation';
 import {
   ActiveMissionSnapshot,
   BUS_VEHICLE_IDS,
   BusServiceType,
+  FIXED_WING_IDS,
   GeoNavDestination,
   PhoneSmsMessage,
   RadarSnapshot,
@@ -91,6 +94,7 @@ interface GlobeOverlayProps {
     label?: string,
     localLabel?: string,
     preserveDrive?: boolean,
+    autoDrive?: boolean,
   ) => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
@@ -467,29 +471,43 @@ export default function GlobeOverlay({
     return subscribeActivityTracker(() => setActivitySnap(getActivitySnapshot()));
   }, []);
 
-  const handleLocateMe = useCallback(() => {
-    if (locatingMe) return;
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setLocateError('Location unavailable in this browser');
-      window.setTimeout(() => setLocateError(null), 3000);
-      return;
-    }
+  const locatingRef = useRef(false);
+  const locateErrTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (locateErrTimerRef.current !== null) {
+        window.clearTimeout(locateErrTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleLocateMe = useCallback(async () => {
+    if (locatingRef.current) return;
+    locatingRef.current = true;
     setLocatingMe(true);
     setLocateError(null);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setLocatingMe(false);
-        // Zoom directly to the user's real location in any country — NO pin dropped (showMarker = false)
-        onFlyTo(pos.coords.latitude, pos.coords.longitude, 0.000048, false, undefined, undefined, false);
-      },
-      (err) => {
-        setLocatingMe(false);
-        setLocateError(err.code === 1 ? 'Location permission denied' : 'Could not get GPS location');
-        window.setTimeout(() => setLocateError(null), 3200);
-      },
-      { enableHighAccuracy: true, timeout: 12000, maximumAge: 15000 },
-    );
-  }, [locatingMe, onFlyTo]);
+    if (locateErrTimerRef.current !== null) {
+      window.clearTimeout(locateErrTimerRef.current);
+      locateErrTimerRef.current = null;
+    }
+
+    const res = await requestPlayerLocation();
+    locatingRef.current = false;
+    setLocatingMe(false);
+
+    if (!res.ok) {
+      setLocateError(res.message);
+      locateErrTimerRef.current = window.setTimeout(() => {
+        setLocateError(null);
+        locateErrTimerRef.current = null;
+      }, 6500);
+      return;
+    }
+
+    // Fly directly to player's real location (no pin dropped) and start driving/flying on it immediately
+    onFlyTo(res.lat, res.lon, 0.000012, false, 'My Location', undefined, true, true);
+  }, [onFlyTo]);
 
   void selectedRegionId;
   void packSizeMb;
@@ -540,7 +558,7 @@ export default function GlobeOverlay({
         e.preventDefault();
         setDriveControl('right', true);
       } else if (k === 'g') {
-        if (activeVehicleId === 'airplane' && onTogglePlaneGear) {
+        if (FIXED_WING_IDS.has(activeVehicleId) && onTogglePlaneGear) {
           e.preventDefault();
           onTogglePlaneGear();
         }
@@ -630,10 +648,18 @@ export default function GlobeOverlay({
   const isCleanDriveHud = driveMode && telemetry.viewMode === 'street';
   const steeringMode = getSteeringModeForVehicle(vehicleControlSettings, activeVehicleId);
   const wheelStyle = getWheelStyleForVehicle(vehicleControlSettings, activeVehicleId);
-  const isFlyingPlane = telemetry.activeVehicleCategory === 'air' && activeVehicleId === 'airplane';
-  const isFlyingHeli = telemetry.activeVehicleCategory === 'air' && !isFlyingPlane;
+  const isFlyingPlane =
+    telemetry.activeVehicleCategory === 'air' && FIXED_WING_IDS.has(activeVehicleId);
+  const isFlyingRocket =
+    telemetry.activeVehicleCategory === 'air' && activeVehicleId === 'rocket';
+  const isFlyingHeli =
+    telemetry.activeVehicleCategory === 'air' && !isFlyingPlane && !isFlyingRocket;
   const effectivePlaneGearDown =
     telemetry.altitudeAboveGroundM < 11 ? true : planeGearOverride === true;
+  const formattedAirAlt =
+    telemetry.altitudeAboveGroundM >= 1000
+      ? `${(telemetry.altitudeAboveGroundM / 1000).toFixed(1)} km`
+      : `${telemetry.altitudeAboveGroundM}m`;
 
   const activeDownloads = bgDownloads.filter((j) => j.status === 'downloading');
   const unackCompletedJobs = bgDownloads.filter((j) => j.status === 'done' && !j.acknowledged);
@@ -846,13 +872,100 @@ export default function GlobeOverlay({
         </div>
       )}
 
-      {isFlyingPlane ? (
-        <div className="flex flex-col items-end gap-1.5">
-          {/* Fixed-wing Airplane Elevator / Pitch Trim */}
-          <div className="flex items-center gap-1.5">
+      {isFlyingRocket ? (
+        <div className="flex flex-col items-end gap-1">
+          <div className="flex items-center gap-1 sm:gap-1.5">
             <button
               type="button"
-              aria-label="Airplane nose down / descend"
+              aria-label="Rocket retro descent"
+              title="Descend / Retro burn (E / Ctrl)"
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDriveControl('descend', true);
+              }}
+              onPointerUp={() => setDriveControl('descend', false)}
+              onPointerCancel={() => setDriveControl('descend', false)}
+              onLostPointerCapture={() => setDriveControl('descend', false)}
+              className={`touch-control-pad h-9 sm:h-10 px-2.5 sm:px-3 rounded-xl border text-[11px] font-semibold flex items-center gap-1 shadow-xl ${
+                activeKeys.descend
+                  ? 'border-amber-300 bg-amber-500/45 text-white'
+                  : 'border-amber-400/45 bg-[#0a101f]/88 text-amber-200'
+              }`}
+            >
+              <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Descend</span>
+            </button>
+            <button
+              type="button"
+              aria-label="Rocket vertical climb boost"
+              title="Launch / Climb boost (Q / Shift)"
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDriveControl('climb', true);
+              }}
+              onPointerUp={() => setDriveControl('climb', false)}
+              onPointerCancel={() => setDriveControl('climb', false)}
+              onLostPointerCapture={() => setDriveControl('climb', false)}
+              className={`touch-control-pad h-9 sm:h-10 px-2.5 sm:px-3 rounded-xl border text-[11px] font-semibold flex items-center gap-1 shadow-xl ${
+                activeKeys.climb
+                  ? 'border-orange-300 bg-orange-500/50 text-white'
+                  : 'border-orange-400/55 bg-[#0a101f]/88 text-orange-200'
+              }`}
+            >
+              <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Launch</span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1 sm:gap-2">
+            <button
+              type="button"
+              aria-label="Rocket cut thrust"
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDriveControl('backward', true);
+              }}
+              onPointerUp={() => setDriveControl('backward', false)}
+              onPointerCancel={() => setDriveControl('backward', false)}
+              onLostPointerCapture={() => setDriveControl('backward', false)}
+              className={`touch-control-pad h-11 sm:h-14 px-2.5 sm:px-3.5 rounded-2xl border text-[11px] font-bold flex items-center justify-center gap-1 shadow-xl transition-colors ${
+                activeKeys.backward || activeKeys.brake
+                  ? 'border-amber-300 bg-amber-500/45 text-white'
+                  : 'border-amber-400/45 bg-[#0a101f]/88 text-amber-200'
+              }`}
+            >
+              <ArrowDown className="h-4 w-4" aria-hidden="true" />
+              <span>Retro</span>
+            </button>
+
+            <button
+              type="button"
+              aria-label="Rocket main engine ignite"
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDriveControl('forward', true);
+              }}
+              onPointerUp={() => setDriveControl('forward', false)}
+              onPointerCancel={() => setDriveControl('forward', false)}
+              onLostPointerCapture={() => setDriveControl('forward', false)}
+              className={`touch-control-pad h-11 sm:h-14 px-3 sm:px-4 rounded-2xl border text-[11px] font-bold flex items-center justify-center gap-1 shadow-xl transition-colors ${
+                activeKeys.forward
+                  ? 'border-orange-300 bg-orange-500/55 text-white'
+                  : 'border-orange-400/60 bg-[#0a101f]/88 text-orange-200'
+              }`}
+            >
+              <Flame className="h-4 w-4" aria-hidden="true" />
+              <span>Ignite</span>
+            </button>
+          </div>
+        </div>
+      ) : isFlyingPlane ? (
+        <div className="flex flex-col items-end gap-1">
+          {/* Fixed-wing Aircraft Elevator / Pitch Trim */}
+          <div className="flex items-center gap-1 sm:gap-1.5">
+            <button
+              type="button"
+              aria-label="Aircraft nose down / descend"
               title="Pitch nose down (E / Ctrl)"
               onPointerDown={(e) => {
                 e.currentTarget.setPointerCapture(e.pointerId);
@@ -861,18 +974,18 @@ export default function GlobeOverlay({
               onPointerUp={() => setDriveControl('descend', false)}
               onPointerCancel={() => setDriveControl('descend', false)}
               onLostPointerCapture={() => setDriveControl('descend', false)}
-              className={`touch-control-pad h-10 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1 shadow-xl ${
+              className={`touch-control-pad h-9 sm:h-10 px-2.5 sm:px-3 rounded-xl border text-[11px] font-semibold flex items-center gap-1 shadow-xl ${
                 activeKeys.descend
                   ? 'border-amber-300 bg-amber-500/45 text-white'
                   : 'border-amber-400/45 bg-[#0a101f]/88 text-amber-200'
               }`}
             >
-              <ArrowDown className="h-4 w-4" aria-hidden="true" />
+              <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Nose</span>
             </button>
             <button
               type="button"
-              aria-label="Airplane nose up / climb"
+              aria-label="Aircraft nose up / climb"
               title="Pitch nose up / takeoff rotate (Q / Shift)"
               onPointerDown={(e) => {
                 e.currentTarget.setPointerCapture(e.pointerId);
@@ -881,25 +994,25 @@ export default function GlobeOverlay({
               onPointerUp={() => setDriveControl('climb', false)}
               onPointerCancel={() => setDriveControl('climb', false)}
               onLostPointerCapture={() => setDriveControl('climb', false)}
-              className={`touch-control-pad h-10 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1 shadow-xl ${
+              className={`touch-control-pad h-9 sm:h-10 px-2.5 sm:px-3 rounded-xl border text-[11px] font-semibold flex items-center gap-1 shadow-xl ${
                 activeKeys.climb
                   ? 'border-sky-300 bg-sky-500/45 text-white'
                   : 'border-sky-400/50 bg-[#0a101f]/88 text-sky-200'
               }`}
             >
-              <ArrowUp className="h-4 w-4" aria-hidden="true" />
+              <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Nose</span>
             </button>
           </div>
 
           {/* Dedicated Jet Throttle, Airbrake & Retractable Landing Gear */}
-          <div className="flex items-center gap-1.5 sm:gap-2">
+          <div className="flex flex-wrap justify-end items-center gap-1 sm:gap-2">
             <button
               type="button"
               onClick={() => onTogglePlaneGear?.()}
               title="Toggle Landing Gear (G)"
-              aria-label="Toggle airplane landing gear"
-              className={`touch-control-pad h-13 px-2.5 sm:h-14 sm:px-3 rounded-2xl border text-[10px] font-bold flex flex-col items-center justify-center leading-tight shadow-xl ${
+              aria-label="Toggle aircraft landing gear"
+              className={`touch-control-pad h-11 px-2 sm:h-14 sm:px-3 rounded-2xl border text-[10px] font-bold flex flex-col items-center justify-center leading-tight shadow-xl ${
                 effectivePlaneGearDown
                   ? 'border-emerald-400/60 bg-emerald-950/88 text-emerald-200'
                   : 'border-slate-400/40 bg-[#0a101f]/88 text-slate-300'
@@ -913,7 +1026,7 @@ export default function GlobeOverlay({
 
             <button
               type="button"
-              aria-label="Airplane airbrake / reduce throttle"
+              aria-label="Aircraft airbrake / reduce throttle"
               onPointerDown={(e) => {
                 e.currentTarget.setPointerCapture(e.pointerId);
                 setDriveControl('backward', true);
@@ -921,19 +1034,19 @@ export default function GlobeOverlay({
               onPointerUp={() => setDriveControl('backward', false)}
               onPointerCancel={() => setDriveControl('backward', false)}
               onLostPointerCapture={() => setDriveControl('backward', false)}
-              className={`touch-control-pad h-13 px-3 sm:h-14 sm:px-3.5 rounded-2xl border text-[11px] font-bold flex items-center justify-center gap-1 shadow-xl transition-colors ${
+              className={`touch-control-pad h-11 px-2.5 sm:h-14 sm:px-3.5 rounded-2xl border text-[11px] font-bold flex items-center justify-center gap-1 shadow-xl transition-colors ${
                 activeKeys.backward || activeKeys.brake
                   ? 'border-amber-300 bg-amber-500/45 text-white'
                   : 'border-amber-400/45 bg-[#0a101f]/88 text-amber-200'
               }`}
             >
               <ArrowDown className="h-4 w-4" aria-hidden="true" />
-              <span>Brake</span>
+              <span className="hidden xs:inline sm:inline">Brake</span>
             </button>
 
             <button
               type="button"
-              aria-label="Airplane jet thrust"
+              aria-label="Aircraft jet thrust"
               onPointerDown={(e) => {
                 e.currentTarget.setPointerCapture(e.pointerId);
                 setDriveControl('forward', true);
@@ -941,7 +1054,7 @@ export default function GlobeOverlay({
               onPointerUp={() => setDriveControl('forward', false)}
               onPointerCancel={() => setDriveControl('forward', false)}
               onLostPointerCapture={() => setDriveControl('forward', false)}
-              className={`touch-control-pad h-13 px-3.5 sm:h-14 sm:px-4 rounded-2xl border text-[11px] font-bold flex items-center justify-center gap-1 shadow-xl transition-colors ${
+              className={`touch-control-pad h-11 px-2.5 sm:h-14 sm:px-4 rounded-2xl border text-[11px] font-bold flex items-center justify-center gap-1 shadow-xl transition-colors ${
                 activeKeys.forward
                   ? 'border-sky-300 bg-sky-500/50 text-white'
                   : 'border-sky-400/55 bg-[#0a101f]/88 text-sky-200'
@@ -953,7 +1066,7 @@ export default function GlobeOverlay({
           </div>
         </div>
       ) : (
-        <div className="flex items-center gap-1.5 sm:gap-2">
+        <div className="flex items-center gap-1 sm:gap-2">
           <button
             type="button"
             onClick={onHorn}
@@ -1018,14 +1131,14 @@ export default function GlobeOverlay({
                 {telemetry.carSpeedKmh}
               </span>
               <span className="text-[11px] font-medium text-slate-300">km/h</span>
-              {(isFlyingHeli || isFlyingPlane) && (
+              {(isFlyingHeli || isFlyingPlane || isFlyingRocket) && (
                 <span className="font-mono-tabular text-xs font-semibold text-sky-300 ml-1">
-                  Alt {telemetry.altitudeAboveGroundM}m
+                  Alt {formattedAirAlt}
                 </span>
               )}
               {isFlyingPlane && (
                 <span
-                  className={`font-mono-tabular text-[10px] font-bold ml-1 ${
+                  className={`hidden sm:inline font-mono-tabular text-[10px] font-bold ml-1 ${
                     effectivePlaneGearDown ? 'text-emerald-300' : 'text-sky-200/80'
                   }`}
                 >
@@ -1131,23 +1244,166 @@ export default function GlobeOverlay({
           </div>
         )}
 
-        {/* Top-Right: External Loading Badge + Drive + [i] + [Phone] */}
-        <div className="pointer-events-auto flex items-center justify-end gap-1.5 shrink-0 min-w-0">
-          {/* Compact Live Loading / Download Badge (outside [i], static — no pulsing dots) */}
+        {/* Top-Right: Compact Action Buttons on Row 1 + Loading Badge tucked cleanly on Row 2 */}
+        <div className="pointer-events-none flex flex-col items-end gap-1.5 shrink-0 min-w-0">
+          <div className="pointer-events-auto flex items-center justify-end gap-1 sm:gap-1.5 shrink-0">
+            {!driveMode ? (
+              <button
+                type="button"
+                onClick={onToggleDriveMode}
+                title="Fly aircraft or drive directly on the map"
+                className="h-10 sm:h-11 rounded-xl border border-emerald-400/55 bg-[#0a101f]/92 px-2.5 sm:px-3 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/20 shadow-lg flex items-center gap-1.5 shrink-0"
+              >
+                {telemetry.activeVehicleCategory === 'air' ? (
+                  <Plane className="h-4 w-4 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Car className="h-4 w-4 shrink-0" aria-hidden="true" />
+                )}
+                <span>{telemetry.activeVehicleCategory === 'air' ? 'Fly' : 'Drive'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onQuickSwitchVehicle}
+                title={
+                  telemetry.activeVehicleCategory === 'air'
+                    ? 'Switch to Car'
+                    : 'Switch to Helicopter'
+                }
+                aria-label="Quick switch between air vehicle and Car"
+                className="h-10 sm:h-11 rounded-xl border border-sky-400/55 bg-[#0a101f]/92 px-2 sm:px-2.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/20 shadow-lg flex items-center gap-1 shrink-0"
+              >
+                {telemetry.activeVehicleCategory === 'air' ? (
+                  <>
+                    <Car className="h-4 w-4 text-emerald-300 shrink-0" aria-hidden="true" />
+                    <span className="hidden sm:inline">Car</span>
+                  </>
+                ) : (
+                  <>
+                    <Plane className="h-4 w-4 text-sky-300 shrink-0" aria-hidden="true" />
+                    <span className="hidden sm:inline">Heli</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            {isCleanDriveHud && telemetry.dispatchState.status === 'arrived' && telemetry.nearBoardableVehicle && (
+              <button
+                type="button"
+                onClick={onEnterVehicle}
+                className="h-10 sm:h-11 px-2.5 sm:px-3 rounded-xl border border-emerald-300 bg-emerald-500 text-xs font-bold text-slate-950 hover:bg-emerald-400 shadow-lg flex items-center gap-1 shrink-0"
+              >
+                <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">Switch to {telemetry.nearBoardableVehicle.name}</span>
+              </button>
+            )}
+
+            {/* `[i]` Activity & Notification Count Badge */}
+            <button
+              type="button"
+              onClick={() => setActivityOpen((v) => !v)}
+              title="Live activity & notifications"
+              aria-label="Live activity & notifications"
+              className={`relative h-10 w-10 sm:h-11 sm:w-11 rounded-xl border flex items-center justify-center shadow-lg transition-colors shrink-0 ${
+                activityOpen
+                  ? 'border-sky-400 bg-sky-500/25 text-white'
+                  : 'border-white/15 bg-[#0a101f]/90 text-slate-200 hover:bg-[#131d36]'
+              }`}
+            >
+              <Info className="h-4 w-4 text-sky-300" aria-hidden="true" />
+              {infoBadgeCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-emerald-400 text-[9px] font-bold text-slate-950 flex items-center justify-center shadow">
+                  {infoBadgeCount}
+                </span>
+              )}
+            </button>
+
+            {/* Pause / Resume Button during Drive mode */}
+            {driveMode && (
+              <button
+                type="button"
+                onClick={onTogglePause}
+                title={gamePaused ? 'Resume game' : 'Pause / Quit game'}
+                aria-label={gamePaused ? 'Resume game' : 'Pause game'}
+                className={`h-10 w-10 sm:h-11 sm:w-11 rounded-xl border flex items-center justify-center shadow-lg transition-colors shrink-0 ${
+                  gamePaused
+                    ? 'border-emerald-400 bg-emerald-500/25 text-emerald-200'
+                    : 'border-white/15 bg-[#0a101f]/90 text-slate-200 hover:bg-[#131d36]'
+                }`}
+              >
+                {gamePaused ? (
+                  <Play className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <Pause className="h-4 w-4" aria-hidden="true" />
+                )}
+              </button>
+            )}
+
+            {/* `[Phone]` App Launcher (with static unread SMS badge & subtle % ring during downloads) */}
+            <button
+              type="button"
+              onClick={() => openPhoneAt(unreadSmsCount > 0 ? 'messages' : 'home')}
+              title={
+                activeDownloads.length > 0
+                  ? `Downloading ${bgDownload?.target.name} (${primaryPct}%) — Open Phone`
+                  : 'Open TerraPhone'
+              }
+              aria-label="Open Phone"
+              className="relative h-10 w-10 sm:h-11 sm:w-11 rounded-xl border border-sky-400/45 bg-[#0a101f]/90 text-sky-200 hover:bg-sky-500/20 shadow-lg flex items-center justify-center shrink-0"
+            >
+              {activeDownloads.length > 0 ? (
+                <>
+                  <svg viewBox="0 0 38 38" className="h-8 w-8 sm:h-9 sm:w-9 -rotate-90" aria-hidden="true">
+                    <circle
+                      cx="19"
+                      cy="19"
+                      r={ringRadius}
+                      fill="none"
+                      stroke="rgba(148,163,184,0.22)"
+                      strokeWidth="2.8"
+                    />
+                    <circle
+                      cx="19"
+                      cy="19"
+                      r={ringRadius}
+                      fill="none"
+                      stroke="#38bdf8"
+                      strokeWidth="2.8"
+                      strokeLinecap="round"
+                      strokeDasharray={ringCircumference}
+                      strokeDashoffset={ringDashOffset}
+                    />
+                  </svg>
+                  <span className="absolute inset-0 flex items-center justify-center font-mono-tabular text-[9px] font-bold text-sky-200">
+                    {primaryPct}%
+                  </span>
+                </>
+              ) : (
+                <Smartphone className="h-4 w-4 text-sky-400" aria-hidden="true" />
+              )}
+              {unreadSmsCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[#ff2ea6] text-[9px] font-bold text-white flex items-center justify-center shadow">
+                  {unreadSmsCount > 9 ? '9+' : unreadSmsCount}
+                </span>
+              )}
+            </button>
+          </div>
+
+          {/* Row 2: Live Loading Badge (never shoves Pause/Phone off-screen on 390px mobile!) */}
           {showExternalLoadingBadge && (
             <button
               type="button"
               onClick={() => setActivityOpen(true)}
               title="Tap for live loading & network details"
-              className="h-11 rounded-xl border border-sky-400/50 bg-[#0a101f]/94 px-2.5 shadow-lg flex flex-col justify-center gap-1 min-w-[104px] max-w-[168px] sm:max-w-[205px] text-left hover:bg-[#13203b] transition-colors"
+              className="pointer-events-auto h-9 rounded-xl border border-sky-400/50 bg-[#0a101f]/94 px-2.5 shadow-lg flex flex-col justify-center gap-0.5 min-w-[132px] max-w-[196px] sm:max-w-[220px] text-left hover:bg-[#13203b] transition-colors"
             >
-              <div className="flex items-center justify-between gap-2 text-[10px] leading-none">
+              <div className="flex items-center justify-between gap-2 text-[9px] leading-none">
                 <span className="truncate font-medium text-slate-200">{externalLoadLabel}</span>
                 <span className="font-mono-tabular font-bold text-sky-300 shrink-0">
                   {externalLoadPct}%
                 </span>
               </div>
-              <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+              <div className="h-1 w-full rounded-full bg-slate-800 overflow-hidden">
                 <div
                   className="h-full bg-sky-400 transition-all duration-150"
                   style={{ width: `${Math.max(4, Math.min(100, externalLoadPct))}%` }}
@@ -1155,147 +1411,6 @@ export default function GlobeOverlay({
               </div>
             </button>
           )}
-
-          {!driveMode ? (
-            <button
-              type="button"
-              onClick={onToggleDriveMode}
-              title="Fly Helicopter or drive directly on the map"
-              className="h-11 rounded-xl border border-emerald-400/55 bg-[#0a101f]/92 px-3 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/20 shadow-lg flex items-center gap-1.5 shrink-0"
-            >
-              {activeVehicleId === 'helicopter' ? (
-                <Plane className="h-4 w-4 shrink-0" aria-hidden="true" />
-              ) : (
-                <Car className="h-4 w-4 shrink-0" aria-hidden="true" />
-              )}
-              <span>{activeVehicleId === 'helicopter' ? 'Fly Heli' : 'Drive'}</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onQuickSwitchVehicle}
-              title={
-                activeVehicleId === 'helicopter'
-                  ? 'Switch to Car'
-                  : 'Switch to Helicopter'
-              }
-              aria-label="Quick switch between Helicopter and Car"
-              className="h-11 rounded-xl border border-sky-400/55 bg-[#0a101f]/92 px-2.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/20 shadow-lg flex items-center gap-1.5 shrink-0"
-            >
-              {activeVehicleId === 'helicopter' ? (
-                <>
-                  <Car className="h-4 w-4 text-emerald-300 shrink-0" aria-hidden="true" />
-                  <span className="hidden sm:inline">Car</span>
-                </>
-              ) : (
-                <>
-                  <Plane className="h-4 w-4 text-sky-300 shrink-0" aria-hidden="true" />
-                  <span className="hidden sm:inline">Heli</span>
-                </>
-              )}
-            </button>
-          )}
-
-          {isCleanDriveHud && telemetry.dispatchState.status === 'arrived' && telemetry.nearBoardableVehicle && (
-            <button
-              type="button"
-              onClick={onEnterVehicle}
-              className="h-11 px-3 rounded-xl border border-emerald-300 bg-emerald-500 text-xs font-bold text-slate-950 hover:bg-emerald-400 shadow-lg flex items-center gap-1.5 shrink-0"
-            >
-              <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>Switch to {telemetry.nearBoardableVehicle.name}</span>
-            </button>
-          )}
-
-          {/* `[i]` Activity & Notification Count Badge */}
-          <button
-            type="button"
-            onClick={() => setActivityOpen((v) => !v)}
-            title="Live activity & notifications"
-            aria-label="Live activity & notifications"
-            className={`relative h-11 w-11 rounded-xl border flex items-center justify-center shadow-lg transition-colors shrink-0 ${
-              activityOpen
-                ? 'border-sky-400 bg-sky-500/25 text-white'
-                : 'border-white/15 bg-[#0a101f]/90 text-slate-200 hover:bg-[#131d36]'
-            }`}
-          >
-            <Info className="h-4 w-4 text-sky-300" aria-hidden="true" />
-            {infoBadgeCount > 0 && (
-              <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-emerald-400 text-[10px] font-bold text-slate-950 flex items-center justify-center shadow">
-                {infoBadgeCount}
-              </span>
-            )}
-          </button>
-
-          {/* Pause / Resume Button during Drive mode */}
-          {driveMode && (
-            <button
-              type="button"
-              onClick={onTogglePause}
-              title={gamePaused ? 'Resume game' : 'Pause / Quit game'}
-              aria-label={gamePaused ? 'Resume game' : 'Pause game'}
-              className={`h-11 w-11 rounded-xl border flex items-center justify-center shadow-lg transition-colors shrink-0 ${
-                gamePaused
-                  ? 'border-emerald-400 bg-emerald-500/25 text-emerald-200'
-                  : 'border-white/15 bg-[#0a101f]/90 text-slate-200 hover:bg-[#131d36]'
-              }`}
-            >
-              {gamePaused ? (
-                <Play className="h-4 w-4" aria-hidden="true" />
-              ) : (
-                <Pause className="h-4 w-4" aria-hidden="true" />
-              )}
-            </button>
-          )}
-
-          {/* `[Phone]` App Launcher (with static unread SMS badge & subtle % ring during downloads) */}
-          <button
-            type="button"
-            onClick={() => openPhoneAt(unreadSmsCount > 0 ? 'messages' : 'home')}
-            title={
-              activeDownloads.length > 0
-                ? `Downloading ${bgDownload?.target.name} (${primaryPct}%) — Open Phone`
-                : 'Open TerraPhone'
-            }
-            aria-label="Open Phone"
-            className="relative h-11 w-11 rounded-xl border border-sky-400/45 bg-[#0a101f]/90 text-sky-200 hover:bg-sky-500/20 shadow-lg flex items-center justify-center shrink-0"
-          >
-            {activeDownloads.length > 0 ? (
-              <>
-                <svg viewBox="0 0 38 38" className="h-9 w-9 -rotate-90" aria-hidden="true">
-                  <circle
-                    cx="19"
-                    cy="19"
-                    r={ringRadius}
-                    fill="none"
-                    stroke="rgba(148,163,184,0.22)"
-                    strokeWidth="2.8"
-                  />
-                  <circle
-                    cx="19"
-                    cy="19"
-                    r={ringRadius}
-                    fill="none"
-                    stroke="#38bdf8"
-                    strokeWidth="2.8"
-                    strokeLinecap="round"
-                    strokeDasharray={ringCircumference}
-                    strokeDashoffset={ringDashOffset}
-                  />
-                </svg>
-                <span className="absolute inset-0 flex items-center justify-center font-mono-tabular text-[9px] font-bold text-sky-200">
-                  {primaryPct}%
-                </span>
-              </>
-            ) : (
-              <Smartphone className="h-4 w-4 text-sky-400" aria-hidden="true" />
-            )}
-            {unreadSmsCount > 0 && (
-              <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#ff2ea6] text-[10px] font-bold text-white flex items-center justify-center shadow">
-                {unreadSmsCount > 9 ? '9+' : unreadSmsCount}
-              </span>
-            )}
-          </button>
         </div>
 
         {/* `[i]` Notification & Activity Popover */}
@@ -1483,48 +1598,56 @@ export default function GlobeOverlay({
         )}
       </div>
 
-      {/* Persistent Right-Edge Zoom (+ / -) & Pin-Free ME Location Control (shifted high in landscape so zero overlap with Climb/pedals!) */}
-      <div className="pointer-events-auto fixed right-2 sm:right-4 top-14 translate-y-0 [@media(min-height:540px)]:top-1/2 [@media(min-height:540px)]:-translate-y-1/2 z-20 flex flex-col items-end gap-1.5">
+      {/* Persistent Right-Edge Zoom (+ / -) & Pin-Free ME Control: horizontal bar centered at top on short landscape so zero overlap with loading badge or flight controls! */}
+      <div className="pointer-events-auto fixed top-2 left-1/2 -translate-x-1/2 [@media(min-height:540px)]:top-1/2 [@media(min-height:540px)]:left-auto [@media(min-height:540px)]:right-4 [@media(min-height:540px)]:translate-x-0 [@media(min-height:540px)]:-translate-y-1/2 z-20 flex flex-col items-center [@media(min-height:540px)]:items-end gap-1.5">
         {locateError && (
-          <div className="rounded-lg border border-amber-400/50 bg-[#0a101f]/95 px-2.5 py-1 text-[10px] font-medium text-amber-200 shadow-xl whitespace-nowrap">
-            {locateError}
+          <div className="max-w-[230px] flex items-center gap-1.5 rounded-lg border border-amber-400/55 bg-[#0a101f]/95 px-2.5 py-1.5 text-[10px] leading-snug font-medium text-amber-200 shadow-xl">
+            <span className="flex-1">{locateError}</span>
+            <button
+              type="button"
+              onClick={() => setLocateError(null)}
+              aria-label="Dismiss location error"
+              className="text-amber-300/80 hover:text-white shrink-0"
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
+            </button>
           </div>
         )}
-        <div className="flex flex-col items-center rounded-xl border border-white/15 bg-[#0a101f]/90 overflow-hidden shadow-xl">
+        <div className="flex flex-row [@media(min-height:540px)]:flex-col items-center rounded-xl border border-white/15 bg-[#0a101f]/90 overflow-hidden shadow-xl">
           <button
             type="button"
             onClick={onZoomIn}
             aria-label="Zoom in"
             title="Zoom in"
-            className="h-10 w-10 flex items-center justify-center text-slate-100 hover:bg-white/10 active:bg-sky-500/25 transition-colors"
+            className="h-9 w-9 [@media(min-height:540px)]:h-10 [@media(min-height:540px)]:w-10 flex items-center justify-center text-slate-100 hover:bg-white/10 active:bg-sky-500/25 transition-colors"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
           </button>
-          <div className="h-px w-6 bg-white/12" aria-hidden="true" />
+          <div className="h-5 w-px [@media(min-height:540px)]:h-px [@media(min-height:540px)]:w-6 bg-white/12" aria-hidden="true" />
           <button
             type="button"
             onClick={onZoomOut}
             aria-label="Zoom out"
             title="Zoom out to globe"
-            className="h-10 w-10 flex items-center justify-center text-slate-100 hover:bg-white/10 active:bg-sky-500/25 transition-colors"
+            className="h-9 w-9 [@media(min-height:540px)]:h-10 [@media(min-height:540px)]:w-10 flex items-center justify-center text-slate-100 hover:bg-white/10 active:bg-sky-500/25 transition-colors"
           >
             <Minus className="h-4 w-4" aria-hidden="true" />
           </button>
-          <div className="h-px w-6 bg-white/12" aria-hidden="true" />
+          <div className="h-5 w-px [@media(min-height:540px)]:h-px [@media(min-height:540px)]:w-6 bg-white/12" aria-hidden="true" />
           <button
             type="button"
             onClick={handleLocateMe}
             disabled={locatingMe}
-            aria-label="Zoom to my location"
-            title="My location (no pin)"
-            className={`h-10 w-10 flex flex-col items-center justify-center gap-0.5 text-[8px] font-bold tracking-wider transition-colors ${
+            aria-label="Locate me and drive on my location"
+            title="Go to my location & drive"
+            className={`h-9 w-9 [@media(min-height:540px)]:h-10 [@media(min-height:540px)]:w-10 flex flex-col items-center justify-center gap-0.5 text-[8px] font-bold tracking-wider transition-colors ${
               locatingMe
                 ? 'text-sky-300 bg-sky-500/20'
                 : 'text-emerald-300 hover:bg-emerald-500/20 active:bg-emerald-500/30'
             }`}
           >
             <LocateFixed className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>ME</span>
+            <span>{locatingMe ? '...' : 'ME'}</span>
           </button>
         </div>
       </div>
@@ -1671,7 +1794,7 @@ export default function GlobeOverlay({
           activeLayer={activeLayer}
           playerLat={telemetry.centerLat}
           playerLon={telemetry.centerLon}
-          isAir={activeVehicleId === 'helicopter' || activeVehicleId === 'airplane'}
+          isAir={telemetry.activeVehicleCategory === 'air'}
           activeDestination={geoNavDestination}
           onNavigateTo={onNavigateToGeo}
           onClearDestination={onClearDestination}

@@ -361,7 +361,13 @@ export default function App() {
       driveInputRef.current.gearDownOverride = null;
       setActiveVehicleId(vehicleId);
       setDriveMode(true);
-      if (vehicleId === 'helicopter' || vehicleId === 'airplane') {
+      if (
+        vehicleId === 'helicopter' ||
+        vehicleId === 'airplane' ||
+        vehicleId === 'fighter-jet' ||
+        vehicleId === 'supersonic-jet' ||
+        vehicleId === 'rocket'
+      ) {
         setAutoDriveEnabled(false);
       }
       setDriveWakeNonce((n) => n + 1);
@@ -381,7 +387,15 @@ export default function App() {
       const next = !prev;
       if (next) {
         setDriveMode(true);
-        setActiveVehicleId((curr) => (curr === 'helicopter' || curr === 'airplane' ? 'car' : curr));
+        setActiveVehicleId((curr) =>
+          curr === 'helicopter' ||
+          curr === 'airplane' ||
+          curr === 'fighter-jet' ||
+          curr === 'supersonic-jet' ||
+          curr === 'rocket'
+            ? 'car'
+            : curr,
+        );
         setDriveWakeNonce((n) => n + 1);
       }
       return next;
@@ -428,10 +442,14 @@ export default function App() {
       label?: string,
       localLabel?: string,
       preserveDrive = false,
+      autoDrive = false,
     ) => {
       setAutoSpin(false);
       resetDriveInputs();
-      if (!preserveDrive) {
+      if (autoDrive) {
+        setGamePaused(false);
+        setDriveMode(true);
+      } else if (!preserveDrive) {
         setDriveMode(false);
       }
       setPinnedLabel(showMarker && label ? label : null);
@@ -442,6 +460,7 @@ export default function App() {
         showMarker,
         label,
         localLabel,
+        autoDrive,
         nonce: (prev?.nonce ?? 0) + 1,
       }));
     },

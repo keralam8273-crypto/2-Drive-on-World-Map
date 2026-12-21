@@ -56,6 +56,14 @@ export interface RadarSnapshot {
 
 export const BUS_VEHICLE_IDS = new Set(['ksrtc-bus', 'local-bus', 'double-decker']);
 export const TAXI_VEHICLE_IDS = new Set(['london-cab', 'nyc-taxi', 'jdm-taxi']);
+export const FIXED_WING_IDS = new Set(['airplane', 'fighter-jet', 'supersonic-jet']);
+export const AIR_VEHICLE_IDS = new Set([
+  'helicopter',
+  'airplane',
+  'fighter-jet',
+  'supersonic-jet',
+  'rocket',
+]);
 
 export function createEmptyRadarSnapshot(): RadarSnapshot {
   return {

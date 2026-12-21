@@ -1,9 +1,12 @@
 import { classifyCountryZone, CountryVehicleZone } from '../regionProfile';
 import { AIRPLANE_SPEC, createAirplaneRig } from './airplane';
 import { AUTORICKSHAW_SPEC, createAutorickshawRig } from './autorickshaw';
-import { CAR_SPEC, createCarRig } from './car';
+import { createCarRig, CAR_SPEC } from './car';
+import { createFighterJetRig, FIGHTER_JET_SPEC } from './fighterJet';
 import { createHelicopterRig, HELICOPTER_SPEC } from './helicopter';
 import { createJcbRig, JCB_SPEC } from './jcb';
+import { createRocketRig, ROCKET_SPEC } from './rocket';
+import { createSupersonicJetRig, SUPERSONIC_JET_SPEC } from './supersonicJet';
 import { createTankerRig, TANKER_SPEC } from './tanker';
 import { createTractorRig, TRACTOR_SPEC } from './tractor';
 import { createKsrtcBusRig, KSRTC_BUS_SPEC } from './ksrtcBus';
@@ -33,6 +36,9 @@ import { VehicleId, VehicleModelRig, VehicleSpec } from './vehicleTypes';
 export const VEHICLE_LIST: VehicleSpec[] = [
   HELICOPTER_SPEC,
   AIRPLANE_SPEC,
+  FIGHTER_JET_SPEC,
+  SUPERSONIC_JET_SPEC,
+  ROCKET_SPEC,
   CAR_SPEC,
   SUV_JEEP_SPEC,
   MOTORBIKE_SPEC,
@@ -59,6 +65,9 @@ export const VEHICLE_SPECS: Record<VehicleId, VehicleSpec> = {
   motorbike: MOTORBIKE_SPEC,
   helicopter: HELICOPTER_SPEC,
   airplane: AIRPLANE_SPEC,
+  'fighter-jet': FIGHTER_JET_SPEC,
+  'supersonic-jet': SUPERSONIC_JET_SPEC,
+  rocket: ROCKET_SPEC,
   autorickshaw: AUTORICKSHAW_SPEC,
   'ksrtc-bus': KSRTC_BUS_SPEC,
   'local-bus': LOCAL_BUS_SPEC,
@@ -119,6 +128,12 @@ export function createVehicleRig(id: VehicleId): VehicleModelRig {
       return createHelicopterRig();
     case 'airplane':
       return createAirplaneRig();
+    case 'fighter-jet':
+      return createFighterJetRig();
+    case 'supersonic-jet':
+      return createSupersonicJetRig();
+    case 'rocket':
+      return createRocketRig();
     case 'autorickshaw':
       return createAutorickshawRig();
     case 'ksrtc-bus':

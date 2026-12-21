@@ -216,6 +216,12 @@ function getVehicleEmoji(id: VehicleId): string {
       return '🚁';
     case 'airplane':
       return '✈️';
+    case 'fighter-jet':
+      return '🛩️';
+    case 'supersonic-jet':
+      return '⚡';
+    case 'rocket':
+      return '🚀';
     case 'car':
       return '🚗';
     case 'suv-jeep':
