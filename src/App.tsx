@@ -640,6 +640,7 @@ export default function App() {
             ),
           );
           pushAppLog('info', 'network', `Download finished (saved locally): ${target.name}`);
+          setRefreshSpotNonce((n) => n + 1);
         }
         return true;
       } catch (err) {

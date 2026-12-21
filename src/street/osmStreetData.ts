@@ -2635,39 +2635,64 @@ async function fetchRawOverpassText(
   const query = buildOverpassQueryForCenter(centerLat, centerLon, radiusMeters);
   const encodedBody = `data=${encodeURIComponent(query)}`;
 
-  for (let idx = 0; idx < OVERPASS_MIRRORS.length; idx++) {
-    if (outerSignal?.aborted) return null;
-    const mirror = OVERPASS_MIRRORS[idx];
-    onStatus?.(`Querying ${mirror.name} (${idx + 1}/${OVERPASS_MIRRORS.length})...`);
-
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 8500);
-    const onOuter = () => controller.abort();
-    outerSignal?.addEventListener('abort', onOuter, { once: true });
-
-    try {
-      const response = await fetch(mirror.url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-          Accept: '*/*',
-        },
-        body: encodedBody,
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-      outerSignal?.removeEventListener('abort', onOuter);
-      if (!response.ok) continue;
-
-      const text = await response.text();
-      if (text.length > 48 && text.trimStart().startsWith('{') && text.includes('"elements"')) {
-        return { text, mirrorName: mirror.name };
+  const runMirrorBatch = async (
+    batch: { name: string; url: string }[],
+    timeoutMs: number,
+  ): Promise<{ text: string; mirrorName: string } | null> => {
+    if (batch.length === 0 || outerSignal?.aborted) return null;
+    const controllers: AbortController[] = [];
+    const onOuter = () => {
+      for (const c of controllers) {
+        if (!c.signal.aborted) c.abort();
       }
+    };
+    outerSignal?.addEventListener('abort', onOuter, { once: true });
+    try {
+      const winner = await Promise.any(
+        batch.map(async (mirror) => {
+          const controller = new AbortController();
+          controllers.push(controller);
+          const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+          try {
+            const response = await fetch(mirror.url, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+                Accept: '*/*',
+              },
+              body: encodedBody,
+              signal: controller.signal,
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const text = await response.text();
+            if (text.length <= 48 || !text.trimStart().startsWith('{') || !text.includes('"elements"')) {
+              throw new Error('Invalid Overpass JSON');
+            }
+            return { text, mirrorName: mirror.name };
+          } finally {
+            window.clearTimeout(timer);
+          }
+        }),
+      );
+      for (const c of controllers) {
+        if (!c.signal.aborted) c.abort();
+      }
+      return winner;
     } catch {
-      clearTimeout(timer);
+      return null;
+    } finally {
       outerSignal?.removeEventListener('abort', onOuter);
     }
-  }
+  };
+
+  onStatus?.('Racing Overpass mirrors...');
+  const fastBatch = await runMirrorBatch(OVERPASS_MIRRORS.slice(0, 3), 8000);
+  if (fastBatch) return fastBatch;
+
+  if (outerSignal?.aborted) return null;
+  onStatus?.('Trying backup Overpass mirrors...');
+  const backupBatch = await runMirrorBatch(OVERPASS_MIRRORS.slice(3), 8500);
+  if (backupBatch) return backupBatch;
 
   if (outerSignal?.aborted) return null;
 
@@ -3101,21 +3126,21 @@ export async function fetchFastOsmRoads(
     return { roads: memCached.roads, mirrorName: memCached.sourceMirror || 'cache' };
   }
 
-  const queryRadius = Math.min(radiusMeters, 780);
+  const queryRadius = Math.min(radiusMeters, 580);
   const sw = localMetersToLatLon(-queryRadius, queryRadius, centerLat, centerLon);
   const ne = localMetersToLatLon(queryRadius, -queryRadius, centerLat, centerLon);
   const query = `[out:json][timeout:6][bbox:${sw.lat.toFixed(6)},${sw.lon.toFixed(6)},${ne.lat.toFixed(6)},${ne.lon.toFixed(6)}];way["highway"]["highway"!~"footway|path|steps|cycleway|bridleway|pedestrian"];out body;>;out skel qt;`;
   const encodedBody = `data=${encodeURIComponent(query)}`;
 
   const controllers: AbortController[] = [];
-  const candidates = OVERPASS_MIRRORS.slice(0, 3);
+  const candidates = OVERPASS_MIRRORS.slice(0, 4);
 
   try {
     const winner = await Promise.any(
       candidates.map(async (mirror) => {
         const ctrl = new AbortController();
         controllers.push(ctrl);
-        const timer = window.setTimeout(() => ctrl.abort(), 5000);
+        const timer = window.setTimeout(() => ctrl.abort(), 6500);
         try {
           const res = await fetch(mirror.url, {
             method: 'POST',

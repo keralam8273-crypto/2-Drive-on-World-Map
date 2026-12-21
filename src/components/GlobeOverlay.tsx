@@ -33,7 +33,6 @@ import {
   subscribeActivityTracker,
 } from '../street/activityTracker';
 import { getAppErrorCount, subscribeAppLogs } from '../street/appLog';
-import { requestPlayerLocation } from '../street/geolocation';
 import {
   ActiveMissionSnapshot,
   BUS_VEHICLE_IDS,
@@ -55,6 +54,7 @@ import {
 } from '../street/vehicles/vehicleRegistry';
 import { DriveCameraMode, TelemetryState } from './GlobeCanvas';
 import InGamePhone, { PhoneAppId } from './InGamePhone';
+import LocationPickerModal from './LocationPickerModal';
 import MiniMapRadar from './MiniMapRadar';
 import SteeringWheel from './SteeringWheel';
 import WorldNavModal from './WorldNavModal';
@@ -449,8 +449,7 @@ export default function GlobeOverlay({
   const [phoneInitialApp, setPhoneInitialApp] = useState<PhoneAppId>('home');
   const [errorCount, setErrorCount] = useState<number>(() => getAppErrorCount());
   const [activitySnap, setActivitySnap] = useState<ActivitySnapshot>(() => getActivitySnapshot());
-  const [locatingMe, setLocatingMe] = useState(false);
-  const [locateError, setLocateError] = useState<string | null>(null);
+  const [locationPickerOpen, setLocationPickerOpen] = useState(false);
   const [activeKeys, setActiveKeys] = useState<DriveInputState>({
     forward: false,
     backward: false,
@@ -471,43 +470,9 @@ export default function GlobeOverlay({
     return subscribeActivityTracker(() => setActivitySnap(getActivitySnapshot()));
   }, []);
 
-  const locatingRef = useRef(false);
-  const locateErrTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (locateErrTimerRef.current !== null) {
-        window.clearTimeout(locateErrTimerRef.current);
-      }
-    };
+  const handleLocateMe = useCallback(() => {
+    setLocationPickerOpen(true);
   }, []);
-
-  const handleLocateMe = useCallback(async () => {
-    if (locatingRef.current) return;
-    locatingRef.current = true;
-    setLocatingMe(true);
-    setLocateError(null);
-    if (locateErrTimerRef.current !== null) {
-      window.clearTimeout(locateErrTimerRef.current);
-      locateErrTimerRef.current = null;
-    }
-
-    const res = await requestPlayerLocation();
-    locatingRef.current = false;
-    setLocatingMe(false);
-
-    if (!res.ok) {
-      setLocateError(res.message);
-      locateErrTimerRef.current = window.setTimeout(() => {
-        setLocateError(null);
-        locateErrTimerRef.current = null;
-      }, 6500);
-      return;
-    }
-
-    // Fly directly to player's real location (no pin dropped) and start driving/flying on it immediately
-    onFlyTo(res.lat, res.lon, 0.000012, false, 'My Location', undefined, true, true);
-  }, [onFlyTo]);
 
   void selectedRegionId;
   void packSizeMb;
@@ -1598,21 +1563,8 @@ export default function GlobeOverlay({
         )}
       </div>
 
-      {/* Persistent Right-Edge Zoom (+ / -) & Pin-Free ME Control: horizontal bar centered at top on short landscape so zero overlap with loading badge or flight controls! */}
+      {/* Persistent Right-Edge Zoom (+ / -) & Location Picker ME Control: horizontal bar centered at top on short landscape so zero overlap with loading badge or flight controls! */}
       <div className="pointer-events-auto fixed top-2 left-1/2 -translate-x-1/2 [@media(min-height:540px)]:top-1/2 [@media(min-height:540px)]:left-auto [@media(min-height:540px)]:right-4 [@media(min-height:540px)]:translate-x-0 [@media(min-height:540px)]:-translate-y-1/2 z-20 flex flex-col items-center [@media(min-height:540px)]:items-end gap-1.5">
-        {locateError && (
-          <div className="max-w-[230px] flex items-center gap-1.5 rounded-lg border border-amber-400/55 bg-[#0a101f]/95 px-2.5 py-1.5 text-[10px] leading-snug font-medium text-amber-200 shadow-xl">
-            <span className="flex-1">{locateError}</span>
-            <button
-              type="button"
-              onClick={() => setLocateError(null)}
-              aria-label="Dismiss location error"
-              className="text-amber-300/80 hover:text-white shrink-0"
-            >
-              <X className="h-3 w-3" aria-hidden="true" />
-            </button>
-          </div>
-        )}
         <div className="flex flex-row [@media(min-height:540px)]:flex-col items-center rounded-xl border border-white/15 bg-[#0a101f]/90 overflow-hidden shadow-xl">
           <button
             type="button"
@@ -1637,17 +1589,12 @@ export default function GlobeOverlay({
           <button
             type="button"
             onClick={handleLocateMe}
-            disabled={locatingMe}
-            aria-label="Locate me and drive on my location"
-            title="Go to my location & drive"
-            className={`h-9 w-9 [@media(min-height:540px)]:h-10 [@media(min-height:540px)]:w-10 flex flex-col items-center justify-center gap-0.5 text-[8px] font-bold tracking-wider transition-colors ${
-              locatingMe
-                ? 'text-sky-300 bg-sky-500/20'
-                : 'text-emerald-300 hover:bg-emerald-500/20 active:bg-emerald-500/30'
-            }`}
+            aria-label="Choose my country, state, or place"
+            title="Choose country, state & place"
+            className="h-9 w-9 [@media(min-height:540px)]:h-10 [@media(min-height:540px)]:w-10 flex flex-col items-center justify-center gap-0.5 text-[8px] font-bold tracking-wider text-emerald-300 hover:bg-emerald-500/20 active:bg-emerald-500/30 transition-colors"
           >
             <LocateFixed className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{locatingMe ? '...' : 'ME'}</span>
+            <span>ME</span>
           </button>
         </div>
       </div>
@@ -1800,6 +1747,39 @@ export default function GlobeOverlay({
           onClearDestination={onClearDestination}
           onPickOnGlobe={onStartGlobePick}
           onClose={() => onSetWorldNavOpen(false)}
+        />
+      )}
+      {/* Step-by-Step Country / State / Place Picker (opened by ME button — no GPS permission needed) */}
+      {locationPickerOpen && (
+        <LocationPickerModal
+          isAir={telemetry.activeVehicleCategory === 'air'}
+          onSelectAndDrive={(spot) => {
+            onFlyTo(
+              spot.lat,
+              spot.lon,
+              spot.scopeLevel === 'country' ? 0.00004 : 0.000014,
+              false,
+              spot.label,
+              spot.localLabel,
+              true,
+              true,
+            );
+          }}
+          onDownloadAndDrive={(location, packMb, scopeLevel) => {
+            void onStartLocationPackDownload(location, packMb, scopeLevel);
+            onFlyTo(
+              location.lat,
+              location.lon,
+              scopeLevel === 'country' ? 0.00004 : 0.000014,
+              false,
+              location.name,
+              location.localLabel,
+              true,
+              true,
+            );
+          }}
+          onOpenWorldMap={() => onSetWorldNavOpen(true)}
+          onClose={() => setLocationPickerOpen(false)}
         />
       )}
     </div>

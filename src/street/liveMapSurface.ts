@@ -134,41 +134,25 @@ export class LiveMapSurface {
 
   private getRingsForDist(camDistMeters: number): RingSpec[] {
     const maxZ = this.layer.maxZoom;
-    // Outer ring keeps the horizon filled with continuous real map tiles (no circle cutout!)
-    const rings: RingSpec[] = [
-      {
-        z: Math.min(13, maxZ),
-        halfExtentM: 12000,
-        y: -0.14,
-        renderOrder: 1,
-        polygonOffsetFactor: -1,
-        label: 'Region',
-      },
-      {
-        z: Math.min(15, maxZ),
-        halfExtentM: 3400,
-        y: -0.08,
-        renderOrder: 2,
-        polygonOffsetFactor: -2,
-        label: 'Town',
-      },
-    ];
+    // Innermost crisp ring loads FIRST so roads under the vehicle appear immediately
+    // without getting starved behind outer horizon tiles.
+    const rings: RingSpec[] = [];
 
-    if (camDistMeters <= 2400) {
+    if (camDistMeters <= 260 && maxZ >= 18) {
       rings.push({
-        z: Math.min(16, maxZ),
-        halfExtentM: 1550,
-        y: -0.04,
-        renderOrder: 3,
-        polygonOffsetFactor: -3,
-        label: 'Roads',
+        z: Math.min(18, maxZ),
+        halfExtentM: 220,
+        y: 0.0,
+        renderOrder: 5,
+        polygonOffsetFactor: -5,
+        label: 'Street Detail',
       });
     }
 
     if (camDistMeters <= 950 && maxZ >= 17) {
       rings.push({
         z: Math.min(17, maxZ),
-        halfExtentM: 760,
+        halfExtentM: 480,
         y: -0.015,
         renderOrder: 4,
         polygonOffsetFactor: -4,
@@ -176,16 +160,35 @@ export class LiveMapSurface {
       });
     }
 
-    if (camDistMeters <= 260 && maxZ >= 18) {
+    if (camDistMeters <= 2400) {
       rings.push({
-        z: Math.min(18, maxZ),
-        halfExtentM: 280,
-        y: 0.0,
-        renderOrder: 5,
-        polygonOffsetFactor: -5,
-        label: 'Street Detail',
+        z: Math.min(16, maxZ),
+        halfExtentM: 950,
+        y: -0.04,
+        renderOrder: 3,
+        polygonOffsetFactor: -3,
+        label: 'Roads',
       });
     }
+
+    rings.push(
+      {
+        z: Math.min(15, maxZ),
+        halfExtentM: 2200,
+        y: -0.08,
+        renderOrder: 2,
+        polygonOffsetFactor: -2,
+        label: 'Town',
+      },
+      {
+        z: Math.min(13, maxZ),
+        halfExtentM: 9000,
+        y: -0.14,
+        renderOrder: 1,
+        polygonOffsetFactor: -1,
+        label: 'Region',
+      },
+    );
 
     return rings;
   }
@@ -386,8 +389,8 @@ export class LiveMapSurface {
         const db = Math.hypot((bb.x0 + bb.x1) * 0.5 - biasX, (bb.z0 + bb.z1) * 0.5 - biasZ);
         return da - db;
       });
-      // Cap tiles per ring to stay ultra smooth on mobile & software WebGL
-      const maxPerRing = ring.z <= 13 ? 16 : ring.z <= 15 ? 25 : 25;
+      // Balanced ring caps keep browser HTTP slots focused on visible tiles under the player
+      const maxPerRing = ring.z <= 13 ? 9 : ring.z <= 16 ? 12 : 9;
       const slice = coords.length > maxPerRing ? coords.slice(0, maxPerRing) : coords;
       for (const c of slice) {
         const entry = this.ensureTile(ring, c.x, c.y, gen);
@@ -405,8 +408,9 @@ export class LiveMapSurface {
       }
     }
 
-    // Background directional preloading: quietly fetch tiles ahead along the facing heading
-    if (!this.forceOffline && navigator.onLine) {
+    // Background directional preloading: only run once visible tiles finish loading
+    // so ahead-preloading never steals bandwidth from the ground right under the vehicle.
+    if (loadingNeeded === 0 && !this.forceOffline && navigator.onLine) {
       const lookAheadDist = Math.min(1800, Math.max(260, 260 + Math.abs(speedMps) * 28));
       const aheadGeo = localMetersToLatLon(
         focusX + fwdX * lookAheadDist,
@@ -415,7 +419,7 @@ export class LiveMapSurface {
         this.anchorLon,
       );
       const preloadZ = Math.min(16, this.layer.maxZoom);
-      const aheadTiles = computeCoveringTiles(aheadGeo.lat, aheadGeo.lon, 520, preloadZ).slice(0, 6);
+      const aheadTiles = computeCoveringTiles(aheadGeo.lat, aheadGeo.lon, 450, preloadZ).slice(0, 4);
       for (const at of aheadTiles) {
         const existingKey = `${this.layer.id}/${preloadZ}/${at.x}/${at.y}`;
         if (visibleKeys.has(existingKey) || this.tiles.has(existingKey)) continue;

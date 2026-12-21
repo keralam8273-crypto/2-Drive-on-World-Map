@@ -169,6 +169,13 @@ function minDistToRoads(x: number, z: number, roads: StreetRoad[]): number {
     for (let j = 1; j < r.points.length; j++) {
       const [x0, z0] = r.points[j - 1];
       const [x1, z1] = r.points[j];
+      const minX = x0 < x1 ? x0 : x1;
+      const maxX = x0 > x1 ? x0 : x1;
+      const minZ = z0 < z1 ? z0 : z1;
+      const maxZ = z0 > z1 ? z0 : z1;
+      if (best < 18 && (x < minX - best || x > maxX + best || z < minZ - best || z > maxZ + best)) {
+        continue;
+      }
       const dx = x1 - x0;
       const dz = z1 - z0;
       const lenSq = dx * dx + dz * dz || 1;
@@ -178,6 +185,17 @@ function minDistToRoads(x: number, z: number, roads: StreetRoad[]): number {
     }
   }
   return best;
+}
+
+function pointInPoly(x: number, z: number, pts: [number, number][]): boolean {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [xi, zi] = pts[i];
+    const [xj, zj] = pts[j];
+    const intersect = zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi + 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
 }
 
 /**
@@ -643,29 +661,25 @@ export class LiveMapOverlays {
     this.buildTreesAndGrass(lat, lon, [], [], region);
     this.onDataUpdated();
 
-    if (forceOffline || typeof navigator === 'undefined' || !navigator.onLine) {
-      this.activeCellKey = cellKey;
-      this.loadingCellKey = '';
-      this.stageLabel = 'Offline map ready';
-      return;
-    }
-
+    const isOffline = forceOffline || typeof navigator === 'undefined' || !navigator.onLine;
     let gotFastRoads = false;
     let gotFullOsm = false;
     let fastRoadsRef: StreetRoad[] = [];
 
-    // 3. STAGE 1 (FAST ROAD-ONLY RACE, real curved OSM roads straight over the map tile!)
-    void fetchFastOsmRoads(lat, lon, WORLD_DATA_RADIUS_M, region, forceOffline).then((fast) => {
-      if (this.disposed || myGen !== this.loadGen || !fast || fast.roads.length === 0 || gotFullOsm) return;
-      gotFastRoads = true;
-      fastRoadsRef = fast.roads;
-      this.stageLabel = `Live roads (${fast.mirrorName})`;
-      this.applyRoadsStage(fast.roads, region, [], playerX, playerZ);
-      this.buildTreesAndGrass(lat, lon, fast.roads, [], region);
-      this.onDataUpdated();
-    });
+    // 3. STAGE 1 (FAST ROAD-ONLY RACE when online — real curved OSM roads straight over the map tile!)
+    if (!isOffline) {
+      void fetchFastOsmRoads(lat, lon, WORLD_DATA_RADIUS_M, region, forceOffline).then((fast) => {
+        if (this.disposed || myGen !== this.loadGen || !fast || fast.roads.length === 0 || gotFullOsm) return;
+        gotFastRoads = true;
+        fastRoadsRef = fast.roads;
+        this.stageLabel = `Live roads (${fast.mirrorName})`;
+        this.applyRoadsStage(fast.roads, region, [], playerX, playerZ);
+        this.buildTreesAndGrass(lat, lon, fast.roads, [], region);
+        this.onDataUpdated();
+      });
+    }
 
-    // 4. STAGE 2 (FULL OSM: exact real roads, buildings, POIs, highway shields, symbols, airports/lighthouses/windmills)
+    // 4. STAGE 2 (FULL OSM — reads IndexedDB cache locally even when offline, then live Overpass when online)
     void (async () => {
       try {
         const data = await fetchOsmStreetData(
@@ -681,8 +695,9 @@ export class LiveMapOverlays {
         this.activeCellKey = cellKey;
         this.loadingCellKey = '';
 
-        // Strictly avoid replacing real curved OSM roads with fake procedural square grid roads!
-        const isLiveOsm = data.source === 'map-direct';
+        // Accept BOTH real Overpass OSM ('overpass' — live OR downloaded offline cache!) and 'map-direct'.
+        // Only reject synthetic 'procedural' square grids so fake roads never overwrite real map tiles.
+        const isLiveOsm = data.source === 'overpass' || data.source === 'map-direct';
         const safeData: StreetWorldData = isLiveOsm
           ? data
           : {
@@ -693,10 +708,12 @@ export class LiveMapOverlays {
             };
 
         this.stageLabel = isLiveOsm
-          ? 'Live OSM + symbols'
+          ? `${isOffline ? 'Cached OSM' : 'Live OSM'} · ${safeData.buildings.length} bldgs`
           : gotFastRoads
             ? 'Live roads active'
-            : 'Map tiles ready';
+            : isOffline
+              ? 'Offline map ready'
+              : 'Map tiles ready';
         this.applyStreetData(lat, lon, safeData, syncElev, region, playerX, playerZ);
 
         // Record real elevation source metadata without rendering any murky green mesh over the car
@@ -823,11 +840,11 @@ export class LiveMapOverlays {
     // 3c. Roadside Bus Stop Shelters (zero people!)
     this.buildBusStops(data.roads);
 
-    // 4. Instant Lush Grass Clumps & Regional Trees/Palms (strictly clear of roads & buildings)
-    this.buildTreesAndGrass(lat, lon, data.roads, data.buildings, region);
+    // 4. Instant Lush Grass Clumps & Regional Trees/Palms aligned to real OSM trees & green polygons
+    this.buildTreesAndGrass(lat, lon, data.roads, data.buildings, region, data.treePoints, data.polygons);
 
-    // 5. Progressive 3D Buildings (pushed strictly clear of roads so no road is ever blocked!)
-    this.buildBuildingsOverlay(data.buildings, data.roads, region);
+    // 5. Locally extracted 3D Buildings built directly from real OSM footprints & landmark types
+    this.buildBuildingsOverlay(data.buildings, data.roads, region, playerX - this.chunkOffsetX, playerZ - this.chunkOffsetZ);
 
     // 6. Copied Map Symbol Signboards & Place Name Boards (police, hospital, fuel, school, etc.)
     this.buildPoiSignboards(data);
@@ -851,12 +868,26 @@ export class LiveMapOverlays {
     roads: StreetRoad[],
     buildings: StreetBuilding[],
     region: RegionProfile,
+    treePoints: [number, number][] = [],
+    polygons: { points: [number, number][]; kind: string }[] = [],
   ): void {
     this.clearGroup(this.foliageGroup);
     const seedBase = Math.abs(Math.floor(lat * 10000) * 73856093 ^ Math.floor(lon * 10000) * 19349663) || 17;
     const rand = (idx: number) => {
       const s = Math.sin(seedBase + idx * 12.9898) * 43758.5453;
       return s - Math.floor(s);
+    };
+
+    const waterPolys = polygons.filter((p) => p.kind === 'water' && p.points.length >= 3);
+    const greenPolys = polygons.filter(
+      (p) => (p.kind === 'forest' || p.kind === 'park' || p.kind === 'grass' || p.kind === 'farmland') && p.points.length >= 3,
+    );
+
+    const isInWater = (x: number, z: number): boolean => {
+      for (let i = 0; i < waterPolys.length; i++) {
+        if (pointInPoly(x, z, waterPolys[i].points)) return true;
+      }
+      return false;
     };
 
     const isInsideAnyBuilding = (x: number, z: number): boolean => {
@@ -882,17 +913,77 @@ export class LiveMapOverlays {
     const isPalmZone =
       this.zone === 'india' || this.zone === 'thailand' || region.treeType === 'coconut-palm' || region.treeType === 'date-palm' || Math.abs(lat) < 23;
 
-    // Collect roadside + open-area candidates
+    // Collect real OSM trees, green-polygon foliage, roadside & open-area candidates
     const treeMatrices: THREE.Matrix4[] = [];
     const palmMatrices: THREE.Matrix4[] = [];
     const grassMatrices: THREE.Matrix4[] = [];
     const dummy = new THREE.Object3D();
 
-    const maxTrees = 140;
-    const maxGrass = 240;
+    const maxTrees = 180;
+    const maxGrass = 260;
+
+    // 0a. Exact real OpenStreetMap natural=tree points mapped directly onto the globe tile
+    let cursor = 1;
+    for (let i = 0; i < treePoints.length && treeMatrices.length + palmMatrices.length < maxTrees; i++) {
+      const [tx, tz] = treePoints[i];
+      if (Math.hypot(tx, tz) > WORLD_DATA_RADIUS_M * 0.94) continue;
+      if (isInWater(tx, tz) || isInsideAnyBuilding(tx, tz)) continue;
+      if (roads.length > 0 && minDistToRoads(tx, tz, roads) < 3.6) continue;
+      dummy.position.set(tx, 0, tz);
+      dummy.rotation.set(0, rand(cursor++) * Math.PI * 2, 0);
+      dummy.scale.setScalar(0.85 + rand(cursor++) * 0.6);
+      dummy.updateMatrix();
+      if (isPalmZone && rand(cursor++) > 0.45 && palmMatrices.length < 75) {
+        palmMatrices.push(dummy.matrix.clone());
+      } else if (treeMatrices.length < maxTrees) {
+        treeMatrices.push(dummy.matrix.clone());
+      }
+    }
+
+    // 0b. Fill real OSM forest / park / grass / farmland polygons with lush matched foliage
+    for (let pIdx = 0; pIdx < greenPolys.length && treeMatrices.length < maxTrees; pIdx++) {
+      const poly = greenPolys[pIdx];
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (let j = 0; j < poly.points.length; j++) {
+        const [px, pz] = poly.points[j];
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (pz < minZ) minZ = pz;
+        if (pz > maxZ) maxZ = pz;
+      }
+      const isDense = poly.kind === 'forest' || poly.kind === 'park';
+      const attempts = isDense ? 24 : 14;
+      for (let a = 0; a < attempts; a++) {
+        const tx = minX + rand(cursor++) * (maxX - minX);
+        const tz = minZ + rand(cursor++) * (maxZ - minZ);
+        if (Math.hypot(tx, tz) > WORLD_DATA_RADIUS_M * 0.92) continue;
+        if (!pointInPoly(tx, tz, poly.points)) continue;
+        if (isInWater(tx, tz) || isInsideAnyBuilding(tx, tz)) continue;
+        if (roads.length > 0 && minDistToRoads(tx, tz, roads) < 5.0) continue;
+        dummy.position.set(tx, 0, tz);
+        dummy.rotation.set(0, rand(cursor++) * Math.PI * 2, 0);
+        if (poly.kind === 'grass' || poly.kind === 'farmland') {
+          if (grassMatrices.length < maxGrass) {
+            dummy.scale.setScalar(0.95 + rand(cursor++) * 1.15);
+            dummy.updateMatrix();
+            grassMatrices.push(dummy.matrix.clone());
+          }
+        } else {
+          dummy.scale.setScalar(0.85 + rand(cursor++) * 0.72);
+          dummy.updateMatrix();
+          if (isPalmZone && rand(cursor++) > 0.5 && palmMatrices.length < 75) {
+            palmMatrices.push(dummy.matrix.clone());
+          } else if (treeMatrices.length < maxTrees) {
+            treeMatrices.push(dummy.matrix.clone());
+          }
+        }
+      }
+    }
 
     // 1. Place scenic trees & grass neatly along road verges first (so driving immediately looks alive!)
-    let cursor = 1;
     for (let rIdx = 0; rIdx < roads.length; rIdx++) {
       const r = roads[rIdx];
       if (r.tier === 'footpath' || r.points.length < 2) continue;
@@ -913,7 +1004,7 @@ export class LiveMapOverlays {
           const tx = x0 + dx * t + nx * side * (verge + rand(cursor++) * 5.0);
           const tz = z0 + dz * t + nz * side * (verge + rand(cursor++) * 5.0);
           if (Math.hypot(tx, tz) > WORLD_DATA_RADIUS_M * 0.92) continue;
-          if (isInsideAnyBuilding(tx, tz)) continue;
+          if (isInWater(tx, tz) || isInsideAnyBuilding(tx, tz)) continue;
           if (minDistToRoads(tx, tz, roads) < verge - 0.8) continue;
 
           const scale = 0.8 + rand(cursor++) * 0.65;
@@ -934,7 +1025,7 @@ export class LiveMapOverlays {
           const gx = x0 + dx * t + nx * side * (verge - 1.2 + rand(cursor++) * 6.5);
           const gz = z0 + dz * t + nz * side * (verge - 1.2 + rand(cursor++) * 6.5);
           if (Math.hypot(gx, gz) > WORLD_DATA_RADIUS_M * 0.92) continue;
-          if (isInsideAnyBuilding(gx, gz)) continue;
+          if (isInWater(gx, gz) || isInsideAnyBuilding(gx, gz)) continue;
           if (minDistToRoads(gx, gz, roads) < verge - 2.2) continue;
           dummy.position.set(gx, 0, gz);
           dummy.rotation.set(0, rand(cursor++) * Math.PI * 2, 0);
@@ -951,7 +1042,7 @@ export class LiveMapOverlays {
       const rad = 18 + Math.sqrt(rand(cursor++)) * 340;
       const tx = Math.cos(ang) * rad;
       const tz = Math.sin(ang) * rad;
-      if (isInsideAnyBuilding(tx, tz)) continue;
+      if (isInWater(tx, tz) || isInsideAnyBuilding(tx, tz)) continue;
       if (minDistToRoads(tx, tz, roads) < 8.0) continue;
       const scale = 0.78 + rand(cursor++) * 0.78;
       dummy.position.set(tx, 0, tz);
@@ -970,7 +1061,7 @@ export class LiveMapOverlays {
       const rad = 10 + Math.sqrt(rand(cursor++)) * 280;
       const gx = Math.cos(ang) * rad;
       const gz = Math.sin(ang) * rad;
-      if (isInsideAnyBuilding(gx, gz)) continue;
+      if (isInWater(gx, gz) || isInsideAnyBuilding(gx, gz)) continue;
       if (minDistToRoads(gx, gz, roads) < 5.5) continue;
       dummy.position.set(gx, 0, gz);
       dummy.rotation.set(0, rand(cursor++) * Math.PI * 2, 0);
@@ -1042,102 +1133,302 @@ export class LiveMapOverlays {
   }
 
   /**
-   * Renders clean 3D buildings pushed strictly clear of roads so no road is ever blocked.
+   * Builds real 3D buildings locally from each OSM polygon footprint, identifying
+   * mosques (dome + minaret), churches (steeple + cross), temples (stepped spire),
+   * hospitals (red cross), schools, shops/commercial blocks, and houses with matched roofs.
    */
   private buildBuildingsOverlay(
     buildings: StreetBuilding[],
     roads: StreetRoad[],
     region: RegionProfile,
+    focusX = 0,
+    focusZ = 0,
   ): void {
     this.clearGroup(this.buildingsGroup);
     if (buildings.length === 0) return;
 
     const wallPalette = region.wallPalette.length > 0
       ? region.wallPalette
-      : ['#e2d9c8', '#e5e7eb', '#f1e3d3', '#dbeafe', '#fde68a', '#cbd5e1'];
+      : ['#efe7d8', '#e5e7eb', '#f3e5d8', '#e0ecff', '#fef0c7', '#dce2ea'];
     const roofPalette = region.roofPalette.length > 0
       ? region.roofPalette
-      : ['#b45309', '#991b1b', '#334155', '#475569', '#7c2d12'];
+      : ['#9a3412', '#991b1b', '#475569', '#334155', '#7c2d12'];
 
-    const unitBox = new THREE.BoxGeometry(1, 1, 1);
-    unitBox.translate(0, 0.5, 0);
-    const dummy = new THREE.Object3D();
+    const createWallTexture = (): THREE.CanvasTexture => {
+      const c = document.createElement('canvas');
+      c.width = 64;
+      c.height = 64;
+      const ctx = c.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, 64, 64);
+        // Subtle floor band
+        ctx.fillStyle = 'rgba(0,0,0,0.08)';
+        ctx.fillRect(0, 0, 64, 4);
+        ctx.fillRect(0, 32, 64, 3);
+        // Crisp paired windows
+        ctx.fillStyle = 'rgba(30,41,59,0.52)';
+        for (const wy of [10, 42]) {
+          for (const wx of [8, 26, 44]) {
+            ctx.fillRect(wx, wy, 12, 14);
+          }
+        }
+        ctx.fillStyle = 'rgba(186,230,253,0.45)';
+        for (const wy of [12, 44]) {
+          for (const wx of [10, 28, 46]) {
+            ctx.fillRect(wx, wy, 8, 5);
+          }
+        }
+      }
+      const t = new THREE.CanvasTexture(c);
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.wrapS = THREE.RepeatWrapping;
+      t.wrapT = THREE.RepeatWrapping;
+      t.repeat.set(0.14, 0.14);
+      return t;
+    };
 
+    const wallTex = createWallTexture();
     const bodyMats = wallPalette.map(
-      (hex) => new THREE.MeshStandardMaterial({ color: hex, roughness: 0.78, metalness: 0.05 }),
+      (hex) =>
+        new THREE.MeshStandardMaterial({
+          color: hex,
+          map: wallTex,
+          roughness: 0.78,
+          metalness: 0.05,
+        }),
     );
     const roofMats = roofPalette.map(
-      (hex) => new THREE.MeshStandardMaterial({ color: hex, roughness: 0.72, metalness: 0.1 }),
+      (hex) => new THREE.MeshStandardMaterial({ color: hex, roughness: 0.72, metalness: 0.08 }),
     );
+    const whiteMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.65, metalness: 0.04 });
+    const mosqueGreenMat = new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.42, metalness: 0.18 });
+    const templeGoldMat = new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.48, metalness: 0.25 });
+    const crossRedMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45, metalness: 0.08 });
+    const slateMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.65, metalness: 0.12 });
+    const schoolMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, map: wallTex, roughness: 0.76, metalness: 0.04 });
 
-    const bodyBuckets: THREE.Matrix4[][] = wallPalette.map(() => []);
-    const roofBuckets: THREE.Matrix4[][] = roofPalette.map(() => []);
+    // Sort closest to player first so immediate neighborhood buildings ALWAYS build first
+    const ranked = buildings
+      .map((b) => {
+        let cx = 0;
+        let cz = 0;
+        for (let j = 0; j < b.points.length; j++) {
+          cx += b.points[j][0];
+          cz += b.points[j][1];
+        }
+        cx /= Math.max(1, b.points.length);
+        cz /= Math.max(1, b.points.length);
+        return { b, cx, cz, distSq: (cx - focusX) * (cx - focusX) + (cz - focusZ) * (cz - focusZ) };
+      })
+      .sort((a, b) => a.distSq - b.distSq);
 
-    const cap = Math.min(260, buildings.length);
+    const cap = Math.min(450, ranked.length);
+    let builtCount = 0;
+    const isPitchedZone = region.residentialRoof !== 'flat';
+
     for (let i = 0; i < cap; i++) {
-      const b = buildings[i];
+      const { b, cx, cz } = ranked[i];
       if (b.points.length < 3) continue;
-      let cx = 0;
-      let cz = 0;
+
       let minX = Infinity;
       let maxX = -Infinity;
       let minZ = Infinity;
       let maxZ = -Infinity;
-      for (const [px, pz] of b.points) {
-        cx += px;
-        cz += pz;
+      for (let j = 0; j < b.points.length; j++) {
+        const [px, pz] = b.points[j];
         if (px < minX) minX = px;
         if (px > maxX) maxX = px;
         if (pz < minZ) minZ = pz;
         if (pz > maxZ) maxZ = pz;
       }
-      cx /= b.points.length;
-      cz /= b.points.length;
 
-      const w = Math.max(4.8, Math.min(34, maxX - minX));
-      const d = Math.max(4.8, Math.min(34, maxZ - minZ));
-      const h = Math.max(4.2, Math.min(32, b.height || 6.5));
+      const rawW = maxX - minX;
+      const rawD = maxZ - minZ;
+      if (rawW < 1.2 || rawD < 1.2) continue;
 
-      // Never place a building blocking or overhanging any road!
-      if (minDistToRoads(cx, cz, roads) < Math.max(7.5, Math.max(w, d) * 0.5 + 4.5)) continue;
+      // Only skip if centroid is literally on top of a road centerline (OSM parser already nudges footprints clear)
+      if (roads.length > 0 && minDistToRoads(cx, cz, roads) < 3.4) continue;
 
-      const p0 = b.points[0];
-      const p1 = b.points[1];
-      const yaw = Math.atan2(p1[0] - p0[0], p1[1] - p0[1]);
+      const sym = b.symbolKind;
+      const kind = b.kind;
+      const isMosque = kind === 'mosque' || sym === 'mosque';
+      const isChurch = kind === 'church' || sym === 'church';
+      const isTemple = kind === 'temple' || sym === 'temple';
+      const isHospital = kind === 'hospital' || sym === 'hospital';
+      const isSchool = kind === 'school' || sym === 'school';
+      const isFuel = sym === 'fuel';
+      const isTall = (b.levels >= 3 || b.height >= 10) && !isFuel;
 
-      dummy.position.set(cx, 0, cz);
-      dummy.rotation.set(0, yaw, 0);
-      dummy.scale.set(w, h, d);
-      dummy.updateMatrix();
-      bodyBuckets[i % wallPalette.length].push(dummy.matrix.clone());
+      const h = Math.max(
+        isFuel ? 4.4 : 4.0,
+        Math.min(isTall ? 46 : 26, b.height || (isMosque || isChurch || isTemple ? 9.5 : 6.2)),
+      );
 
-      dummy.position.set(cx, h, cz);
-      dummy.scale.set(w + 0.55, Math.min(1.6, 0.55 + h * 0.06), d + 0.55);
-      dummy.updateMatrix();
-      roofBuckets[i % roofPalette.length].push(dummy.matrix.clone());
+      // Build exact real OSM polygon shape in (x, -z) so rotateX(-PI/2) maps to (x, +height, +z)
+      const cleaned: [number, number][] = [];
+      for (let j = 0; j < b.points.length; j++) {
+        const pt = b.points[j];
+        const prev = cleaned[cleaned.length - 1];
+        if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 0.35) {
+          cleaned.push(pt);
+        }
+      }
+      if (cleaned.length > 2) {
+        const first = cleaned[0];
+        const last = cleaned[cleaned.length - 1];
+        if (Math.hypot(first[0] - last[0], first[1] - last[1]) < 0.35) {
+          cleaned.pop();
+        }
+      }
+      if (cleaned.length < 3 || cleaned.length > 48) continue;
+
+      const shape = new THREE.Shape();
+      shape.moveTo(cleaned[0][0], -cleaned[0][1]);
+      for (let j = 1; j < cleaned.length; j++) {
+        shape.lineTo(cleaned[j][0], -cleaned[j][1]);
+      }
+      shape.closePath();
+
+      let wallMat = bodyMats[(b.colorIndex ?? i) % bodyMats.length];
+      let roofMat = roofMats[(b.colorIndex ?? i) % roofMats.length];
+      if (isMosque || isChurch || isHospital) {
+        wallMat = whiteMat;
+      } else if (isTemple) {
+        wallMat = schoolMat;
+      } else if (isSchool) {
+        wallMat = schoolMat;
+      }
+      if (isMosque) roofMat = mosqueGreenMat;
+      else if (isTemple) roofMat = templeGoldMat;
+      else if (isHospital) roofMat = slateMat;
+      else if (isFuel) roofMat = crossRedMat;
+
+      try {
+        const extrudeGeo = new THREE.ExtrudeGeometry(shape, {
+          depth: isFuel ? 0.9 : h,
+          bevelEnabled: false,
+          curveSegments: 1,
+        });
+        extrudeGeo.rotateX(-Math.PI / 2);
+        const wallMesh = new THREE.Mesh(extrudeGeo, wallMat);
+        if (isFuel) wallMesh.position.y = h - 0.9;
+        wallMesh.castShadow = builtCount < 140;
+        wallMesh.receiveShadow = true;
+        this.buildingsGroup.add(wallMesh);
+
+        // Matched polygon roof slab so every building silhouette reads cleanly from orbit & street level
+        const roofGeo = new THREE.ShapeGeometry(shape);
+        roofGeo.rotateX(-Math.PI / 2);
+        const roofMesh = new THREE.Mesh(roofGeo, roofMat);
+        roofMesh.position.y = h + 0.08;
+        roofMesh.receiveShadow = true;
+        this.buildingsGroup.add(roofMesh);
+
+        // Pitched pyramidal cap for smaller residential houses in sloped/tiled regions
+        const span = Math.min(rawW, rawD);
+        if (
+          !isMosque &&
+          !isChurch &&
+          !isTemple &&
+          !isHospital &&
+          !isFuel &&
+          !isTall &&
+          (isPitchedZone || kind === 'house') &&
+          cleaned.length <= 8 &&
+          span >= 4.0 &&
+          span <= 18
+        ) {
+          const ridgeH = Math.min(2.6, Math.max(1.1, span * 0.22));
+          const hipGeo = new THREE.ConeGeometry(Math.hypot(rawW, rawD) * 0.38, ridgeH, 4);
+          hipGeo.rotateY(Math.PI / 4);
+          const hipMesh = new THREE.Mesh(hipGeo, roofMat);
+          hipMesh.position.set(cx, h + ridgeH * 0.5, cz);
+          hipMesh.scale.set(rawW / Math.max(1, rawD) > 1.25 ? 1.15 : 0.95, 1, rawD / Math.max(1, rawW) > 1.25 ? 1.15 : 0.95);
+          this.buildingsGroup.add(hipMesh);
+        }
+
+        // Fuel canopy support columns
+        if (isFuel) {
+          const colGeo = new THREE.CylinderGeometry(0.24, 0.26, h - 0.9, 6);
+          for (const sx of [-0.32, 0.32]) {
+            for (const sz of [-0.28, 0.28]) {
+              const col = new THREE.Mesh(colGeo, whiteMat);
+              col.position.set(cx + rawW * sx, (h - 0.9) * 0.5, cz + rawD * sz);
+              this.buildingsGroup.add(col);
+            }
+          }
+        }
+
+        // Identified landmark roof features built locally on each real OSM footprint
+        if (isMosque) {
+          const domeR = Math.max(2.2, Math.min(5.2, span * 0.3));
+          const dome = new THREE.Mesh(
+            new THREE.SphereGeometry(domeR, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.52),
+            mosqueGreenMat,
+          );
+          dome.position.set(cx, h, cz);
+          this.buildingsGroup.add(dome);
+
+          const finial = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 1.8, 6), templeGoldMat);
+          finial.position.set(cx, h + domeR + 0.8, cz);
+          this.buildingsGroup.add(finial);
+
+          const minaretH = h + 8.5;
+          const minaret = new THREE.Mesh(new THREE.CylinderGeometry(0.58, 0.82, minaretH, 8), whiteMat);
+          minaret.position.set(cx + rawW * 0.36, minaretH * 0.5, cz + rawD * 0.36);
+          this.buildingsGroup.add(minaret);
+
+          const mCap = new THREE.Mesh(new THREE.ConeGeometry(0.75, 2.2, 8), mosqueGreenMat);
+          mCap.position.set(cx + rawW * 0.36, minaretH + 1.0, cz + rawD * 0.36);
+          this.buildingsGroup.add(mCap);
+        } else if (isChurch) {
+          const towerH = h + 9.0;
+          const tower = new THREE.Mesh(new THREE.BoxGeometry(2.4, towerH, 2.4), whiteMat);
+          tower.position.set(cx, towerH * 0.5, cz);
+          this.buildingsGroup.add(tower);
+          const spire = new THREE.Mesh(new THREE.ConeGeometry(1.5, 4.2, 4), slateMat);
+          spire.position.set(cx, towerH + 2.1, cz);
+          this.buildingsGroup.add(spire);
+          const crossV = new THREE.Mesh(new THREE.BoxGeometry(0.22, 2.0, 0.22), templeGoldMat);
+          crossV.position.set(cx, towerH + 4.9, cz);
+          const crossH = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.22, 0.22), templeGoldMat);
+          crossH.position.set(cx, towerH + 5.2, cz);
+          this.buildingsGroup.add(crossV, crossH);
+        } else if (isTemple) {
+          let curY = h;
+          let stepW = Math.max(2.6, Math.min(6.4, span * 0.42));
+          for (let tier = 0; tier < 3; tier++) {
+            const tierH = 1.9;
+            const block = new THREE.Mesh(new THREE.BoxGeometry(stepW, tierH, stepW), templeGoldMat);
+            block.position.set(cx, curY + tierH * 0.5, cz);
+            this.buildingsGroup.add(block);
+            curY += tierH;
+            stepW *= 0.68;
+          }
+          const kalasam = new THREE.Mesh(new THREE.ConeGeometry(0.65, 1.8, 6), templeGoldMat);
+          kalasam.position.set(cx, curY + 0.9, cz);
+          this.buildingsGroup.add(kalasam);
+        } else if (isHospital) {
+          const barA = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.45, 1.2), crossRedMat);
+          barA.position.set(cx, h + 0.35, cz);
+          const barB = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.45, 4.2), crossRedMat);
+          barB.position.set(cx, h + 0.35, cz);
+          this.buildingsGroup.add(barA, barB);
+        }
+
+        builtCount++;
+      } catch {
+        // Fallback box if an irregular polygon fails triangulation
+        const fallback = new THREE.Mesh(
+          new THREE.BoxGeometry(Math.max(4, Math.min(34, rawW)), h, Math.max(4, Math.min(34, rawD))),
+          wallMat,
+        );
+        fallback.position.set(cx, h * 0.5, cz);
+        this.buildingsGroup.add(fallback);
+        builtCount++;
+      }
     }
-
-    bodyBuckets.forEach((mats, idx) => {
-      if (mats.length === 0) return;
-      const inst = new THREE.InstancedMesh(unitBox.clone(), bodyMats[idx], mats.length);
-      inst.castShadow = true;
-      inst.receiveShadow = true;
-      for (let i = 0; i < mats.length; i++) inst.setMatrixAt(i, mats[i]);
-      inst.instanceMatrix.needsUpdate = true;
-      this.buildingsGroup.add(inst);
-    });
-
-    roofBuckets.forEach((mats, idx) => {
-      if (mats.length === 0) return;
-      const inst = new THREE.InstancedMesh(unitBox.clone(), roofMats[idx], mats.length);
-      inst.castShadow = true;
-      inst.receiveShadow = true;
-      for (let i = 0; i < mats.length; i++) inst.setMatrixAt(i, mats[i]);
-      inst.instanceMatrix.needsUpdate = true;
-      this.buildingsGroup.add(inst);
-    });
-
-    unitBox.dispose();
   }
 
   /**
