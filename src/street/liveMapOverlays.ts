@@ -15,6 +15,7 @@ import {
   getCachedLiveOsmSync,
   StreetBuilding,
   StreetRoad,
+  StreetWaterway,
   StreetWorldData,
 } from './osmStreetData';
 import { classifyCountryZone, classifyRegion, CountryVehicleZone, RegionProfile } from './regionProfile';
@@ -88,6 +89,18 @@ type AmbientVehicleKind =
   | 'taxi';
 
 type TrainKind = 'vande-bharat' | 'metro' | 'passenger' | 'goods';
+
+interface AnimatedBoat {
+  group: THREE.Group;
+  path: [number, number][];
+  cumDist: number[];
+  totalLen: number;
+  dist: number;
+  dir: 1 | -1;
+  speed: number;
+  bobPhase: number;
+  isRiver: boolean;
+}
 
 interface AnimatedTrain {
   group: THREE.Group;
@@ -449,10 +462,17 @@ export class LiveMapOverlays {
   private lighthouseBeacons: THREE.Object3D[] = [];
   private airportLoops: AirportPlaneLoop[] = [];
   private trains: AnimatedTrain[] = [];
+  private boats: AnimatedBoat[] = [];
+  private waterWaveTextures: THREE.CanvasTexture[] = [];
+  private externalWaterCheck: ((worldX: number, worldZ: number) => boolean) | null = null;
   private crossingGates: CrossingGateRef[] = [];
   private colliderPool: ColliderBox[] = [];
   private elapsedSec = 0;
   private onDataUpdated: () => void;
+
+  public setExternalWaterCheck(fn: ((worldX: number, worldZ: number) => boolean) | null): void {
+    this.externalWaterCheck = fn;
+  }
 
   private lastPlaceInfo: PlaceBoardInfo | null = null;
 
@@ -891,8 +911,18 @@ export class LiveMapOverlays {
         this.hasLoadedData = true;
         this.recomputeChunkOffset();
         this.stageLabel = `Live roads (${fast.mirrorName})`;
-        this.applyRoadsStage(fast.roads, region, [], playerX, playerZ);
-        this.buildTreesAndGrass(this.dataCenterLat, this.dataCenterLon, fast.roads, [], region);
+        this.applyRoadsStage(fast.roads, region, [], playerX, playerZ, fast.railways || []);
+        this.buildWaterWavesAndBoats(fast.polygons || [], fast.waterways || []);
+        this.buildTreesAndGrass(
+          this.dataCenterLat,
+          this.dataCenterLon,
+          fast.roads,
+          [],
+          region,
+          [],
+          fast.polygons || [],
+          fast.waterways || [],
+        );
         this.onDataUpdated();
       });
     }
@@ -985,6 +1015,8 @@ export class LiveMapOverlays {
     this.signalStops = [];
     this.ambientVehicles = [];
     this.trains = [];
+    this.boats = [];
+    this.waterWaveTextures = [];
     this.crossingGates = [];
 
     // Strictly flat black asphalt roads + lines + side footpaths + guard rails
@@ -1047,13 +1079,18 @@ export class LiveMapOverlays {
     this.lighthouseBeacons = [];
     this.airportLoops = [];
     this.trains = [];
+    this.boats = [];
+    this.waterWaveTextures = [];
     this.crossingGates = [];
 
     // 1. Subtle NASA/Terrarium Elevation Relief outside road corridors (roads remain 100% level!)
     this.buildFlatSafeTerrainRelief(elevation, data.roads);
 
-    // 2. Crisp Flat Black Asphalt Roads + Lines + Side Footpaths + Guard Rails
+    // 2. Crisp Continuous Miter-Joined Ribbon Roads + Lines + Side Footpaths + Guard Rails
     this.buildRoadsOverlay(data.roads);
+
+    // 2a. Animated Water Waves & Cruising Boats on real OSM rivers, lakes, backwaters & coastlines
+    this.buildWaterWavesAndBoats(data.polygons, data.waterways);
 
     // 2b. Railway Lines + Ballast + Sleepers + Steel Rails + Animated Trains + Automatic Level Crossings
     this.buildRailwaysAndCrossingsOverlay(data.railways, data.roads, data.buildings);
@@ -1073,8 +1110,17 @@ export class LiveMapOverlays {
     // 3c. Roadside Bus Stop Shelters (zero people!)
     this.buildBusStops(data.roads);
 
-    // 4. Instant Lush Grass Clumps & Regional Trees/Palms aligned to real OSM trees & green polygons
-    this.buildTreesAndGrass(lat, lon, data.roads, data.buildings, region, data.treePoints, data.polygons);
+    // 4. Instant Lush Grass Clumps & Regional Trees/Palms strictly OFF water/rivers/sea tiles
+    this.buildTreesAndGrass(
+      this.dataCenterLat,
+      this.dataCenterLon,
+      data.roads,
+      data.buildings,
+      region,
+      data.treePoints,
+      data.polygons,
+      data.waterways,
+    );
 
     // 5. Locally extracted 3D Buildings built directly from real OSM footprints & landmark types
     this.buildBuildingsOverlay(data.buildings, data.roads, region, playerX - this.chunkOffsetX, playerZ - this.chunkOffsetZ);
@@ -1103,6 +1149,7 @@ export class LiveMapOverlays {
     region: RegionProfile,
     treePoints: [number, number][] = [],
     polygons: { points: [number, number][]; kind: string }[] = [],
+    waterways: StreetWaterway[] = [],
   ): void {
     this.clearGroup(this.foliageGroup);
     const seedBase = Math.abs(Math.floor(lat * 10000) * 73856093 ^ Math.floor(lon * 10000) * 19349663) || 17;
@@ -1119,6 +1166,29 @@ export class LiveMapOverlays {
     const isInWater = (x: number, z: number): boolean => {
       for (let i = 0; i < waterPolys.length; i++) {
         if (pointInPoly(x, z, waterPolys[i].points)) return true;
+      }
+      // Keep trees & grass completely out of rivers, canals, streams & coastline edges
+      for (let w = 0; w < waterways.length; w++) {
+        const ww = waterways[w];
+        const minClear = Math.max(7.5, ww.width * 0.85 + 4.5);
+        const minClearSq = minClear * minClear;
+        for (let j = 1; j < ww.points.length; j++) {
+          const [ax, az] = ww.points[j - 1];
+          const [bx, bz] = ww.points[j];
+          const dx = bx - ax;
+          const dz = bz - az;
+          const lenSq = dx * dx + dz * dz;
+          const t = lenSq > 0.01 ? Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / lenSq)) : 0;
+          const px = ax + dx * t;
+          const pz = az + dz * t;
+          const ex = x - px;
+          const ez = z - pz;
+          if (ex * ex + ez * ez < minClearSq) return true;
+        }
+      }
+      // Check actual rendered OSM map tile pixels for blue sea/ocean/river water
+      if (this.externalWaterCheck && this.externalWaterCheck(x + this.chunkOffsetX, z + this.chunkOffsetZ)) {
+        return true;
       }
       return false;
     };
@@ -2403,26 +2473,88 @@ export class LiveMapOverlays {
     const fpVerts: number[] = [];
     const fpIdx: number[] = [];
 
-    const pushFlatQuad = (
+    // Continuous miter-joined ribbon builder: eliminates ALL corner gaps, jagged triangles, and slab seams!
+    const pushRibbonPolyline = (
       verts: number[],
       idx: number[],
-      x0: number,
-      z0: number,
-      x1: number,
-      z1: number,
-      nx: number,
-      nz: number,
+      pts: [number, number][],
+      halfW: number,
       y: number,
+      lateralOffset = 0,
     ) => {
+      if (pts.length < 2) return;
+      // Deduplicate ultra-close consecutive points so tangents stay clean
+      const clean: [number, number][] = [pts[0]];
+      for (let i = 1; i < pts.length; i++) {
+        const last = clean[clean.length - 1];
+        if (Math.hypot(pts[i][0] - last[0], pts[i][1] - last[1]) >= 0.35) {
+          clean.push(pts[i]);
+        }
+      }
+      if (clean.length < 2) return;
+
       const base = verts.length / 3;
-      verts.push(
-        x0 + nx, y, z0 + nz, // v0: p0 + left
-        x0 - nx, y, z0 - nz, // v1: p0 - left
-        x1 + nx, y, z1 + nz, // v2: p1 + left
-        x1 - nx, y, z1 - nz, // v3: p1 - left
-      );
-      // Counter-clockwise winding when viewed from ABOVE (+Y normal!)
-      idx.push(base, base + 2, base + 1, base + 1, base + 2, base + 3);
+      const n = clean.length;
+      for (let i = 0; i < n; i++) {
+        const p = clean[i];
+        let mx = 0;
+        let mz = 0;
+        let miterScale = 1.0;
+
+        if (i === 0) {
+          const dx = clean[1][0] - p[0];
+          const dz = clean[1][1] - p[1];
+          const l = Math.hypot(dx, dz) || 1;
+          mx = -dz / l;
+          mz = dx / l;
+        } else if (i === n - 1) {
+          const dx = p[0] - clean[i - 1][0];
+          const dz = p[1] - clean[i - 1][1];
+          const l = Math.hypot(dx, dz) || 1;
+          mx = -dz / l;
+          mz = dx / l;
+        } else {
+          const d0x = p[0] - clean[i - 1][0];
+          const d0z = p[1] - clean[i - 1][1];
+          const l0 = Math.hypot(d0x, d0z) || 1;
+          const n0x = -d0z / l0;
+          const n0z = d0x / l0;
+
+          const d1x = clean[i + 1][0] - p[0];
+          const d1z = clean[i + 1][1] - p[1];
+          const l1 = Math.hypot(d1x, d1z) || 1;
+          const n1x = -d1z / l1;
+          const n1z = d1x / l1;
+
+          const bx = n0x + n1x;
+          const bz = n0z + n1z;
+          const bl = Math.hypot(bx, bz);
+          if (bl < 1e-3) {
+            mx = n0x;
+            mz = n0z;
+          } else {
+            mx = bx / bl;
+            mz = bz / bl;
+            const dot = mx * n0x + mz * n0z;
+            // Clamp miter factor so hairpin corners never spike outward
+            miterScale = dot > 0.45 ? Math.min(2.15, 1.0 / dot) : 1.0;
+          }
+        }
+
+        const cx = p[0] + mx * lateralOffset * miterScale;
+        const cz = p[1] + mz * lateralOffset * miterScale;
+        const w = halfW * miterScale;
+        verts.push(cx + mx * w, y, cz + mz * w, cx - mx * w, y, cz - mz * w);
+      }
+
+      for (let i = 0; i < n - 1; i++) {
+        const a = base + i * 2;
+        const b = a + 1;
+        const c = a + 2;
+        const d = a + 3;
+        // Counter-clockwise winding viewed from above (+Y normal)
+        idx.push(a, c, b, b, c, d);
+      }
     };
 
     const unitQuad = new THREE.PlaneGeometry(1, 1);
@@ -2445,17 +2577,7 @@ export class LiveMapOverlays {
 
       if (r.tier === 'footpath') {
         const halfW = Math.max(1.35, Math.min(2.3, r.width * 0.68));
-        for (let i = 1; i < r.points.length; i++) {
-          const [x0, z0] = r.points[i - 1];
-          const [x1, z1] = r.points[i];
-          const dx = x1 - x0;
-          const dz = z1 - z0;
-          const len = Math.hypot(dx, dz);
-          if (len < 1.0) continue;
-          const nx = (-dz / len) * halfW;
-          const nz = (dx / len) * halfW;
-          pushFlatQuad(fpVerts, fpIdx, x0, z0, x1, z1, nx, nz, OVERLAY_ROAD_Y + 0.015);
-        }
+        pushRibbonPolyline(fpVerts, fpIdx, r.points, halfW, OVERLAY_ROAD_Y + 0.015);
         continue;
       }
 
@@ -2475,6 +2597,12 @@ export class LiveMapOverlays {
 
       // Sidewalk width alongside roads
       const sidewalkW = isHighway ? 1.85 : isSecondary ? 1.55 : 0.95;
+      const swHalf = sidewalkW * 0.5;
+
+      // Seamless continuous miter-joined asphalt ribbon + left/right concrete sidewalks!
+      pushRibbonPolyline(targetVerts, targetIdx, r.points, halfW, roadY);
+      pushRibbonPolyline(fpVerts, fpIdx, r.points, swHalf, roadY + 0.025, halfW + swHalf);
+      pushRibbonPolyline(fpVerts, fpIdx, r.points, swHalf, roadY + 0.025, -(halfW + swHalf));
 
       for (let i = 1; i < r.points.length; i++) {
         const [x0, z0] = r.points[i - 1];
@@ -2488,33 +2616,12 @@ export class LiveMapOverlays {
         const uz = dz / len;
         const perpX = -uz;
         const perpZ = ux;
-        const nx = perpX * halfW;
-        const nz = perpZ * halfW;
         const yaw = Math.atan2(dx, dz);
         const midX = (x0 + x1) * 0.5;
         const midZ = (z0 + z1) * 0.5;
 
-        // Strictly flat level black asphalt quad with UPWARD (+Y) normal!
-        pushFlatQuad(targetVerts, targetIdx, x0, z0, x1, z1, nx, nz, roadY);
-
-        // Side concrete footpaths & raised curb edge along both sides of roads
-        const swHalf = sidewalkW * 0.5;
+        // Striped alternating Black-and-White (city/secondary) & Yellow-and-Black (highway) kerb blocks!
         for (const side of [-1, 1]) {
-          const sxOff = perpX * side * (halfW + swHalf);
-          const szOff = perpZ * side * (halfW + swHalf);
-          pushFlatQuad(
-            fpVerts,
-            fpIdx,
-            x0 + sxOff,
-            z0 + szOff,
-            x1 + sxOff,
-            z1 + szOff,
-            perpX * swHalf,
-            perpZ * swHalf,
-            roadY + 0.025,
-          );
-
-          // Striped alternating Black-and-White (city/secondary) & Yellow-and-Black (highway) kerb blocks!
           if (len > 4.5 && curbMatrices.length < 1600) {
             const cOff = halfW + 0.14;
             if (isMain && len > 6 && (curbBlackMatrices.length + curbWhiteMatrices.length + curbYellowMatrices.length < 2200)) {
@@ -2653,6 +2760,216 @@ export class LiveMapOverlays {
 
     unitQuad.dispose();
     unitBox.dispose();
+  }
+
+  /**
+   * Renders animated glistening water waves and cruising/bobbing wooden boats & ferries
+   * across real OSM water polygons (lakes/backwaters/seas) and wide rivers/coastlines.
+   */
+  private buildWaterWavesAndBoats(
+    polygons: { points: [number, number][]; kind: string }[],
+    waterways: StreetWaterway[],
+  ): void {
+    const waterPolys = polygons.filter((p) => p.kind === 'water' && p.points.length >= 3);
+    const wideRivers = waterways.filter((w) => w.width >= 8 && w.points.length >= 2);
+    if (waterPolys.length === 0 && wideRivers.length === 0) return;
+
+    // Shared procedural wave ripple texture (scrolled every frame for gentle sparkling waves!)
+    const wc = document.createElement('canvas');
+    wc.width = 128;
+    wc.height = 128;
+    const wctx = wc.getContext('2d');
+    if (wctx) {
+      wctx.fillStyle = '#0ea5e9';
+      wctx.fillRect(0, 0, 128, 128);
+      wctx.strokeStyle = 'rgba(224, 242, 254, 0.55)';
+      wctx.lineWidth = 3;
+      for (let y = 8; y < 128; y += 16) {
+        wctx.beginPath();
+        for (let x = 0; x <= 128; x += 8) {
+          const yy = y + Math.sin((x / 128) * Math.PI * 2 + y * 0.25) * 4;
+          if (x === 0) wctx.moveTo(x, yy);
+          else wctx.lineTo(x, yy);
+        }
+        wctx.stroke();
+      }
+      wctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+      wctx.lineWidth = 2;
+      for (let y = 16; y < 128; y += 32) {
+        wctx.beginPath();
+        wctx.moveTo(12, y);
+        wctx.quadraticCurveTo(38, y - 5, 64, y);
+        wctx.stroke();
+        wctx.beginPath();
+        wctx.moveTo(76, y + 6);
+        wctx.quadraticCurveTo(96, y + 1, 118, y + 6);
+        wctx.stroke();
+      }
+    }
+    const waveTex = new THREE.CanvasTexture(wc);
+    waveTex.colorSpace = THREE.SRGBColorSpace;
+    waveTex.wrapS = THREE.RepeatWrapping;
+    waveTex.wrapT = THREE.RepeatWrapping;
+    waveTex.repeat.set(3, 3);
+    this.waterWaveTextures.push(waveTex);
+
+    const waterMat = new THREE.MeshStandardMaterial({
+      map: waveTex,
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.62,
+      roughness: 0.22,
+      metalness: 0.18,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+
+    // Build stylized cruising wooden boat / ferry mesh helper
+    const spawnBoat = (path: [number, number][], isRiver: boolean, idx: number) => {
+      const cumDist: number[] = [0];
+      for (let i = 1; i < path.length; i++) {
+        cumDist.push(cumDist[i - 1] + Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1]));
+      }
+      const totalLen = cumDist[cumDist.length - 1] || 0;
+      if (totalLen < 22) return;
+
+      const grp = new THREE.Group();
+      const hullColor = idx % 2 === 0 ? 0x7c2d12 : 0x0f766e;
+      const hull = new THREE.Mesh(
+        new THREE.BoxGeometry(isRiver ? 2.1 : 3.2, 0.75, isRiver ? 6.2 : 8.8),
+        new THREE.MeshStandardMaterial({ color: hullColor, roughness: 0.62 }),
+      );
+      hull.position.y = 0.28;
+      grp.add(hull);
+
+      const bow = new THREE.Mesh(
+        new THREE.ConeGeometry(isRiver ? 1.48 : 2.25, isRiver ? 2.2 : 3.0, 4).rotateX(-Math.PI / 2).rotateZ(Math.PI / 4),
+        new THREE.MeshStandardMaterial({ color: hullColor, roughness: 0.62 }),
+      );
+      bow.scale.set(1, 0.5, 1);
+      bow.position.set(0, 0.28, isRiver ? -3.8 : -5.4);
+      grp.add(bow);
+
+      const cabin = new THREE.Mesh(
+        new THREE.BoxGeometry(isRiver ? 1.55 : 2.35, isRiver ? 1.15 : 1.75, isRiver ? 2.8 : 4.2),
+        new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.45 }),
+      );
+      cabin.position.set(0, isRiver ? 1.05 : 1.35, 0.35);
+      grp.add(cabin);
+
+      const roof = new THREE.Mesh(
+        new THREE.BoxGeometry(isRiver ? 1.85 : 2.65, 0.16, isRiver ? 3.2 : 4.6),
+        new THREE.MeshStandardMaterial({ color: idx % 3 === 0 ? 0x0284c7 : 0xf59e0b, roughness: 0.5 }),
+      );
+      roof.position.set(0, isRiver ? 1.68 : 2.28, 0.35);
+      grp.add(roof);
+
+      this.landmarkAnimGroup.add(grp);
+      this.boats.push({
+        group: grp,
+        path,
+        cumDist,
+        totalLen,
+        dist: totalLen * ((0.18 + idx * 0.27) % 0.78),
+        dir: idx % 2 === 0 ? 1 : -1,
+        speed: isRiver ? 3.2 : 4.4,
+        bobPhase: idx * 1.3,
+        isRiver,
+      });
+    };
+
+    // 1. Water polygons (lakes, ponds, sea bays) -> flat animated wave shape + looping boat
+    let boatCount = 0;
+    for (let i = 0; i < waterPolys.length && i < 16; i++) {
+      const pts = waterPolys[i].points;
+      const shape = new THREE.Shape();
+      shape.moveTo(pts[0][0], -pts[0][1]);
+      for (let j = 1; j < pts.length; j++) shape.lineTo(pts[j][0], -pts[j][1]);
+      shape.closePath();
+      const geo = new THREE.ShapeGeometry(shape);
+      geo.rotateX(-Math.PI / 2);
+      // Scale UVs in meters so wave ripples look crisp regardless of pond/sea size
+      const posAttr = geo.attributes.position;
+      const uvArr = new Float32Array(posAttr.count * 2);
+      for (let k = 0; k < posAttr.count; k++) {
+        uvArr[k * 2] = posAttr.getX(k) * 0.04;
+        uvArr[k * 2 + 1] = posAttr.getZ(k) * 0.04;
+      }
+      geo.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
+      const mesh = new THREE.Mesh(geo, waterMat);
+      mesh.position.y = 0.015;
+      mesh.renderOrder = 2;
+      this.contentGroup.add(mesh);
+
+      if (boatCount < 6) {
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minZ = Infinity;
+        let maxZ = -Infinity;
+        for (const [px, pz] of pts) {
+          if (px < minX) minX = px;
+          if (px > maxX) maxX = px;
+          if (pz < minZ) minZ = pz;
+          if (pz > maxZ) maxZ = pz;
+        }
+        const span = Math.min(maxX - minX, maxZ - minZ);
+        if (span >= 32) {
+          const cx = (minX + maxX) * 0.5;
+          const cz = (minZ + maxZ) * 0.5;
+          const rx = Math.min(48, (maxX - minX) * 0.28);
+          const rz = Math.min(48, (maxZ - minZ) * 0.28);
+          const loop: [number, number][] = [];
+          for (let s = 0; s <= 12; s++) {
+            const a = (s / 12) * Math.PI * 2;
+            loop.push([cx + Math.cos(a) * rx, cz + Math.sin(a) * rz]);
+          }
+          spawnBoat(loop, false, boatCount++);
+        }
+      }
+    }
+
+    // 2. Wide rivers & coastlines -> ribbon wave surface + river boats
+    const rVerts: number[] = [];
+    const rUvs: number[] = [];
+    const rIdx: number[] = [];
+    for (let i = 0; i < wideRivers.length && i < 12; i++) {
+      const ww = wideRivers[i];
+      const hw = Math.max(4.5, Math.min(18, ww.width * 0.55));
+      const base = rVerts.length / 3;
+      let acc = 0;
+      for (let j = 0; j < ww.points.length; j++) {
+        const p = ww.points[j];
+        if (j > 0) acc += Math.hypot(p[0] - ww.points[j - 1][0], p[1] - ww.points[j - 1][1]);
+        const prev = ww.points[Math.max(0, j - 1)];
+        const next = ww.points[Math.min(ww.points.length - 1, j + 1)];
+        const dx = next[0] - prev[0];
+        const dz = next[1] - prev[1];
+        const l = Math.hypot(dx, dz) || 1;
+        const nx = -dz / l;
+        const nz = dx / l;
+        rVerts.push(p[0] + nx * hw, 0.018, p[1] + nz * hw, p[0] - nx * hw, 0.018, p[1] - nz * hw);
+        rUvs.push(0, acc * 0.05, 1, acc * 0.05);
+      }
+      for (let j = 0; j < ww.points.length - 1; j++) {
+        const a = base + j * 2;
+        rIdx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3);
+      }
+      if (boatCount < 10) {
+        spawnBoat(ww.points, true, boatCount++);
+      }
+    }
+    if (rIdx.length > 0) {
+      const rGeo = new THREE.BufferGeometry();
+      rGeo.setAttribute('position', new THREE.Float32BufferAttribute(rVerts, 3));
+      rGeo.setAttribute('uv', new THREE.Float32BufferAttribute(rUvs, 2));
+      rGeo.setIndex(rIdx);
+      rGeo.computeVertexNormals();
+      const rMesh = new THREE.Mesh(rGeo, waterMat);
+      rMesh.renderOrder = 2;
+      this.contentGroup.add(rMesh);
+    }
   }
 
   /**
@@ -2928,7 +3245,53 @@ export class LiveMapOverlays {
       ]);
 
     const trainCycle: TrainKind[] = ['vande-bharat', 'passenger', 'metro', 'goods'];
-    const validTracks = railways
+    // Stitch split Overpass railway ways sharing endpoints within 18m so long trains run smoothly!
+    const stitchedRailways: { points: [number, number][]; kind: string; name?: string; isBridge: boolean }[] = [];
+    const usedRw = new Uint8Array(railways.length);
+    for (let i = 0; i < railways.length; i++) {
+      if (usedRw[i] || railways[i].points.length < 2) continue;
+      usedRw[i] = 1;
+      const chain: [number, number][] = railways[i].points.slice();
+      let extended = true;
+      while (extended) {
+        extended = false;
+        const tail = chain[chain.length - 1];
+        const head = chain[0];
+        for (let j = 0; j < railways.length; j++) {
+          if (usedRw[j] || railways[j].points.length < 2) continue;
+          const pts = railways[j].points;
+          const pStart = pts[0];
+          const pEnd = pts[pts.length - 1];
+          if (Math.hypot(pStart[0] - tail[0], pStart[1] - tail[1]) < 18) {
+            chain.push(...pts.slice(1));
+            usedRw[j] = 1;
+            extended = true;
+            break;
+          }
+          if (Math.hypot(pEnd[0] - tail[0], pEnd[1] - tail[1]) < 18) {
+            chain.push(...pts.slice(0, -1).reverse());
+            usedRw[j] = 1;
+            extended = true;
+            break;
+          }
+          if (Math.hypot(pEnd[0] - head[0], pEnd[1] - head[1]) < 18) {
+            chain.unshift(...pts.slice(0, -1));
+            usedRw[j] = 1;
+            extended = true;
+            break;
+          }
+          if (Math.hypot(pStart[0] - head[0], pStart[1] - head[1]) < 18) {
+            chain.unshift(...pts.slice(1).reverse());
+            usedRw[j] = 1;
+            extended = true;
+            break;
+          }
+        }
+      }
+      stitchedRailways.push({ ...railways[i], points: chain });
+    }
+
+    const validTracks = stitchedRailways
       .map((rw) => {
         const cumDist: number[] = [0];
         for (let i = 1; i < rw.points.length; i++) {
@@ -2938,9 +3301,9 @@ export class LiveMapOverlays {
         }
         return { rw, cumDist, totalLen: cumDist[cumDist.length - 1] || 0 };
       })
-      .filter((t) => t.totalLen >= 110)
+      .filter((t) => t.totalLen >= 45)
       .sort((a, b) => b.totalLen - a.totalLen)
-      .slice(0, 4);
+      .slice(0, 6);
 
     validTracks.forEach((tr, idx) => {
       const kind: TrainKind = tr.rw.kind === 'subway' || tr.rw.kind === 'light_rail' || tr.rw.kind === 'tram'
@@ -4698,6 +5061,39 @@ export class LiveMapOverlays {
       sc.group.rotation.y = Math.atan2(-tx, -tz);
       sc.group.rotation.z = sc.kind === 'plane' ? dirSign * 0.18 : 0;
       for (const r of sc.rotors) r.rotation.y += dt * 18;
+    }
+
+    // 4a. Animate water ripples & cruising boats on rivers, lakes, backwaters & coastlines!
+    for (let w = 0; w < this.waterWaveTextures.length; w++) {
+      const wt = this.waterWaveTextures[w];
+      wt.offset.x = (wt.offset.x + dt * 0.08) % 1;
+      wt.offset.y = (wt.offset.y + dt * 0.05) % 1;
+    }
+    for (const boat of this.boats) {
+      boat.dist += boat.dir * boat.speed * dt;
+      if (boat.dist >= boat.totalLen - 4) {
+        boat.dist = boat.totalLen - 4;
+        boat.dir = -1;
+      } else if (boat.dist <= 4) {
+        boat.dist = 4;
+        boat.dir = 1;
+      }
+      let segI = 0;
+      while (segI < boat.cumDist.length - 2 && boat.cumDist[segI + 1] < boat.dist) segI++;
+      const d0 = boat.cumDist[segI];
+      const d1 = boat.cumDist[segI + 1] || d0 + 1;
+      const u = Math.max(0, Math.min(1, (boat.dist - d0) / Math.max(0.01, d1 - d0)));
+      const p0 = boat.path[segI];
+      const p1 = boat.path[segI + 1];
+      const bx = p0[0] + (p1[0] - p0[0]) * u;
+      const bz = p0[1] + (p1[1] - p0[1]) * u;
+      const dx = (p1[0] - p0[0]) * boat.dir;
+      const dz = (p1[1] - p0[1]) * boat.dir;
+      const bobY = Math.sin(this.elapsedSec * 2.2 + boat.bobPhase) * 0.09;
+      boat.group.position.set(bx, 0.05 + bobY, bz);
+      boat.group.rotation.y = Math.atan2(-dx, -dz);
+      boat.group.rotation.z = Math.sin(this.elapsedSec * 1.8 + boat.bobPhase) * 0.045;
+      boat.group.rotation.x = Math.cos(this.elapsedSec * 1.5 + boat.bobPhase) * 0.03;
     }
 
     // 4b. Animate Trains (Vande Bharat, Metro, Passenger, Goods) with real station stops!

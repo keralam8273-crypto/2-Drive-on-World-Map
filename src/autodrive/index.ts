@@ -6,3 +6,4 @@ export * from './controllers';
 export * from './recoveryStateMachine';
 export * from './autoDriveController';
 export * from './terraOsmAdapter';
+export * from './world3d';

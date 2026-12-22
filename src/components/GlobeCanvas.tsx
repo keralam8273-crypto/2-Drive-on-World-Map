@@ -634,6 +634,7 @@ export default function GlobeCanvas({
       requestRender();
     });
     mapOverlays.setDrivingSide(drivingSideRef.current);
+    mapOverlays.setExternalWaterCheck((wx, wz) => mapSurface.isWorldPointBlueWater(wx, wz));
     streetRoot.add(mapOverlays.group);
 
     const testCar = createTestCar(activeVehicleIdRef.current);
@@ -1622,6 +1623,7 @@ export default function GlobeCanvas({
                   offsetZ: overlayOff.z,
                   colliders: trafficColliders,
                   signal: sigAhead ? { color: sigAhead.color, distanceM: sigAhead.distanceM } : null,
+                  navTarget: lastActiveRadarTarget ? { wx: lastActiveRadarTarget.x, wz: lastActiveRadarTarget.z } : null,
                   visibility: vis,
                 });
                 const adRes = autoDriveCtrl.step(frame, Math.max(0.016, simDelta || 0.016));

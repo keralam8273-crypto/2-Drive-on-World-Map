@@ -23,6 +23,8 @@ export interface TerraOsmPerceptionInput {
   offsetZ: number;
   colliders: ColliderBox[];
   signal: TerraOsmSignalHint | null;
+  /** Optional navigation destination pin in world meters (matches minimap edge arrow). */
+  navTarget?: { wx: number; wz: number } | null;
   visibility?: number;
   localizationLost?: boolean;
   collidedThisStep?: boolean;
@@ -61,6 +63,22 @@ export function buildTerraOsmPerceptionFrame(inp: TerraOsmPerceptionInput): Perc
   let isDeadEnd = false;
   let lookaheadPoint: { x: number; z: number } | null = null;
 
+  // Navigation pin unit vector (same direction as minimap edge arrow!)
+  let hasPin = false;
+  let pinDirX = fwdX;
+  let pinDirZ = fwdZ;
+  let pinDistM = 0;
+  if (inp.navTarget) {
+    const pdx = inp.navTarget.wx - inp.x;
+    const pdz = inp.navTarget.wz - inp.z;
+    pinDistM = Math.hypot(pdx, pdz);
+    if (pinDistM > 3.0) {
+      hasPin = true;
+      pinDirX = pdx / pinDistM;
+      pinDirZ = pdz / pinDistM;
+    }
+  }
+
   for (let i = 0; i < inp.roads.length; i++) {
     const r = inp.roads[i];
     if (r.points.length < 2) continue;
@@ -82,7 +100,10 @@ export function buildTerraOsmPerceptionFrame(inp: TerraOsmPerceptionInput): Perc
         const slen = Math.sqrt(lenSq);
         let tx = rdx / slen;
         let tz = rdz / slen;
-        const forwardAlign = tx * fwdX + tz * fwdZ >= 0;
+        // Prefer heading toward the nav pin if both directions are roughly perpendicular
+        const dotFwd = tx * fwdX + tz * fwdZ;
+        const dotPin = hasPin ? tx * pinDirX + tz * pinDirZ : 0;
+        const forwardAlign = hasPin && Math.abs(dotFwd) < 0.25 ? dotPin >= 0 : dotFwd >= 0;
         if (!forwardAlign) {
           tx = -tx;
           tz = -tz;
@@ -119,11 +140,60 @@ export function buildTerraOsmPerceptionFrame(inp: TerraOsmPerceptionInput): Perc
             };
           }
         } else {
-          // Near end of polyline — check if dead-end (no nearby continuing road)
+          // Near end of current polyline -> search OTHER OSM road ways for an angled continuation!
           const endX = forwardAlign ? x1 : x0;
           const endZ = forwardAlign ? z1 : z0;
           const distToEnd = Math.hypot(endX - lx, endZ - lz);
-          if (distToEnd < 10) {
+          let bestContScore = -Infinity;
+          let contTx = tx;
+          let contTz = tz;
+          let contLook: { x: number; z: number } | null = null;
+
+          if (distToEnd < 24) {
+            for (let oi = 0; oi < inp.roads.length; oi++) {
+              const or = inp.roads[oi];
+              if (or === r || or.points.length < 2) continue;
+              const oStart = or.points[0];
+              const oEnd = or.points[or.points.length - 1];
+              const dStart = Math.hypot(oStart[0] - endX, oStart[1] - endZ);
+              const dEnd = Math.hypot(oEnd[0] - endX, oEnd[1] - endZ);
+              if (dStart > 22 && dEnd > 22) continue;
+
+              const useStart = dStart <= dEnd;
+              const pA = useStart ? or.points[0] : or.points[or.points.length - 1];
+              const pB = useStart ? or.points[1] : or.points[or.points.length - 2];
+              const cdx = pB[0] - pA[0];
+              const cdz = pB[1] - pA[1];
+              const clen = Math.hypot(cdx, cdz);
+              if (clen < 1.0) continue;
+              const ctx = cdx / clen;
+              const ctz = cdz / clen;
+              const align = ctx * tx + ctz * tz;
+              // Allow angled continuations up to ~125 deg (dot > -0.57)
+              if (align < -0.57) continue;
+              const pinBonus = hasPin ? (ctx * pinDirX + ctz * pinDirZ) * 1.4 : 0;
+              const score = align + pinBonus - (useStart ? dStart : dEnd) * 0.04;
+              if (score > bestContScore) {
+                bestContScore = score;
+                contTx = ctx;
+                contTz = ctz;
+                contLook = {
+                  x: pA[0] + ctx * Math.min(clen, 12) + inp.offsetX,
+                  z: pA[1] + ctz * Math.min(clen, 12) + inp.offsetZ,
+                };
+              }
+            }
+          }
+
+          if (contLook) {
+            // Seamlessly follow the angled continuing road way!
+            if (distToEnd < 12) {
+              targetTx = contTx;
+              targetTz = contTz;
+            }
+            lookaheadPoint = contLook;
+            isDeadEnd = false;
+          } else if (distToEnd < 10) {
             isDeadEnd = true;
           }
         }
@@ -131,11 +201,23 @@ export function buildTerraOsmPerceptionFrame(inp: TerraOsmPerceptionInput): Perc
     }
   }
 
+  // If NO road exists nearby (or GPS/map hasn't loaded a road), turn straight toward the minimap pin!
+  const usingPinFallback = !bestRoad && hasPin;
+  if (usingPinFallback) {
+    targetTx = pinDirX;
+    targetTz = pinDirZ;
+    lookaheadPoint = {
+      x: inp.x + pinDirX * Math.min(28, pinDistM),
+      z: inp.z + pinDirZ * Math.min(28, pinDistM),
+    };
+    isDeadEnd = false;
+  }
+
   const targetHeading = Math.atan2(-targetTx, -targetTz);
   // In TerraOSM heading, +diff turns LEFT; AutoDrive uses + = RIGHT
   const laneHeadingErrorRad = normalizeAngle(-(targetHeading - inp.heading));
-  const toLaneX = lanePx - lx;
-  const toLaneZ = lanePz - lz;
+  const toLaneX = usingPinFallback ? 0 : lanePx - lx;
+  const toLaneZ = usingPinFallback ? 0 : lanePz - lz;
   const laneCenterOffsetM = toLaneX * rightX + toLaneZ * rightZ;
 
   // 2. Project traffic/static colliders into ego-frame Obstacles
@@ -165,13 +247,19 @@ export function buildTerraOsmPerceptionFrame(inp: TerraOsmPerceptionInput): Perc
     });
   }
 
-  const roadConfidence = bestRoad ? Math.max(0.2, 1.0 - bestD / 28) : 0.15;
+  const roadConfidence = bestRoad
+    ? Math.max(0.28, 1.0 - bestD / 28)
+    : usingPinFallback
+      ? 0.72
+      : 0.15;
   const speedLimitMps =
     bestRoad?.tier === 'highway'
       ? 22.2
       : bestRoad?.tier === 'secondary'
         ? 16.6
-        : 11.1;
+        : usingPinFallback
+          ? 14.0
+          : 11.1;
 
   return {
     frameId: inp.frameId,
@@ -228,11 +316,11 @@ export function buildTerraOsmPerceptionFrame(inp: TerraOsmPerceptionInput): Perc
     },
     nav: {
       currentNodeId: null,
-      currentEdgeId: bestRoad ? `road-${bestRoad.name || bestRoad.tier}` : null,
-      goalNodeId: null,
-      remainingDistanceM: 0,
-      offRoute: !bestRoad,
-      hasValidRoute: bestRoad !== null,
+      currentEdgeId: bestRoad ? `road-${bestRoad.name || bestRoad.tier}` : usingPinFallback ? 'pin-direct' : null,
+      goalNodeId: hasPin ? 'nav-pin' : null,
+      remainingDistanceM: hasPin ? pinDistM : 0,
+      offRoute: !bestRoad && !usingPinFallback,
+      hasValidRoute: bestRoad !== null || usingPinFallback,
     },
     sensors: {
       timestampSec: inp.nowSec,

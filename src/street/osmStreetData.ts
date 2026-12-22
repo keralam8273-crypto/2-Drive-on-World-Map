@@ -1180,8 +1180,11 @@ function pushWayFeatures(
     return;
   }
 
-  if (tags.waterway && ['river', 'canal', 'stream', 'drain'].includes(tags.waterway)) {
-    const w = tags.waterway === 'river' ? 18 : tags.waterway === 'canal' ? 10 : 4.5;
+  if (
+    (tags.waterway && ['river', 'canal', 'stream', 'drain'].includes(tags.waterway)) ||
+    tags.natural === 'coastline'
+  ) {
+    const w = tags.natural === 'coastline' ? 28 : tags.waterway === 'river' ? 18 : tags.waterway === 'canal' ? 10 : 4.5;
     waterways.push({ points: pts, width: w });
     return;
   }
@@ -2620,7 +2623,7 @@ function buildOverpassQueryForCenter(centerLat: number, centerLon: number, radiu
   const west = sw.lon.toFixed(6);
   const north = ne.lat.toFixed(6);
   const east = ne.lon.toFixed(6);
-  return `[out:json][timeout:14][bbox:${south},${west},${north},${east}];(way["building"];node["amenity"];way["amenity"];node["shop"];way["shop"];node["office"];way["office"];way["aeroway"];node["aeroway"];node["historic"];way["historic"];node["tourism"];node["tourism"];node["place"];way["place"];way["highway"];way["natural"];way["waterway"];way["landuse"];way["leisure"];relation["building"];relation["natural"="water"];relation["aeroway"];node["natural"="tree"];);out body;>;out skel qt;`;
+  return `[out:json][timeout:10][bbox:${south},${west},${north},${east}];(way["building"];node["amenity"];way["amenity"];node["shop"];way["shop"];node["office"];way["office"];way["aeroway"];node["aeroway"];node["historic"];way["historic"];node["tourism"];node["tourism"];node["place"];way["place"];way["highway"];way["railway"];node["railway"];way["natural"];way["waterway"];way["landuse"];way["leisure"];relation["building"];relation["natural"="water"];relation["aeroway"];node["natural"="tree"];);out body;>;out skel qt;`;
 }
 
 async function fetchRawOverpassText(
@@ -2686,12 +2689,12 @@ async function fetchRawOverpassText(
   };
 
   onStatus?.('Racing Overpass mirrors...');
-  const fastBatch = await runMirrorBatch(OVERPASS_MIRRORS.slice(0, 3), 8000);
+  const fastBatch = await runMirrorBatch(OVERPASS_MIRRORS.slice(0, 4), 5200);
   if (fastBatch) return fastBatch;
 
   if (outerSignal?.aborted) return null;
   onStatus?.('Trying backup Overpass mirrors...');
-  const backupBatch = await runMirrorBatch(OVERPASS_MIRRORS.slice(3), 8500);
+  const backupBatch = await runMirrorBatch(OVERPASS_MIRRORS.slice(4), 6000);
   if (backupBatch) return backupBatch;
 
   if (outerSignal?.aborted) return null;
@@ -3118,13 +3121,24 @@ export async function fetchFastOsmRoads(
   radiusMeters: number,
   region: RegionProfile,
   forceOffline = false,
-): Promise<{ roads: StreetRoad[]; mirrorName: string; centerLat: number; centerLon: number } | null> {
+): Promise<{
+  roads: StreetRoad[];
+  railways: StreetRailway[];
+  waterways: StreetWaterway[];
+  polygons: StreetPolygon[];
+  mirrorName: string;
+  centerLat: number;
+  centerLon: number;
+} | null> {
   if (forceOffline || typeof navigator === 'undefined' || !navigator.onLine) return null;
 
   const memCached = liveOsmCache.get(cacheKey(centerLat, centerLon));
   if (memCached && memCached.roads.length > 0) {
     return {
       roads: memCached.roads,
+      railways: memCached.railways || [],
+      waterways: memCached.waterways || [],
+      polygons: memCached.polygons || [],
       mirrorName: memCached.sourceMirror || 'cache',
       centerLat: Number.isFinite(memCached.centerLat) ? memCached.centerLat : centerLat,
       centerLon: Number.isFinite(memCached.centerLon) ? memCached.centerLon : centerLon,
@@ -3134,7 +3148,7 @@ export async function fetchFastOsmRoads(
   const queryRadius = Math.min(radiusMeters, 580);
   const sw = localMetersToLatLon(-queryRadius, queryRadius, centerLat, centerLon);
   const ne = localMetersToLatLon(queryRadius, -queryRadius, centerLat, centerLon);
-  const query = `[out:json][timeout:6][bbox:${sw.lat.toFixed(6)},${sw.lon.toFixed(6)},${ne.lat.toFixed(6)},${ne.lon.toFixed(6)}];way["highway"]["highway"!~"footway|path|steps|cycleway|bridleway|pedestrian"];out body;>;out skel qt;`;
+  const query = `[out:json][timeout:6][bbox:${sw.lat.toFixed(6)},${sw.lon.toFixed(6)},${ne.lat.toFixed(6)},${ne.lon.toFixed(6)}];(way["highway"]["highway"!~"footway|path|steps|cycleway|bridleway|pedestrian"];way["railway"]["railway"~"rail|light_rail|tram|subway|narrow_gauge|monorail"];way["waterway"]["waterway"~"river|canal|stream"];way["natural"~"water|coastline"];);out body;>;out skel qt;`;
   const encodedBody = `data=${encodeURIComponent(query)}`;
 
   const controllers: AbortController[] = [];
@@ -3145,7 +3159,7 @@ export async function fetchFastOsmRoads(
       candidates.map(async (mirror) => {
         const ctrl = new AbortController();
         controllers.push(ctrl);
-        const timer = window.setTimeout(() => ctrl.abort(), 6500);
+        const timer = window.setTimeout(() => ctrl.abort(), 5000);
         try {
           const res = await fetch(mirror.url, {
             method: 'POST',
@@ -3165,8 +3179,18 @@ export async function fetchFastOsmRoads(
           const els = json.elements || [];
           if (els.length < 3) throw new Error('Too few elements');
           const parsed = parseOverpassJson(els, centerLat, centerLon, radiusMeters, region, mirror.name);
-          if (parsed.roads.length === 0) throw new Error('No roads');
-          return { roads: parsed.roads, mirrorName: mirror.name, centerLat, centerLon };
+          if (parsed.roads.length === 0 && parsed.railways.length === 0 && parsed.waterways.length === 0) {
+            throw new Error('No roads');
+          }
+          return {
+            roads: parsed.roads,
+            railways: parsed.railways,
+            waterways: parsed.waterways,
+            polygons: parsed.polygons,
+            mirrorName: mirror.name,
+            centerLat,
+            centerLon,
+          };
         } finally {
           window.clearTimeout(timer);
         }

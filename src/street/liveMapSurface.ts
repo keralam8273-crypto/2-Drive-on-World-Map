@@ -491,6 +491,65 @@ export class LiveMapSurface {
     return this.lastProgress;
   }
 
+  private waterGridCache = new Map<string, Uint8Array>();
+
+  /**
+   * Samples the loaded high-resolution map tile underneath (worldX, worldZ)
+   * using a cached 16x16 bitmask so trees/grass never spawn on blue seas, rivers, or backwaters.
+   */
+  public isWorldPointBlueWater(worldX: number, worldZ: number): boolean {
+    if (this.disposed || this.tiles.size === 0) return false;
+    // Pick highest-zoom loaded tile covering (worldX, worldZ)
+    let bestTile: ActiveSurfaceTile | null = null;
+    let bestBounds: { x0: number; z0: number; x1: number; z1: number } | null = null;
+    for (const tile of this.tiles.values()) {
+      if (!tile.hasOwnImage || !tile.texture?.image) continue;
+      if (bestTile && tile.z < bestTile.z) continue;
+      const b = tileBoundsLocalMeters(tile.z, tile.x, tile.y, this.anchorLat, this.anchorLon);
+      if (worldX >= b.x0 && worldX <= b.x1 && worldZ >= b.z0 && worldZ <= b.z1) {
+        bestTile = tile;
+        bestBounds = b;
+      }
+    }
+    if (!bestTile || !bestBounds) return false;
+
+    let mask = this.waterGridCache.get(bestTile.key);
+    if (!mask) {
+      mask = new Uint8Array(256);
+      try {
+        const img = bestTile.texture!.image as HTMLImageElement;
+        const c = document.createElement('canvas');
+        c.width = 16;
+        c.height = 16;
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, 16, 16);
+          const data = ctx.getImageData(0, 0, 16, 16).data;
+          for (let i = 0; i < 256; i++) {
+            const r = data[i * 4];
+            const g = data[i * 4 + 1];
+            const b = data[i * 4 + 2];
+            // Matches OSM Carto, Humanitarian, Satellite ocean/river blues & teals
+            const blueDom = b > r + 18 && b >= g - 8 && b > 95;
+            const deepSea = b > 45 && b > r + 14 && g < 160 && r < 140;
+            const osmWater = r >= 145 && r <= 198 && g >= 188 && g <= 232 && b >= 210 && b >= g + 4;
+            mask[i] = blueDom || deepSea || osmWater ? 1 : 0;
+          }
+        }
+      } catch {
+        // Cross-origin fallback leaves mask clear
+      }
+      if (this.waterGridCache.size > 120) this.waterGridCache.clear();
+      this.waterGridCache.set(bestTile.key, mask);
+    }
+
+    const u = Math.max(0, Math.min(0.999, (worldX - bestBounds.x0) / Math.max(0.01, bestBounds.x1 - bestBounds.x0)));
+    const v = Math.max(0, Math.min(0.999, (worldZ - bestBounds.z0) / Math.max(0.01, bestBounds.z1 - bestBounds.z0)));
+    const px = Math.floor(u * 16);
+    const py = Math.floor(v * 16);
+    return mask[py * 16 + px] === 1;
+  }
+
   private evictOldTiles(): void {
     if (this.tiles.size <= MAX_SURFACE_TILES) return;
     const candidates = Array.from(this.tiles.values()).filter((t) => !t.mesh.visible && !t.loading);
@@ -513,6 +572,7 @@ export class LiveMapSurface {
       t.texture?.dispose();
     }
     this.tiles.clear();
+    this.waterGridCache.clear();
   }
 
   public dispose(): void {
